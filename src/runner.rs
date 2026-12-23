@@ -249,7 +249,9 @@ impl Runner {
         match self {
             Runner::Helper(socket) => {
                 let (reply, _) = ask(socket, &Request::Show {}).await?;
-                let gone = units.iter().map(|u| (u.clone(), Usage::default()));
+                // Only our own units are listed: services are judged by health.
+                let gone = units.iter().filter(|u| UnitKind::parse(u).is_some());
+                let gone = gone.map(|u| (u.clone(), Usage::default()));
                 let mut all: HashMap<String, Usage> = gone.collect();
                 all.extend(reply.units.iter().map(|u| (u.name.clone(), unit_usage(u))));
                 Ok(all)

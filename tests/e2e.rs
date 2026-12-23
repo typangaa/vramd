@@ -1934,3 +1934,20 @@ fn web_log_pieces_end_on_a_character_boundary() {
         (Some(65538), Some(true))
     );
 }
+
+#[tokio::test]
+async fn system_mode_does_not_call_an_unlisted_service_dead() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        let mut s = BufReader::new(listener.accept().await.unwrap().0);
+        s.read_line(&mut String::new()).await.unwrap();
+        // The helper only ever lists vramd's own units.
+        s.write_all(b"{\"ok\":true}\n").await.unwrap();
+    });
+    let runner = vramd::runner::Runner::Helper(sock);
+    let usage = runner.usage(&["llm.service".into()]).await.unwrap();
+    assert!(!usage.contains_key("llm.service"));
+}
