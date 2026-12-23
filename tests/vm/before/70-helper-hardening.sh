@@ -7,7 +7,7 @@ ms() { echo $(($(date +%s%N) / 1000000)); }
 ok "$(start_job 501 "$bob" / '[]' '["echo","BOB-PRIVATE"]')"
 wait_for job unit_is 501 exited
 eq "log size in show" "$(unit_field 501 log_bytes)" 12
-eq "log owner and mode" "$(stat -c '%U %a' "/var/log/vramd/501.$bob.log")" "root 600"
+eq "log owner and mode" "$(stat -c '%U:%G %a' "/var/log/vramd/501.$bob.log")" "bob:vramd 640"
 ok '{"verb":"reap","id":501,"kind":"job"}'
 ok "$(start_job 501 "$alice" / '[]' '["sh","-c","cat /proc/self/fd/1; echo mine"]')"
 wait_for job unit_is 501 exited
@@ -127,3 +127,41 @@ wait_for "helper to refuse to run" failed
 cp /root/test.conf.saved "$conf"
 systemctl daemon-reload && systemctl reset-failed vramd-helper && systemctl restart vramd-helper
 wait_for "helper socket" helper '{"verb":"show"}'
+
+# Jobs can reopen their output by name, as scripts do.
+run() {
+    ok "$(start_job "$1" "$alice" /home/alice '[]' "[\"sh\",\"-c\",\"$2\"]")"
+    wait_for "job $1" unit_is "$1" exited
+}
+run 511 'set -e; echo a >>/dev/stdout; echo b >>/dev/stderr'
+eq "appending by name" "$(job_log 511)" 'a
+b'
+drop 511
+# A plain > truncates, as with any log file.
+run 512 'set -e; echo c >/dev/stderr; echo d >/dev/stdout'
+eq "redirecting by name" "$(job_log 512)" d
+log="/var/log/vramd/512.$alice.log"
+for user in bob alice; do
+    if runuser -u "$user" -- cat "$log" 2>/dev/null; then fail "$user read the log by path"; fi
+done
+drop 512
+ok "$(start_job 513 "$alice" / '[]' '["sh","-c","echo secret; exec sleep 709"]')"
+wait_for "job" pgrep -fx 'sleep 709'
+if runuser -u bob -- cat "/proc/$(pgrep -fx 'sleep 709')/fd/1" 2>/dev/null; then fail "bob read an open log"; fi
+drop 513
+# Spoiling the mode only hurts her own reading; it can still be deleted.
+run 514 'echo x; chmod 000 /proc/self/fd/1'
+eq mode "$(stat -c %a "/var/log/vramd/514.$alice.log")" 0
+refused "{\"verb\":\"log\",\"id\":514,\"uid\":$alice,\"max\":100}"
+eq "size is still shown" "$(unit_field 514 log_bytes)" 2
+drop 514
+[ ! -e "/var/log/vramd/514.$alice.log" ] || fail "a mode 000 log was kept"
+# A hard link of her own keeps her own text and nothing that comes later.
+run 515 'echo mine; ln -L /proc/self/fd/1 /home/alice/kept'
+drop 515
+ok "$(start_job 515 "$alice" / '[]' '["echo","later"]')"
+wait_for "job" unit_is 515 exited
+eq "new log" "$(job_log 515)" later
+eq "kept link" "$(cat /home/alice/kept)" mine
+drop 515
+eq "helper still up" "$(systemctl is-active vramd-helper)" active

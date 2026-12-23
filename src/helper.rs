@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{fchown, DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -421,14 +421,25 @@ impl Helper {
         let result = async {
             file.write_all(&serde_json::to_vec(spec)?)?;
             let log = self.log(id, uid);
-            // Made here so that it is root's alone; systemd then appends to it.
-            std::fs::OpenOptions::new()
+            // The job's user owns the log, so `>/dev/stderr` can reopen it; the group
+            // (ours) lets us read it, and the directory keeps everyone else out.
+            match std::fs::OpenOptions::new()
                 .append(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .create_new(true)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&log)
-                .context("create log")?;
+            {
+                Ok(file) => {
+                    // The mode first: after the chown the file is no longer ours to change.
+                    file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+                    fchown(&file, Some(uid), None).context("chown log")?;
+                }
+                // A requeue: left as it is, and systemd appends to it.
+                Err(e)
+                    if e.kind() == ErrorKind::AlreadyExists
+                        && std::fs::symlink_metadata(&log)?.is_file() => {}
+                Err(e) => return Err(e).context("create log"),
+            }
             let log = log.display();
             let mut properties = vec![
                 format!("User={uid}"),
@@ -476,16 +487,17 @@ impl Helper {
             let _ = systemctl(&["kill", "--kill-whom=all", "-s", "SIGKILL", &unit]).await;
             let _ = systemctl(&["stop", "--no-block", &unit]).await;
         }
-        for tries in 0.. {
+        let mut state = String::new();
+        for _ in 0..30 {
             let _ = systemctl(&["reset-failed", &unit]).await;
-            let state = systemctl(&["show", "-p", "ActiveState", "--value", &unit]).await?;
+            state = systemctl(&["show", "-p", "ActiveState", "--value", &unit]).await?;
             if state.trim() == "inactive" {
                 break;
             }
-            if tries == 30 {
-                bail!("{unit} is still {}", state.trim());
-            }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if state.trim() != "inactive" {
+            bail!("{unit} is still {}", state.trim());
         }
         let _ = std::fs::remove_file(self.spec(id));
         if let (Some(uid), UnitKind::Job) = (drop_log, kind) {

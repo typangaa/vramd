@@ -84,6 +84,7 @@ pid=$(systemctl show -p MainPID --value vramd)
 eq "daemon user" "$(ps -o user= -p "$pid")" vramd
 eq "daemon capabilities" "$(grep -E '^Cap(Eff|Bnd)' "/proc/$pid/status" | awk '{print $2}' | sort -u)" 0000000000000000
 helper_pid=$(systemctl show -p MainPID --value vramd-helper)
-eq "helper capabilities" "$(grep -E '^CapEff' "/proc/$helper_pid/status" | awk '{print $2}')" 0000000000000000
+# CAP_CHOWN (bit 0) and nothing else.
+eq "helper capabilities" "$(grep -E '^CapEff' "/proc/$helper_pid/status" | awk '{print $2}')" 0000000000000001
 eq "helper interfaces" "$(nsenter -t "$helper_pid" -n ip -o link | wc -l)" 1
 systemctl stop vramd

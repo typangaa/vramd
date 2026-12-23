@@ -20,8 +20,9 @@ RuntimeDirectoryMode=0750
 LogsDirectory=vramd
 LogsDirectoryMode=0750
 
-# Root by uid only: it talks to PID 1 and writes its own directories.
-CapabilityBoundingSet=
+# Root by uid: it talks to PID 1 and writes its own directories. CAP_CHOWN only
+# hands each new log file to the job's user.
+CapabilityBoundingSet=CAP_CHOWN
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
