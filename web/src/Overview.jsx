@@ -47,7 +47,7 @@ function Gpu({ gpu, services }) {
                 ? <span className="muted">Another user’s job</span>
                 : <><a href={`#/jobs/${encodeURIComponent(a.job_id)}`}>Job {a.job_id}</a> {a.label} · {a.user}</>}
             </span>
-            <span>{size(a.vram_mib)}</span>
+            <span>{a.vram_mib ? size(a.vram_mib) : 'whole card'}</span>
           </li>
         ))}
         {here.map((s) => (

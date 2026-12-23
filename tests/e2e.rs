@@ -1843,6 +1843,7 @@ fn web_sessions_see_only_their_own_jobs_and_only_admins_drain() {
         (Some("1"), Some("alices-secret-name"))
     );
     assert_eq!(one["cmd"][0], "sh");
+    assert!(one["started_at"].as_u64().is_some(), "{one}");
     let waiting = site.get(&alice, "/api/jobs/2/log");
     assert_eq!(status_of(&waiting), "200");
     let waiting: Value = serde_json::from_str(&waiting.1).unwrap();
@@ -1924,7 +1925,12 @@ fn web_log_pieces_end_on_a_character_boundary() {
         (second["next_offset"].as_u64(), second["eof"].as_bool()),
         (Some(65538), Some(true))
     );
-    // Without an offset: the end of the log, never half a character.
+    // Without an offset: the last 64 KiB, although the last piece read is 2 bytes.
     let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
-    assert_eq!(tail["data"], "\n");
+    assert_eq!(tail["data"].as_str().unwrap().len(), 65536);
+    assert!(tail["data"].as_str().unwrap().ends_with("xé\n"), "{tail}");
+    assert_eq!(
+        (tail["next_offset"].as_u64(), tail["eof"].as_bool()),
+        (Some(65538), Some(true))
+    );
 }

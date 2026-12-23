@@ -1,5 +1,5 @@
 import { usePoll } from './api.js'
-import { STATES, canCancel, size, time } from './format.js'
+import { STATES, canCancel, time, vram } from './format.js'
 import { Alert, Badge, CancelButton, Loaded, useAction } from './ui.jsx'
 
 const link = (state, before) => {
@@ -11,7 +11,7 @@ const link = (state, before) => {
 
 // Filter and page live in the URL, so back and forward work.
 export default function Jobs({ query }) {
-  const state = query.get('state') ?? ''
+  const state = STATES.find((s) => s === query.get('state')) ?? ''
   const before = query.get('before') ?? ''
   const params = new URLSearchParams({ limit: 50 })
   if (state) params.set('state', state)
@@ -51,7 +51,7 @@ export default function Jobs({ query }) {
                       <td data-label="User">{job.user}</td>
                       <td data-label="State"><Badge state={job.state} /></td>
                       <td data-label="GPUs">{job.gpus.join(', ') || '—'}</td>
-                      <td data-label="VRAM">{size(job.vram_mib)}</td>
+                      <td data-label="VRAM">{vram(job)}</td>
                       <td data-label="Submitted">{time(job.submitted_at)}</td>
                       <td data-label="Detail">{job.detail || '—'}</td>
                       <td>{canCancel(job) && <CancelButton job={job} action={action} />}</td>
