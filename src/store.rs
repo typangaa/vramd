@@ -30,7 +30,13 @@ CREATE TABLE job(
   array_id INTEGER, array_index INTEGER, array_limit INTEGER, time_limit_s INTEGER,
   created INTEGER NOT NULL, eligible INTEGER, started INTEGER, stopping INTEGER, ended INTEGER,
   exit INTEGER, signal INTEGER, gpu_uuids TEXT NOT NULL DEFAULT '[]',
-  cost_rate REAL NOT NULL DEFAULT 0);
+  cost_rate REAL NOT NULL DEFAULT 0,
+  -- The attached client, and the order in which jobs ended.
+  client TEXT, end_seq INTEGER);
+CREATE INDEX job_end_seq ON job(end_seq);
+-- Rewritten to see whether writes work.
+CREATE TABLE probe(n INTEGER NOT NULL);
+INSERT INTO probe VALUES (0);
 CREATE INDEX job_state ON job(state);
 CREATE INDEX job_uid ON job(uid, id);
 CREATE INDEX job_ended ON job(ended);
@@ -74,6 +80,11 @@ impl State {
         !matches!(self, State::Queued | State::Running | State::Stopping)
     }
 
+    /// Whether it has its resources.
+    pub fn holds(self) -> bool {
+        matches!(self, State::Running | State::Stopping)
+    }
+
     fn may_become(self, to: State) -> bool {
         match self {
             State::Queued => matches!(to, State::Running | State::Failed | State::Cancelled),
@@ -91,6 +102,30 @@ pub enum DepKind {
     Any,
 }
 
+/// A process, told apart from a later one with the same pid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub pid: i32,
+    pub start: u64,
+}
+
+impl Peer {
+    pub fn of(pid: i32) -> Option<Self> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // The command name, in brackets, may hold anything.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        if matches!(fields.next()?, "Z" | "X") {
+            return None;
+        }
+        let start = fields.nth(18)?.parse().ok()?;
+        Some(Peer { pid, start })
+    }
+
+    pub fn alive(self) -> bool {
+        Peer::of(self.pid) == Some(self)
+    }
+}
+
 /// A submission. An array becomes one job per index, all sharing one spec.
 #[derive(Debug, Clone)]
 pub struct NewJob {
@@ -99,6 +134,8 @@ pub struct NewJob {
     pub user: String,
     pub ask: Ask,
     pub limits: Limits,
+    /// The process of an attached client.
+    pub client: Option<Peer>,
     pub time_limit_s: Option<u64>,
     /// Task indices and how many may run at once.
     pub array: Option<(Vec<u32>, u32)>,
@@ -123,6 +160,9 @@ pub struct Job {
     /// `env` is emptied once no job sharing it is unfinished.
     pub ask: Ask,
     pub limits: Limits,
+    /// Card indices, while it has or had them.
+    pub gpus: Vec<u32>,
+    pub client: Option<Peer>,
     pub state: State,
     pub detail: String,
     /// Cancellation was asked for, so do not requeue.
@@ -141,12 +181,15 @@ pub struct Job {
     pub cost_rate: f64,
 }
 
-/// A state transition. `gpu_uuids` and `cost_rate` count only when starting.
+/// A state transition. `gpus`, `gpu_uuids`, `limits` and `cost_rate` count only
+/// when starting.
 #[derive(Debug, Clone, Default)]
 pub struct Change {
     pub state: State,
     pub detail: String,
     pub at: u64,
+    pub gpus: Vec<u32>,
+    pub limits: Limits,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
     pub exit: Option<i32>,
@@ -190,6 +233,8 @@ struct Wanted {
     preemptible: bool,
     requeue: bool,
     limits: Limits,
+    #[serde(default)]
+    gpus: Vec<u32>,
 }
 
 pub struct Store {
@@ -242,7 +287,9 @@ impl Store {
             preemptible: ask.preemptible,
             requeue: ask.requeue,
             limits: new.limits.clone(),
+            gpus: Vec::new(),
         })?;
+        let client = new.client.as_ref().map(json).transpose()?;
         let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO spec(cmd, cwd, env) VALUES (?1, ?2, ?3)",
@@ -253,8 +300,8 @@ impl Store {
         for index in tasks {
             tx.prepare_cached(
                 "INSERT INTO job(uid, gid, user, name, kind, class, nice, state, request, spec_id, \
-                 array_id, array_index, array_limit, time_limit_s, created, eligible) \
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10,?11,?12,?13,?14,?15)",
+                 array_id, array_index, array_limit, time_limit_s, created, eligible, client) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10,?11,?12,?13,?14,?15,?16)",
             )?
             .execute(params![
                 new.uid,
@@ -272,6 +319,7 @@ impl Store {
                 new.time_limit_s,
                 new.created,
                 new.after.is_empty().then_some(new.created),
+                client,
             ])?;
             let id = tx.last_insert_rowid() as u64;
             if index.is_some() && ids.is_empty() {
@@ -315,10 +363,14 @@ impl Store {
             params![id, word(&c.state)?, c.detail, c.exit, c.signal, c.cancelled],
         )?;
         if starting {
-            let cpus = serde_json::from_str::<Wanted>(&wanted)?.request.cpus;
+            let mut wanted: Wanted = serde_json::from_str(&wanted)?;
+            let cpus = wanted.request.cpus;
+            wanted.gpus = c.gpus.clone();
+            wanted.limits = c.limits.clone();
             tx.execute(
-                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4 WHERE id = ?1",
-                params![id, c.at, json(&c.gpu_uuids)?, c.cost_rate],
+                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5 \
+                 WHERE id = ?1",
+                params![id, c.at, json(&c.gpu_uuids)?, c.cost_rate, json(&wanted)?],
             )?;
             tx.execute(
                 "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
@@ -338,11 +390,28 @@ impl Store {
                     [id],
                 )?;
             } else {
-                tx.execute("UPDATE job SET ended = ?2 WHERE id = ?1", [id, c.at])?;
+                tx.execute(
+                    "UPDATE job SET ended = ?2, \
+                     end_seq = (SELECT ifnull(max(end_seq), 0) + 1 FROM job) WHERE id = ?1",
+                    [id, c.at],
+                )?;
                 forget_env(&tx, spec)?;
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Note that a job being stopped was also cancelled. Fsyncs.
+    pub fn cancel(&mut self, id: u64) -> Result<()> {
+        self.conn
+            .execute("UPDATE job SET cancelled = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// Write something, to learn whether writes work. Fsyncs.
+    pub fn probe(&mut self) -> Result<()> {
+        self.conn.execute("UPDATE probe SET n = n + 1", [])?;
         Ok(())
     }
 
@@ -390,6 +459,12 @@ impl Store {
         let state = f.state.as_ref().map(word).transpose()?;
         let before = f.before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
         self.jobs(&sql, params![f.uid, state, before, f.limit])
+    }
+
+    /// The jobs that ended last, latest first.
+    pub fn recent(&self, limit: u32) -> Result<Vec<Job>> {
+        let sql = format!("{SELECT} WHERE end_seq IS NOT NULL ORDER BY end_seq DESC LIMIT ?1");
+        self.jobs(&sql, [limit])
     }
 
     fn jobs(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
@@ -651,6 +726,8 @@ fn read_job(r: &Row) -> Result<Job> {
             limit: r.get("array_limit")?,
         }),
     };
+    let state: State = parse(&text("state")?)?;
+    let client: Option<String> = r.get("client")?;
     Ok(Job {
         id: r.get("id")?,
         uid: r.get("uid")?,
@@ -669,7 +746,12 @@ fn read_job(r: &Row) -> Result<Job> {
             env: serde_json::from_str(&text("env")?)?,
         },
         limits: wanted.limits,
-        state: parse(&text("state")?)?,
+        gpus: match state {
+            State::Queued => Vec::new(),
+            _ => wanted.gpus,
+        },
+        client: client.map(|c| serde_json::from_str(&c)).transpose()?,
+        state,
         detail: text("detail")?,
         cancelled: r.get("cancelled")?,
         time_limit_s: r.get("time_limit_s")?,
@@ -720,6 +802,7 @@ mod tests {
                 ram_mib: 200,
                 cpu_list: vec![1, 2],
             },
+            client: None,
             time_limit_s: Some(60),
             array: None,
             after: Vec::new(),
@@ -732,6 +815,7 @@ mod tests {
             state,
             at,
             gpu_uuids: vec!["GPU-a".into(), "GPU-b".into()],
+            limits: new_job("").limits,
             ..Change::default()
         }
     }

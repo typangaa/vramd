@@ -39,6 +39,7 @@ fn new_job(name: &str, tasks: u32) -> NewJob {
             env: Vec::new(),
         },
         limits: Limits::default(),
+        client: None,
         time_limit_s: None,
         array: (tasks > 1).then(|| ((0..tasks).collect(), 1)),
         after: Vec::new(),

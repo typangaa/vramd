@@ -34,6 +34,8 @@ vramd hold --gpu 1 -- UnrealEditor                  # this card is mine
 vramd status
 vramd logs 12 -f
 vramd cancel 12
+vramd history --state failed                        # --before ID: next page
+vramd admin backup vramd-backup.db
 ```
 
 | Flag | Meaning | Default |
@@ -109,6 +111,15 @@ Please read before relying on it.
 - If a card cannot be read, nothing new is put on it and `vramd status` says
   why; the other cards and CPU-only jobs carry on.
 - One daemon per state directory.
+- Jobs are kept in `vramd.db` in the state directory
+  (`~/.local/state/vramd`). `vramd history` lists them for `history_days`
+  (default 30), after which they and their logs are deleted. `vramd admin backup
+  FILE` copies the database; to restore, stop vramd and put the copy in place of
+  `vramd.db`, removing `vramd.db-wal` and `vramd.db-shm`. A damaged database is
+  refused, never replaced by an empty one.
+- When the database cannot be written (full disk), new jobs are refused and
+  nothing (LLM servers included) is started until it can; `vramd status` says so.
+- Coming from 1.x: finish or cancel all jobs before upgrading.
 - VRAM cannot be hard-limited. It is reserved and watched; a job that takes more
   than it declared can still starve others.
 - CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.

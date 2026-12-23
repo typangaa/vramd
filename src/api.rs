@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::{ConnectInfo, Connected};
-use axum::extract::{Path as UrlPath, Request, State};
+use axum::extract::{Path as UrlPath, Query, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -22,6 +22,7 @@ use tokio_stream::StreamExt;
 
 use crate::daemon::Daemon;
 use crate::proto::{Ask, Event, Kind};
+use crate::store::Filter;
 
 type App = State<Arc<Daemon>>;
 
@@ -56,6 +57,38 @@ async fn submit(State(d): App, Json(ask): Json<Ask>) -> Response {
 
 async fn cancel(State(d): App, UrlPath(id): UrlPath<u64>) -> Response {
     match d.cancel(id) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Page {
+    state: Option<crate::store::State>,
+    before: Option<u64>,
+    limit: u32,
+}
+
+async fn history(State(d): App, Query(page): Query<Page>) -> Response {
+    let filter = Filter {
+        uid: None,
+        state: page.state,
+        before: page.before,
+        limit: page.limit.min(1000),
+    };
+    match d.history(&filter) {
+        Ok(jobs) => Json(jobs).into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Backup {
+    path: std::path::PathBuf,
+}
+
+async fn backup(State(d): App, Json(to): Json<Backup>) -> Response {
+    match d.backup(&to.path) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
@@ -136,6 +169,8 @@ impl Drop for Lease {
 fn control(d: Arc<Daemon>) -> Router {
     Router::new()
         .route("/v1/status", get(status))
+        .route("/v1/history", get(history))
+        .route("/v1/admin/backup", post(backup))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))

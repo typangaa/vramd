@@ -1,0 +1,318 @@
+//! The queue in memory and its persistence: every unfinished job, the requests
+//! that change one, and writing those changes to the store.
+
+use super::*;
+
+pub(super) struct Job {
+    pub rec: store::Job,
+    /// The state and `cancelled` as the database has them.
+    pub saved: (State, bool),
+    pub events: Option<mpsc::UnboundedSender<Event>>,
+    pub stop_since: Option<Instant>,
+    /// The unit has been started (submit only).
+    pub spawned: bool,
+    /// What the command returned, when known.
+    pub exit: Option<i32>,
+    pub impossible_since: Option<Instant>,
+}
+
+/// The detail of a job told to leave for someone else.
+pub(super) const PREEMPTED: &str = "preempted";
+
+impl Job {
+    pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
+        // Grace runs on over a restart.
+        let stop_since = (rec.state == State::Stopping).then(|| {
+            let ago = Duration::from_secs(now().saturating_sub(rec.stopping.unwrap_or(0)));
+            Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
+        });
+        Job {
+            events,
+            stop_since,
+            spawned: rec.state.holds(),
+            saved: (rec.state, rec.cancelled),
+            exit: None,
+            impossible_since: None,
+            rec,
+        }
+    }
+
+    pub fn preempted(&self) -> bool {
+        self.rec.detail == PREEMPTED
+    }
+
+    /// The end of a job. Only an exit 0 that nobody forced, or letting go of a
+    /// hold without a command, is success.
+    pub fn settle(&mut self) {
+        let stopped = if self.rec.cancelled {
+            Some("cancelled")
+        } else if self.preempted() {
+            Some(PREEMPTED)
+        } else {
+            None
+        };
+        let ended = match self.rec.cancelled {
+            true => State::Cancelled,
+            false => State::Failed,
+        };
+        let (state, detail) = match (stopped, self.exit) {
+            (Some(why), Some(c)) => (ended, format!("{why}, exit {c}")),
+            (Some(why), None) => (ended, why.into()),
+            (None, Some(0)) => (State::Done, "exit 0".into()),
+            (None, Some(c)) => (State::Failed, format!("exit {c}")),
+            (None, None) if self.rec.ask.kind == Kind::Submit => (State::Failed, "killed".into()),
+            (None, None) if self.rec.ask.cmd.is_empty() => (State::Done, "released".into()),
+            (None, None) => (State::Failed, "client went away".into()),
+        };
+        self.stop_since = None;
+        self.rec.state = state;
+        self.rec.detail = detail;
+    }
+
+    pub fn unit(&self) -> String {
+        match self.rec.ask.kind {
+            Kind::Submit => format!("vramd-job-{}.service", self.rec.id),
+            _ => format!("vramd-run-{}.scope", self.rec.id),
+        }
+    }
+
+    pub fn send(&self, e: Event) {
+        if let Some(tx) = &self.events {
+            let _ = tx.send(e);
+        }
+    }
+}
+
+impl Inner {
+    /// Write every job that differs from its row, and drop the ended ones.
+    /// False when that cannot be done: then nothing new is accepted or started
+    /// until a later call succeeds.
+    pub(super) fn sync(&mut self) -> bool {
+        let result = self.write();
+        if let Err(e) = &result {
+            if self.fault.is_none() {
+                eprintln!("vramd: cannot write the database: {e:#}");
+            }
+        }
+        self.fault = result.err().map(|e| format!("{e:#}"));
+        self.jobs.retain(|_, j| !j.saved.0.ended());
+        self.fault.is_none()
+    }
+
+    fn write(&mut self) -> Result<()> {
+        if self.fault.is_some() {
+            self.store.probe()?;
+        }
+        for (&id, job) in &mut self.jobs {
+            let new = (job.rec.state, job.rec.cancelled);
+            if new == job.saved {
+                continue;
+            }
+            if new.0 == job.saved.0 {
+                self.store.cancel(id)?;
+            } else {
+                let change = Change {
+                    state: new.0,
+                    detail: job.rec.detail.clone(),
+                    at: now(),
+                    exit: job.exit,
+                    cancelled: new.1,
+                    ..Change::default()
+                };
+                self.store.transition(id, &change)?;
+            }
+            job.saved = new;
+        }
+        Ok(())
+    }
+
+    /// Why a job is not among the unfinished ones.
+    fn gone(&self, id: u64) -> anyhow::Error {
+        match self.store.job(id) {
+            Ok(Some(_)) => anyhow::anyhow!("job {id} has already ended"),
+            Ok(None) => anyhow::anyhow!("no such job"),
+            Err(e) => e,
+        }
+    }
+}
+
+impl Daemon {
+    /// Put a request in the queue. `events` is set for attached clients.
+    pub fn submit(
+        &self,
+        ask: Ask,
+        events: Option<mpsc::UnboundedSender<Event>>,
+        client: Option<i32>,
+    ) -> Result<u64> {
+        if ask.kind == Kind::Submit && (ask.cmd.is_empty() || ask.cwd.is_empty()) {
+            bail!("submit needs a command and a working directory");
+        }
+        if ask.class == Class::Service {
+            bail!("the service class is for configured services");
+        }
+        ask.request.check()?;
+        // A hold has no limits, so it may leave RAM and CPUs out.
+        if ask.kind != Kind::Hold && (ask.request.ram_mib == 0 || ask.request.cpus == 0) {
+            bail!("--ram and --cpus must be above 0");
+        }
+        let mut inner = self.lock();
+        if let Some(reason) = self.impossible(&inner, &ask.request) {
+            bail!("{reason}");
+        }
+        if inner.fault.is_some() && !inner.sync() {
+            let why = inner.fault.as_deref().unwrap_or_default();
+            bail!("cannot record new jobs: {why}");
+        }
+        let (uid, gid, user) = self.me.clone();
+        let new = NewJob {
+            uid,
+            gid,
+            user,
+            ask,
+            limits: Limits::default(),
+            client: client.and_then(Peer::of),
+            time_limit_s: None,
+            array: None,
+            after: Vec::new(),
+            created: now(),
+        };
+        // Acknowledged only once it is on disk.
+        let id = inner.store.insert(&new).inspect_err(|e| {
+            inner.fault = Some(format!("{e:#}"));
+        })?[0];
+        let rec = inner.store.job(id)?.context("the new job is gone")?;
+        let job = Job::new(rec, events);
+        job.send(Event::Queued { id });
+        inner.jobs.insert(id, job);
+        drop(inner);
+        self.kick.notify_one();
+        Ok(id)
+    }
+
+    /// An attached client says what its command returned, before it leaves.
+    pub fn exited(&self, id: u64, code: i32) -> Result<()> {
+        let mut inner = self.lock();
+        let Some(job) = inner.jobs.get_mut(&id) else {
+            return Err(inner.gone(id));
+        };
+        if job.rec.ask.kind == Kind::Submit || !job.rec.state.holds() {
+            bail!("job {id} is not an attached job that is running");
+        }
+        job.exit = Some(code);
+        Ok(())
+    }
+
+    /// An attached client is back after we restarted. `waiting` when it never
+    /// heard that it was granted.
+    pub fn reattach(
+        &self,
+        id: u64,
+        client: Option<i32>,
+        waiting: bool,
+        events: mpsc::UnboundedSender<Event>,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        let Some(job) = inner.jobs.get_mut(&id) else {
+            return Err(inner.gone(id));
+        };
+        if job.rec.ask.kind == Kind::Submit
+            || job.events.is_some()
+            || job.rec.client.map(|c| c.pid) != client
+        {
+            bail!("job {id} is not yours to take up again");
+        }
+        match job.rec.state {
+            s if s.ended() => bail!("job {id} has already ended"),
+            // Granted anew by the next tick.
+            State::Running if waiting => {
+                job.rec.state = State::Queued;
+                job.rec.gpus.clear();
+            }
+            State::Stopping => {
+                let _ = events.send(Event::Revoke {
+                    grace_s: self.config.daemon.grace_s,
+                });
+            }
+            _ => {}
+        }
+        job.events = Some(events);
+        inner.sync();
+        drop(inner);
+        self.kick.notify_one();
+        Ok(())
+    }
+
+    /// Stop touching leases: the streams close because we are going, not them.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+    }
+
+    /// An attached client went away. Its command may still be running (the
+    /// client was killed), so the lease ends only when that has stopped.
+    pub fn release(&self, id: u64) {
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut inner = self.lock();
+        if let Some(job) = inner.jobs.get_mut(&id) {
+            job.events = None;
+            match job.rec.state {
+                State::Queued => {
+                    job.rec.state = State::Failed;
+                    job.rec.detail = "client went away before it started".into();
+                }
+                State::Running if !job.rec.ask.cmd.is_empty() => {
+                    job.rec.state = State::Stopping;
+                    job.stop_since = Some(Instant::now());
+                    let (runner, unit) = (self.runner.clone(), job.unit());
+                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                }
+                State::Running | State::Stopping if job.rec.ask.cmd.is_empty() => {
+                    job.settle();
+                }
+                _ => {}
+            }
+        }
+        inner.sync();
+        drop(inner);
+        self.kick.notify_one();
+    }
+
+    pub fn cancel(&self, id: u64) -> Result<()> {
+        let mut inner = self.lock();
+        let grace_s = self.config.daemon.grace_s;
+        let Some(job) = inner.jobs.get_mut(&id) else {
+            return Err(inner.gone(id));
+        };
+        if job.rec.state.ended() {
+            bail!("job {id} has already ended");
+        }
+        job.rec.cancelled = true;
+        match job.rec.state {
+            State::Queued => {
+                job.rec.state = State::Cancelled;
+                job.rec.detail = "cancelled".into();
+                job.send(Event::Revoke { grace_s: 0 });
+                job.events = None;
+            }
+            State::Running => {
+                job.rec.state = State::Stopping;
+                job.rec.detail = "cancelled".into();
+                job.stop_since = Some(Instant::now());
+                job.send(Event::Revoke { grace_s });
+                if job.rec.ask.kind == Kind::Submit {
+                    let (runner, unit) = (self.runner.clone(), job.unit());
+                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                }
+            }
+            _ => {}
+        }
+        let recorded = inner.sync();
+        drop(inner);
+        self.kick.notify_one();
+        if !recorded {
+            bail!("job {id} is being cancelled, but that cannot be recorded yet (see status)");
+        }
+        Ok(())
+    }
+}
