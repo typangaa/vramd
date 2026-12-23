@@ -1,0 +1,108 @@
+# vramd web API and UI brief (2.0, draft contract)
+
+Status: the backend for this API is **not written yet**. Build the UI against mock data that matches the shapes below.
+If a shape has to change, change this file in the same pull request and say why.
+
+## Deliverable
+
+- Directory `web/`: React + Vite, plain JavaScript (no TypeScript). Runtime dependencies: `react`, `react-dom` only.
+- `npm run dev` works with no backend (a mock of this API built into the dev server, not shipped in the build).
+- `npm run build` writes `web/dist/` with fixed names: `index.html`, `assets/app.js`, `assets/app.css`.
+  `web/dist/` is committed, so `cargo install` needs no Node. The daemon embeds those three files.
+- No Rust changes. Serving and authentication are added by the backend milestone.
+- Keep it small and readable; aim for under 1,000 lines in `web/src/`.
+
+## Security rules
+
+- Served with `Content-Security-Policy: default-src 'self'`: no inline scripts or styles (including `style=` props),
+  no CDN, no web fonts, no external requests.
+- Job names, commands, details and logs are untrusted: render as text only. No `dangerouslySetInnerHTML`.
+- No cookies. The session token lives in `sessionStorage` and is sent as `Authorization: Bearer <token>`.
+- Login: `vramd web` prints `http://127.0.0.1:8787/#code=...`. Read the code from `location.hash`, remove it with
+  `history.replaceState`, exchange it once. Without a token or code, show "run `vramd web` to get a login link".
+- Any 401 drops the token and returns to that screen.
+- There is no job submission in the web UI.
+
+## Screens
+
+1. **Overview**: each GPU (used and total VRAM, utilisation, what holds it, drained state and reason), RAM, CPUs,
+   LLM services.
+2. **Jobs**: list with state filter and paging; cancel (with confirm); detail with resources, times and the reason it
+   waits or ended; live log tail.
+3. **Usage**: GPU-hours and CPU-hours per day; for admins, per user with share and fair-share factor.
+4. **Admin** (only when `admin` is true): drain and resume a GPU.
+
+Must work in light and dark (`prefers-color-scheme`) and on a phone-width screen.
+
+## Conventions
+
+JSON bodies. Sizes in MiB. Times are Unix seconds. Errors: `{"error": "text"}` with 400, 401, 403, 404 or 409.
+A non-admin sees only their own jobs; other users' allocations have `job_id`, `user` and `label` set to `null`.
+A job that belongs to someone else returns 404.
+
+## Endpoints
+
+### `POST /api/session` `{"code": "..."}`
+```json
+{"token": "...", "user": "alice", "uid": 1000, "admin": false, "expires_at": 1797000000}
+```
+`GET /api/session` returns the same without `token`. `DELETE /api/session` logs out.
+
+### `GET /api/status` (poll every 2 s while visible)
+```json
+{
+  "version": "2.0.0",
+  "error": null,
+  "cpus": 48, "cpus_reserved": 6,
+  "ram_total_mib": 257559, "ram_available_mib": 187520,
+  "gpus": [
+    {"index": 0, "name": "NVIDIA GeForce RTX 4090", "total_mib": 24084, "free_mib": 603, "util_pct": 0,
+     "drained": null,
+     "allocations": [{"job_id": "12", "user": "alice", "label": "render-a", "vram_mib": 18432}]},
+    {"index": 1, "name": "NVIDIA GeForce RTX 4090", "total_mib": 24067, "free_mib": 22609, "util_pct": 4,
+     "drained": {"reason": "fan", "by": "root", "at": 1796990000}, "allocations": []}
+  ],
+  "services": [
+    {"name": "llm", "state": "running", "gpus": [0], "vram_mib": 20480, "in_flight": 1, "waiting": 0,
+     "listen": "127.0.0.1:8090", "detail": ""}
+  ]
+}
+```
+Service states: `stopped`, `starting`, `running`, `draining`, `stopping`.
+
+### `GET /api/jobs?state=&before=<id>&limit=50` (newest first)
+```json
+{"jobs": [
+  {"id": "12", "user": "alice", "name": "render-a", "kind": "submit", "class": "batch", "state": "running",
+   "gpus": [0], "vram_mib": 18432, "ram_mib": 8192, "cpus": 4, "detail": "",
+   "submitted_at": 1796990000, "started_at": 1796990010, "ended_at": null, "time_limit_s": 14400,
+   "estimated_start_at": null}
+ ],
+ "next_before": null}
+```
+- `id` is a string; array tasks look like `"12_7"`.
+- `kind`: `run`, `submit`, `hold`. `class`: `interactive`, `batch`.
+- `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
+- `detail`: why it waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`).
+
+### `GET /api/jobs/{id}`
+One job object, plus `"cmd": ["python", "x.py"]` and `"cwd": "/home/alice"`.
+
+### `POST /api/jobs/{id}/cancel`
+Returns `{}`; 409 if already ended.
+
+### `GET /api/jobs/{id}/log?offset=<bytes>`
+```json
+{"data": "frame 1\nframe 2\n", "next_offset": 16, "eof": false}
+```
+Without `offset`, returns the last 64 KiB. Poll with `next_offset` until `eof`. Keep a bounded buffer in the page.
+
+### `GET /api/usage?days=30`
+```json
+{"days": [{"date": "2026-12-23", "gpu_hours": 5.5, "cpu_hours": 40.0}],
+ "users": [{"user": "alice", "gpu_hours": 12.5, "cpu_hours": 90.0, "share": 1, "fair_factor": 0.62}]}
+```
+A non-admin gets only their own numbers.
+
+### `POST /api/gpus/{index}/drain` `{"reason": "fan", "now": false}` and `POST /api/gpus/{index}/resume`
+Admin only. Return `{}`. `now: true` also stops the jobs on that card.
