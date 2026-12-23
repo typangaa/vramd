@@ -3,7 +3,7 @@
 //! plain process groups without limits, for machines without a user manager.
 //! In system mode `Helper` asks the root helper to run units as other users.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -214,6 +214,13 @@ impl Runner {
             bare_hold: bare,
         };
         ask(socket, &adopt).await.map(drop)
+    }
+
+    pub async fn devices(&self, cards: BTreeMap<String, Vec<u32>>) -> Result<()> {
+        let Runner::Helper(socket) = self else {
+            return Ok(());
+        };
+        ask(socket, &Request::Devices { cards }).await.map(drop)
     }
 
     /// Kill what is left of a unit and forget it, with its log if `drop_log`

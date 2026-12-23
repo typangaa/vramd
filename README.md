@@ -80,7 +80,8 @@ exceed `window_days` when `gpu_hours` is used. Admins are limited too.
 ## Multi-user (preview)
 
 **Preview: do not rely on it to keep users apart yet.** Device permissions are
-not enforced on the host, so a user can still reach any card from outside a job.
+not enforced on the host unless the helper runs with `--enforce-devices`, so a user can
+still reach any card from outside a job.
 
 In system mode one daemon serves every local user. It runs unprivileged as the
 `vramd` user; `vramd helper`, the only part running as root, starts each job as

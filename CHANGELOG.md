@@ -34,8 +34,9 @@
   are deleted.
 - `vramd doctor`: read-only checks of an installation.
 - Root helper: optional host-wide device enforcement (`--enforce-devices`,
-  `--always USER`, off by default) through ACLs on the NVIDIA device nodes. The
-  daemon does not call it yet.
+  `--always USER`, off by default) through ACLs on the NVIDIA device nodes. In
+  system mode the daemon tells it who holds which card (before a start, after
+  a lease ends, and every 5 s).
 
 - Per-user limits: `[limits]` with group and user overrides (cards, CPUs, RAM,
   running and queued jobs, time limits, card-hours). `--time` for
