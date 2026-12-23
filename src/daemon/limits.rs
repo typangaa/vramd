@@ -85,11 +85,7 @@ impl Daemon {
 
     pub fn why(&self, who: &Caller, id: u64) -> Result<status::Why> {
         let mut inner = self.lock();
-        let live = inner.own(who, id)?.map(|j| j.rec.clone());
-        let rec = match live {
-            Some(rec) => rec,
-            None => inner.store.job(id)?.context(jobs::NO_SUCH_JOB)?,
-        };
+        let rec = inner.record(who, id)?;
         Ok(status::Why {
             state: format!("{:?}", rec.state).to_lowercase(),
             detail: rec.detail.clone(),

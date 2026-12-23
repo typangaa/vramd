@@ -84,6 +84,31 @@ impl Job {
         self.rec.detail = detail;
     }
 
+    /// Tell it to leave; grace runs from now.
+    pub fn stop(&mut self, why: &str) {
+        self.rec.state = State::Stopping;
+        self.rec.detail = why.into();
+        self.stop_since = Some(Instant::now());
+    }
+
+    /// Back into the queue, without cards.
+    pub fn requeue(&mut self, why: &str) {
+        self.rec.state = State::Queued;
+        self.rec.gpus.clear();
+        self.rec.detail = why.into();
+    }
+
+    /// End a job that never got to run, and tell an attached client why.
+    pub fn refuse(&mut self, reason: String) {
+        self.send(Event::Waiting {
+            reason: reason.clone(),
+        });
+        self.send(Event::Revoke { grace_s: 0 });
+        self.events = None;
+        self.rec.state = State::Failed;
+        self.rec.detail = reason;
+    }
+
     pub fn unit(&self) -> String {
         match self.rec.ask.kind {
             Kind::Submit => format!("vramd-job-{}.service", self.rec.id),
@@ -154,6 +179,14 @@ impl Inner {
             bail!(NO_SUCH_JOB);
         }
         Ok(self.jobs.get_mut(&id))
+    }
+
+    /// Job `id`, finished or not, if `who` may see it.
+    pub(super) fn record(&mut self, who: &Caller, id: u64) -> Result<store::Job> {
+        match self.own(who, id)? {
+            Some(job) => Ok(job.rec.clone()),
+            None => self.store.job(id)?.context(NO_SUCH_JOB),
+        }
     }
 
     fn unfinished(&mut self, who: &Caller, id: u64) -> Result<&mut Job> {
@@ -360,8 +393,7 @@ impl Daemon {
                 State::Running if self.system || !job.rec.ask.cmd.is_empty() => {
                     job.rec.state = State::Stopping;
                     job.stop_since = Some(Instant::now());
-                    let (runner, unit) = (self.runner.clone(), job.unit());
-                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                    self.stop_unit(job, false);
                 }
                 State::Running | State::Stopping if !self.system && job.rec.ask.cmd.is_empty() => {
                     job.settle();
@@ -390,13 +422,10 @@ impl Daemon {
                 job.events = None;
             }
             State::Running => {
-                job.rec.state = State::Stopping;
-                job.rec.detail = "cancelled".into();
-                job.stop_since = Some(Instant::now());
+                job.stop("cancelled");
                 job.send(Event::Revoke { grace_s });
                 if job.rec.ask.kind == Kind::Submit {
-                    let (runner, unit) = (self.runner.clone(), job.unit());
-                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                    self.stop_unit(job, false);
                 }
             }
             _ => {}

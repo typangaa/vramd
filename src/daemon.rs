@@ -292,13 +292,7 @@ impl Daemon {
             {
                 continue;
             }
-            job.send(Event::Waiting {
-                reason: reason.clone(),
-            });
-            job.send(Event::Revoke { grace_s: 0 });
-            job.events = None;
-            job.rec.state = State::Failed;
-            job.rec.detail = reason;
+            job.refuse(reason);
         }
     }
 
@@ -631,15 +625,12 @@ impl Daemon {
                     s.handle.set_state(Svc::Draining);
                 }
             } else if let Some(job) = inner.jobs.get_mut(id) {
-                job.rec.state = State::Stopping;
-                job.rec.detail = PREEMPTED.into();
-                job.stop_since = Some(Instant::now());
+                job.stop(PREEMPTED);
                 job.send(Event::Revoke {
                     grace_s: self.config.daemon.grace_s,
                 });
                 if job.rec.ask.kind == Kind::Submit {
-                    let (runner, unit) = (self.runner.clone(), job.unit());
-                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                    self.stop_unit(job, false);
                 }
             }
         }
@@ -651,8 +642,7 @@ impl Daemon {
         }
 
         for (id, gpus) in decision.grants {
-            let index = (u64::MAX - id) as usize;
-            if index < inner.servers.len() {
+            if let Some(index) = server_of(id) {
                 let s = &mut inner.servers[index];
                 s.active = true;
                 s.busy = true;
@@ -671,8 +661,7 @@ impl Daemon {
             if snap_failed && reason.contains("cards of that size") {
                 reason = "waiting: GPUs cannot be read".into();
             }
-            let index = (u64::MAX - id) as usize;
-            if let Some(s) = inner.servers.get_mut(index) {
+            if let Some(s) = server_of(id).map(|i| &mut inner.servers[i]) {
                 // Say why, or clients just wait with nothing to go on.
                 if s.detail != reason {
                     eprintln!("vramd: {} cannot start: {reason}", s.cfg.name);
@@ -820,9 +809,7 @@ impl Daemon {
         if let Some(job) = inner.jobs.get_mut(&id) {
             let Some(result) = result else {
                 if job.rec.state == State::Running {
-                    job.rec.state = State::Queued;
-                    job.rec.gpus.clear();
-                    job.rec.detail = why.into();
+                    job.requeue(why);
                 } else {
                     job.settle();
                 }
@@ -834,8 +821,7 @@ impl Daemon {
                     job.spawned = true;
                     // Cancelled while it was starting.
                     if job.rec.state != State::Running {
-                        let (runner, unit) = (self.runner.clone(), job.unit());
-                        tokio::spawn(async move { runner.stop(&unit, false).await });
+                        self.stop_unit(job, false);
                     }
                 }
                 Err(e) => {

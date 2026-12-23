@@ -130,17 +130,11 @@ impl Daemon {
         match result {
             Ok(()) => job.send(granted(&job.rec, unit, true)),
             Err(e) if unreachable(&e) => {
-                job.rec.state = State::Queued;
-                job.rec.gpus.clear();
-                job.rec.detail = "waiting: the helper is down".into();
+                job.requeue("waiting: the helper is down");
             }
             Err(e) => {
                 let reason = format!("could not confine the command: {e:#}");
-                job.rec.state = State::Failed;
-                job.rec.detail = reason.chars().take(500).collect();
-                job.send(Event::Waiting { reason });
-                job.send(Event::Revoke { grace_s: 0 });
-                job.events = None;
+                job.refuse(reason.chars().take(500).collect());
             }
         }
         inner.sync();
@@ -188,14 +182,7 @@ impl Daemon {
     /// The next piece of a submitted job's log from `offset`, where the one
     /// after starts, and whether the job had ended before this was read.
     pub async fn log(&self, who: &Caller, id: u64, offset: u64) -> Result<(Vec<u8>, u64, bool)> {
-        let rec = {
-            let mut inner = self.lock();
-            match inner.own(who, id)?.map(|j| j.rec.clone()) {
-                Some(rec) => Some(rec),
-                None => inner.store.job(id)?,
-            }
-        };
-        let rec = rec.context(jobs::NO_SUCH_JOB)?;
+        let rec = self.lock().record(who, id)?;
         if rec.ask.kind != Kind::Submit {
             bail!("only submitted jobs have logs");
         }
