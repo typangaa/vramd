@@ -65,7 +65,8 @@ as new as the build machine's; the release package holds a static binary.
 
 - **Upgrade:** install the newer package. Both services restart; running jobs
   keep running and the database and your config stay.
-- **Remove:** `apt remove vramd` stops both services. Jobs already running keep
+- **Remove:** `apt remove vramd` stops both services (installing again enables
+  them again). Jobs already running keep
   running, unmanaged (the removal names them). Data, config and the user stay.
 - **Purge:** `apt purge vramd` also deletes `/var/lib/vramd`, `/var/log/vramd`,
   `/etc/vramd` (everything in it) and the `vramd` user and group.
@@ -226,7 +227,11 @@ share of the machine (cards, CPUs or RAM, whichever is largest) is remembered
 with a 7-day half-life and weighed against `share`; long waits count a little.
 `vramd why ID` shows the score.
 
-Restart the daemon after changing the config. Jobs survive the restart.
+A user's groups are read at each submit. Restart the daemon after changing the
+config; jobs survive the restart.
+
+Time the machine spends suspended counts neither against a time limit nor as
+usage.
 
 ## LLM servers
 
@@ -384,6 +389,14 @@ Read [SECURITY.md](SECURITY.md) before sharing a machine. In short:
 
 `vramd doctor` reports what is unsafe or broken in an installation, and changes
 nothing.
+
+## Not implemented yet
+
+- `cancel` on an array ends one task, not the whole array, and tasks have plain
+  numeric ids.
+- Draining never stops running jobs (there is no `drain --now`).
+- No config reload: restart the daemon.
+- No estimated start time for a waiting job.
 
 ## Compared with Slurm
 
