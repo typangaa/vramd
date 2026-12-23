@@ -84,3 +84,37 @@ sis() { [ "$(sjob "$1" state)" = "$2" ]; }
 swait() { wait_for "system job $1 to be $2" sis "$1" "$2"; }
 ssubmit() { local user=$1; shift; sys "$user" submit --cpus 1 --ram 200M "$@"; }
 no_units() { [ -z "$(systemctl list-units --all --no-legend 'vramd-job-*' 'vramd-run-*')" ]; }
+
+# sys_config <<TOML: add to the system daemon's config and restart it. sys_reset,
+# for an EXIT trap, ends every job left and puts the old config back.
+sys_config() {
+    [ -f /root/config.saved ] || cp /etc/vramd/config.toml /root/config.saved
+    { cat /root/config.saved; cat; } >/etc/vramd/config.toml
+    sys_restart
+}
+sys_restart() {
+    systemctl reset-failed vramd 2>/dev/null || true
+    systemctl restart vramd
+    wait_for "system daemon" sys alice status
+}
+sys_reset() {
+    set +e
+    local id
+    for id in $(sys carol status --json | python3 -c 'import json,sys
+print(*[j["id"] for j in json.load(sys.stdin)["jobs"] if j["state"] in ("queued", "running")])'); do
+        sys carol cancel "$id"
+    done
+    wait_for "no units" no_units
+    [ -f /root/config.saved ] && mv /root/config.saved /etc/vramd/config.toml
+    sys_restart
+}
+# same_as_none USER WORDS... ID: USER is refused job ID exactly as a job that
+# does not exist.
+same_as_none() {
+    local user=$1 id=${*: -1} hers none
+    local words=("${@:2:$#-2}")
+    hers=$(sys "$user" "${words[@]}" "$id" 2>&1) && fail "$user could ${words[*]} job $id"
+    none=$(sys "$user" "${words[@]}" 99999 2>&1) && fail "$user: ${words[*]} 99999 worked"
+    eq "$user ${words[*]} as for no job" "$hers" "$none"
+    grep -q 'no such job' <<<"$hers" || fail "$user ${words[*]}: $hers"
+}

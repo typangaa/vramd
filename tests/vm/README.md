@@ -29,7 +29,9 @@ Users: `alice` (runs vramd in user mode, set up by `setup.sh`), `bob`, `carol`
 The `*-helper*` scripts cover system mode: they install the units from
 `packaging/system/`, talk to `vramd helper` as the `vramd` user, and use stand-in
 device nodes under `/dev/vramd-fake`. The `*-system*` scripts then run the daemon
-in system mode, with `carol` as admin through the group `vramd-admin`.
+in system mode, with `carol` as admin through the group `vramd-admin`: jobs and
+restarts, per-user limits and what each user is told (85), gate keys (86), the
+web interface (87) and device enforcement driven by the daemon (88).
 
 The `deb/*.sh` scripts test the Debian package. `run.sh` builds two with
 `scripts/build-deb.sh` from the same binary, the current version and one with
