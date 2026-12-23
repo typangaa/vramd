@@ -97,6 +97,8 @@ pub struct Daemon {
     fake_users: bool,
     inner: Mutex<Inner>,
     pub keys: crate::gate::Keys,
+    /// Addresses of ours that another program holds.
+    pub unbound: Mutex<BTreeSet<String>>,
     /// Card access last sent to the helper, and when; held while sending.
     #[allow(clippy::type_complexity)]
     devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
@@ -208,6 +210,7 @@ impl Daemon {
         Ok(Arc::new(Self {
             keys: Arc::new(std::sync::RwLock::new(inner.store.hashes()?)),
             runner,
+            unbound: Mutex::default(),
             config,
             dir,
             system,

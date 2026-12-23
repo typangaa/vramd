@@ -137,6 +137,9 @@ enum Cmd {
         gpu_proc: PathBuf,
         #[arg(long, default_value = "/dev")]
         dev: PathBuf,
+        /// Services it may start and stop are those named here.
+        #[arg(long, default_value = "/etc/vramd/config.toml")]
+        config: PathBuf,
         /// Start no job for members of this group (repeatable).
         #[arg(long, value_name = "NAME")]
         refuse_group: Vec<String>,
@@ -463,6 +466,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Helper {
             gpu_proc,
             dev,
+            config,
             refuse_group,
             enforce_devices,
             always,
@@ -472,6 +476,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 log_dir: helper::LOG_DIR.into(),
                 gpu_proc,
                 dev,
+                config,
                 enforce: enforce_devices.then_some(always),
             };
             helper::run(settings, &refuse_group).await?;

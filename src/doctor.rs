@@ -10,6 +10,7 @@ use tokio::process::Command;
 use crate::config::{Config, Control, Service};
 use crate::daemon::entry;
 use crate::probe::GpuInfo;
+use crate::status::Status;
 use crate::{helper, paths, probe};
 
 #[derive(Default)]
@@ -74,6 +75,12 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         unit_checks(&mut r, &config).await;
     }
     database_check(&mut r, system);
+    // What the running daemon knows to be wrong, such as a port held by another.
+    let socket = paths::client_socket();
+    let asked = crate::client::json::<Status>(&socket, "GET", "/v1/status", vec![]);
+    if let Some(error) = asked.await.ok().and_then(|s| s.error) {
+        r.fail(format!("the daemon reports: {error}"));
+    }
     Ok(i32::from(r.failed))
 }
 

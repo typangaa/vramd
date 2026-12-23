@@ -114,7 +114,7 @@ impl Daemon {
         let limit = Duration::from_secs(cfg.start_timeout_s);
         let mut error = String::new();
         for attempt in 1..=STOP_TRIES {
-            let stop = self.runner.service(&cfg.control, false);
+            let stop = self.runner.service(cfg, false);
             let result = tokio::time::timeout(limit, stop)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")));
@@ -368,7 +368,7 @@ impl Daemon {
         let started = async {
             let deadline = Instant::now() + Duration::from_secs(cfg.start_timeout_s);
             if launch {
-                let start = self.runner.service(&cfg.control, true);
+                let start = self.runner.service(&cfg, true);
                 tokio::time::timeout(deadline - Instant::now(), start)
                     .await
                     .context("start command timed out")??;

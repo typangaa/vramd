@@ -478,6 +478,7 @@ impl Service {
             || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
         let bad = match &self.control {
             Control::Command { .. } if system => "system mode needs a systemd control",
+            Control::Systemd { user: Some(_), .. } if !system => "user needs system mode",
             _ if system && !self.keyed(true) && !local => "auth = none needs a loopback listen",
             _ => return Ok(()),
         };

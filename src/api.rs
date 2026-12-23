@@ -417,6 +417,30 @@ pub(crate) fn without_port(host: &str) -> &str {
     }
 }
 
+/// Serve on `addr` once it is ours: another program holding it, perhaps another
+/// user's, costs only what listens there, and `status` says so.
+async fn listen<F, S>(d: &Arc<Daemon>, addr: String, serve: S)
+where
+    S: FnOnce(TcpListener) -> F + Send + 'static,
+    F: std::future::IntoFuture<IntoFuture: Send> + Send + 'static,
+{
+    let mut bound = TcpListener::bind(&addr).await;
+    if let Err(e) = &bound {
+        eprintln!("vramd: cannot listen on {addr}, will keep trying: {e}");
+        d.unbound.lock().expect("lock").insert(addr.clone());
+    }
+    let d = d.clone();
+    tokio::spawn(async move {
+        while bound.is_err() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            bound = TcpListener::bind(&addr).await;
+        }
+        d.unbound.lock().expect("lock").remove(&addr);
+        eprintln!("vramd: listening on {addr}");
+        let _ = serve(bound.expect("bound")).into_future().await;
+    });
+}
+
 /// Bind everything, then schedule until SIGINT or SIGTERM.
 pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     if UnixStream::connect(socket).await.is_ok() {
@@ -432,18 +456,11 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
 
     let addr = daemon.config.daemon.dashboard.clone();
     if !addr.is_empty() {
-        let tcp = TcpListener::bind(&addr)
-            .await
-            .with_context(|| addr.clone())?;
         let app = crate::web::router(daemon.clone());
-        tokio::spawn(async move { axum::serve(tcp, app).await });
-        eprintln!("vramd: web on http://{addr}");
+        listen(&daemon, addr, |tcp| axum::serve(tcp, app)).await;
     }
 
     for (cfg, handle) in daemon.handles() {
-        let listener = TcpListener::bind(&cfg.listen)
-            .await
-            .with_context(|| format!("service {}: {}", cfg.name, cfg.listen))?;
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
         let access = crate::gate::Access {
             keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
@@ -456,20 +473,24 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
                 .transpose()
                 .context("backend_key_file")?,
         };
-        tokio::spawn(crate::gate::serve(
-            listener,
-            cfg.backend,
-            handle,
-            cfg.health_path,
-            [&cfg.resize, &cfg.restore]
-                .into_iter()
-                .flatten()
-                .filter_map(|h| h.path_prefix())
-                .collect(),
-            Duration::from_secs(cfg.max_hold_s),
-            Duration::from_secs(cfg.response_timeout_s),
-            access,
-        ));
+        let reserved = [&cfg.resize, &cfg.restore]
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h.path_prefix())
+            .collect();
+        listen(&daemon, cfg.listen, move |tcp| {
+            crate::gate::serve(
+                tcp,
+                cfg.backend,
+                handle,
+                cfg.health_path,
+                reserved,
+                Duration::from_secs(cfg.max_hold_s),
+                Duration::from_secs(cfg.response_timeout_s),
+                access,
+            )
+        })
+        .await;
     }
 
     tokio::spawn(daemon.clone().run());
