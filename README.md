@@ -303,6 +303,9 @@ whoever is using it. `hold` takes the card regardless.
 `auth = "key"` (the default in system mode; `"none"` in single-user mode) makes
 the gate answer `401` unless the request has `Authorization: Bearer KEY`, as
 OpenAI-style clients send it. The gate removes that header before forwarding.
+Without keys the gate refuses browser requests from pages of other sites (by
+`Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
+
 Each user makes their own keys (an admin sees and revokes all):
 
 ```sh

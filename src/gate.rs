@@ -145,6 +145,18 @@ fn canonical(path: &str) -> Option<String> {
     Some(out)
 }
 
+/// A browser sent this for a page that is neither the gate's nor this machine's.
+fn cross_site(headers: &HeaderMap) -> bool {
+    let get = |name| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    match get("origin") {
+        Some(origin) => {
+            let page = origin.split_once("://").map_or("", |o| o.1);
+            get("host") != Some(page) && !crate::api::is_local_name(page)
+        }
+        None => get("sec-fetch-site") == Some("cross-site"),
+    }
+}
+
 async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
     if gate.local_only && !crate::api::is_local_host(request.headers()) {
         return error(StatusCode::FORBIDDEN, "unexpected Host header");
@@ -154,6 +166,10 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             StatusCode::NOT_IMPLEMENTED,
             "protocol upgrades are not supported",
         );
+    }
+    // With keys a page has none to send; without, this is all that stops it.
+    if gate.access.keys.is_none() && cross_site(request.headers()) {
+        return error(StatusCode::FORBIDDEN, "cross-site browser request");
     }
     if !gate.reserved.is_empty() {
         let Some(path) = canonical(request.uri().path()) else {

@@ -281,3 +281,27 @@ async fn no_spelling_reaches_a_reserved_path() {
         assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
     }
 }
+
+#[tokio::test]
+async fn without_keys_other_sites_are_refused() {
+    let (backend, _finish) = backend().await;
+    let (addr, _h) = gate(backend, State::Running, Duration::from_secs(1)).await;
+    for headers in [
+        "origin: https://evil.example\r\n",
+        "origin: null\r\n",
+        "origin: http://localhost.evil.example:80\r\n",
+        "sec-fetch-site: cross-site\r\n",
+    ] {
+        let answer = read_all(send_with(&addr, "/v1/chat", headers).await).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{headers}: {answer}");
+    }
+    for headers in [
+        "",
+        "origin: http://localhost:3000\r\nsec-fetch-site: same-site\r\n",
+        "origin: http://127.0.0.1:3000\r\nsec-fetch-site: cross-site\r\n",
+        "sec-fetch-site: none\r\n",
+    ] {
+        let answer = read_all(send_with(&addr, "/v1/chat", headers).await).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{headers}: {answer}");
+    }
+}

@@ -411,6 +411,11 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
+    is_local_name(host)
+}
+
+/// Whether `host[:port]` names this machine.
+pub(crate) fn is_local_name(host: &str) -> bool {
     let name = match host.rsplit_once(':') {
         Some((n, port)) if port.parse::<u16>().is_ok() => n,
         _ => host,
