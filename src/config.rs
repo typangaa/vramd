@@ -1,11 +1,13 @@
 //! TOML configuration.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 use crate::model::{Class, GpuSelect, Request, MAX_CPUS, MAX_MIB};
+use crate::policy::{Limits, Quota};
 use crate::sched::Headroom;
 
 /// Parse `512M`, `8G`, `1.5G` or a bare MiB number into MiB.
@@ -41,9 +43,172 @@ fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     }
 }
 
+/// Longer than any time limit that means something (100 years).
+const MAX_SECS: u64 = 100 * 365 * 86_400;
+
+/// Parse `45s`, `90m`, `2h`, `3d` or `D-H` (`1-12`) into seconds.
+pub fn parse_duration(s: &str) -> Result<u64> {
+    let s = s.trim();
+    let bad = || format!("bad duration {s:?}: use e.g. 90m, 2h, 3d or 1-12");
+    let number = |n: &str| n.parse::<u64>().ok().with_context(bad);
+    let secs = if let Some((days, hours)) = s.split_once('-') {
+        let hours = number(hours)?;
+        (hours < 24)
+            .then_some(hours * 3600)
+            .and_then(|h| number(days).ok()?.checked_mul(86_400)?.checked_add(h))
+    } else {
+        let unit = s.chars().last().with_context(bad)?;
+        let scale = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            _ => bail!(bad()),
+        };
+        number(&s[..s.len() - 1])?.checked_mul(scale)
+    };
+    secs.filter(|&n| n > 0 && n <= MAX_SECS).with_context(bad)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(transparent)]
+struct Size(#[serde(deserialize_with = "size")] u64);
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(try_from = "String")]
+struct Secs(u64);
+
+impl TryFrom<String> for Secs {
+    type Error = anyhow::Error;
+
+    fn try_from(s: String) -> Result<Self> {
+        parse_duration(&s).map(Secs)
+    }
+}
+
+/// A TOML table whose entries keep their file order.
+#[derive(Debug, Clone)]
+struct InOrder<T>(Vec<(String, T)>);
+
+impl<T> Default for InOrder<T> {
+    fn default() -> Self {
+        InOrder(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for InOrder<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
+            type Value = InOrder<T>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut all = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    all.push(entry);
+                }
+                Ok(InOrder(all))
+            }
+        }
+        d.deserialize_map(Visit(std::marker::PhantomData))
+    }
+}
+
+/// `[limits]`, and each `[limits.group.X]` and `[limits.user.X]`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitSet {
+    max_gpus: Option<u32>,
+    max_cpus: Option<u32>,
+    max_ram: Option<Size>,
+    max_running: Option<u32>,
+    max_queued: Option<u32>,
+    max_time: Option<Secs>,
+    default_time: Option<Secs>,
+    max_hold: Option<Secs>,
+    gpu_hours: Option<f64>,
+    window_days: Option<u32>,
+    interactive: Option<bool>,
+    share: Option<u32>,
+    /// Only in `[limits]` itself.
+    group: InOrder<LimitSet>,
+    user: BTreeMap<String, LimitSet>,
+}
+
+impl LimitSet {
+    fn check(&self, at: &str) -> Result<()> {
+        let zero = [
+            ("max_cpus", self.max_cpus == Some(0)),
+            ("max_ram", self.max_ram.is_some_and(|r| r.0 == 0)),
+            ("max_running", self.max_running == Some(0)),
+            ("max_queued", self.max_queued == Some(0)),
+            ("window_days", self.window_days == Some(0)),
+            ("share", self.share == Some(0)),
+        ];
+        if let Some((key, _)) = zero.iter().find(|(_, zero)| *zero) {
+            bail!("{at}: {key} must be above 0");
+        }
+        if self.gpu_hours.is_some_and(|h| !h.is_finite() || h < 0.0) {
+            bail!("{at}: gpu_hours must be 0 or more");
+        }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
+        self.check("[limits]")?;
+        let groups = self.group.0.iter().map(|(n, s)| ("group", n, s));
+        let users = self.user.iter().map(|(n, s)| ("user", n, s));
+        for (kind, name, set) in groups.chain(users) {
+            let at = format!("[limits.{kind}.{name}]");
+            if !set.group.0.is_empty() || !set.user.is_empty() {
+                bail!("{at}: cannot nest group or user tables");
+            }
+            set.check(&at)?;
+        }
+        Ok(())
+    }
+
+    /// Per key: the user, then the first group in file order that they are
+    /// in, then `[limits]` itself.
+    pub fn resolve(&self, user: &str, groups: &[String]) -> Limits {
+        let group = self.group.0.iter().find(|(name, _)| groups.contains(name));
+        let sets = [self.user.get(user), group.map(|(_, s)| s), Some(self)];
+        macro_rules! key {
+            ($field:ident) => {
+                sets.iter().flatten().find_map(|s| s.$field)
+            };
+        }
+        let unset = Limits::default();
+        Limits {
+            quota: Quota {
+                max_gpus: key!(max_gpus),
+                max_cpus: key!(max_cpus),
+                max_ram_mib: key!(max_ram).map(|r| r.0),
+                max_running: key!(max_running),
+            },
+            max_queued: key!(max_queued),
+            max_time_s: key!(max_time).map(|t| t.0),
+            default_time_s: key!(default_time).map(|t| t.0),
+            max_hold_s: key!(max_hold).map(|t| t.0),
+            gpu_hours: key!(gpu_hours).unwrap_or(unset.gpu_hours),
+            window_days: key!(window_days).unwrap_or(unset.window_days),
+            interactive: key!(interactive).unwrap_or(unset.interactive),
+            share: key!(share).unwrap_or(unset.share),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub limits: LimitSet,
     pub daemon: Daemon,
     pub headroom: HeadroomConfig,
     pub defaults: Defaults,
@@ -212,6 +377,7 @@ impl Config {
         if config.defaults.ram == 0 || config.defaults.cpus == 0 {
             bail!("[defaults] ram and cpus must be above 0");
         }
+        config.limits.validate()?;
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
@@ -264,6 +430,55 @@ mod tests {
         assert_eq!(parse_mib("512").unwrap(), 512);
         assert!(parse_mib("-1G").is_err());
         assert!(parse_mib("lots").is_err());
+    }
+
+    #[test]
+    fn durations() {
+        for (text, secs) in [("45s", 45), ("90m", 5400), ("2h", 7200), ("3d", 259_200)] {
+            assert_eq!(parse_duration(text).unwrap(), secs);
+        }
+        assert_eq!(parse_duration("1-12").unwrap(), 129_600);
+        for bad in ["", "90", "0m", "-1h", "1-24", "1.5h", "2w", "h", "é"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
+        assert!(parse_duration("18446744073709551615d").is_err());
+        assert!(parse_duration("18446744073709551615-1").is_err());
+    }
+
+    #[test]
+    fn limits_resolve_per_key_with_groups_in_file_order() {
+        let c = Config::parse(
+            "[limits]\nmax_gpus = 1\nmax_ram = '128G'\nmax_time = '3d'\n\
+             [limits.group.zeta]\nmax_gpus = 2\ninteractive = false\n\
+             [limits.group.alpha]\nmax_gpus = 3\nshare = 9\n\
+             [limits.user.alice]\nshare = 2",
+        )
+        .unwrap();
+        let groups = ["alpha".to_string(), "zeta".to_string()];
+        let l = c.limits.resolve("alice", &groups);
+        assert_eq!(
+            (l.quota.max_gpus, l.share, l.interactive),
+            (Some(2), 2, false)
+        );
+        assert_eq!(l.quota.max_ram_mib, Some(128 * 1024));
+        assert_eq!(l.max_time_s, Some(259_200));
+        assert_eq!(c.limits.resolve("bob", &[]).quota.max_gpus, Some(1));
+        let none = Config::default().limits.resolve("bob", &groups);
+        assert_eq!(none, Limits::default());
+    }
+
+    #[test]
+    fn bad_limits_are_refused() {
+        for bad in [
+            "[limits]\nmax_gpu = 1",
+            "[limits]\nshare = 0",
+            "[limits]\nmax_time = '4'",
+            "[limits]\ngpu_hours = -1.0",
+            "[limits.user.a]\nmax_running = 0",
+            "[limits.user.a.user.b]\nshare = 1",
+        ] {
+            assert!(Config::parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
