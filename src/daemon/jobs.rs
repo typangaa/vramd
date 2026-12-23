@@ -54,6 +54,11 @@ impl Job {
         self.rec.detail == PREEMPTED
     }
 
+    /// Being stopped for something it did, so never to be run again.
+    pub fn at_fault(&self) -> bool {
+        [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str())
+    }
+
     /// The end of a job. Only an exit 0 that nobody forced, or letting go of a
     /// hold without a command, is success.
     pub fn settle(&mut self) {
@@ -61,7 +66,7 @@ impl Job {
             Some("cancelled")
         } else if self.preempted() {
             Some(PREEMPTED)
-        } else if [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str()) {
+        } else if self.at_fault() {
             Some(self.rec.detail.as_str())
         } else {
             None

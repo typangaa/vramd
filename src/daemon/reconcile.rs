@@ -61,7 +61,7 @@ pub(super) fn restore(
         // Recorded as started, but its output was never opened: it never ran.
         // (System mode also tells by the unit, in `reap`: a requeued job has a log.)
         let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
-        let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
+        let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
             job.rec.state = State::Failed;
             job.rec.detail = "lost in a reboot".into();
@@ -184,7 +184,7 @@ impl Daemon {
             // The helper knows no unit of it, and an old log proves nothing: a
             // requeued job may have been recorded as started just before a crash.
             let unknown = self.system && seen.is_some_and(|u| u.exit.is_none());
-            let requeue = job.rec.ask.requeue && !job.rec.cancelled;
+            let requeue = job.rec.ask.requeue && !job.rec.cancelled && !job.at_fault();
             if requeue && (job.preempted() || unknown) {
                 job.requeue(match unknown && !job.preempted() {
                     true => "queued again: it had not started",

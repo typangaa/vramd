@@ -1945,3 +1945,22 @@ fn a_job_that_ended_inside_its_limit_while_the_daemon_was_away_is_done() {
     d.child = spawn(d.dir.path());
     d.job_state(id, "done");
 }
+
+#[test]
+fn a_job_past_its_time_limit_is_not_run_again_after_a_reboot() {
+    let config = PLAIN.replace("grace_s = 2", "grace_s = 20");
+    let tools = [("systemd-run", FAKE_RUN), ("systemctl", FAKE_CTL)];
+    let mut d = Daemon::start_with(&config, &tools);
+    let flags = ["--no-gpu", "--requeue", "--time", "1s"];
+    let id = d.submit(&flags, "trap '' TERM; sleep 30");
+    d.job_state(id, "stopping");
+    kill9(&mut d);
+    let pid = std::fs::read_to_string(d.path("bin/vramd-job-1.service.pid")).unwrap();
+    let group = format!("-{}", pid.trim());
+    let kill = Command::new("kill").args(["-KILL", "--", &group]).status();
+    assert!(kill.unwrap().success());
+    std::fs::write(d.path("state/boot_id"), "an earlier boot").unwrap();
+    d.child = spawn(d.dir.path());
+    let s = d.job_state(id, "failed"); // how `status` shows a timeout
+    assert_eq!(job(&s, id)["detail"], "time limit");
+}
