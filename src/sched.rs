@@ -211,8 +211,8 @@ pub fn schedule_elastic(
         };
         let refused = never_fits(host, room, &w.req)
             .or_else(|| w.held.clone())
-            .or_else(|| over_limit(w, &plan.held, &claiming))
             .or_else(|| drained(host, room, &w.req))
+            .or_else(|| over_limit(w, &plan.held, &mut claiming))
             .or_else(|| full.then(|| "waiting behind earlier requests".into()));
         if let Some(reason) = refused {
             out.blocked.push((w.id, reason));
@@ -286,9 +286,24 @@ pub fn schedule_elastic(
     out
 }
 
-/// Quota and array limit, counting what the user holds and has claimed, so
-/// that a later job cannot use up what an earlier one is waiting for.
-fn over_limit(w: &Waiter, held: &[Holder], claiming: &[&Waiter]) -> Option<String> {
+/// Array limit and quota, counting what the user holds and has claimed, so
+/// that a later job cannot use up what an earlier one is waiting for. A job
+/// over quota claims its part of it too.
+fn over_limit<'a>(
+    w: &'a Waiter,
+    held: &[Holder],
+    claiming: &mut Vec<&'a Waiter>,
+) -> Option<String> {
+    if let Some((array, limit)) = w.array {
+        let tasks = held.iter().filter(|h| h.array == Some(array)).count()
+            + claiming
+                .iter()
+                .filter(|c| c.array.is_some_and(|(a, _)| a == array))
+                .count();
+        if tasks >= limit as usize {
+            return Some(format!("waiting: array limit of {limit} tasks"));
+        }
+    }
     let mut used = Tally::default();
     for h in held.iter().filter(|h| h.user == w.user) {
         used.add(&h.req);
@@ -296,16 +311,9 @@ fn over_limit(w: &Waiter, held: &[Holder], claiming: &[&Waiter]) -> Option<Strin
     for c in claiming.iter().filter(|c| c.user == w.user) {
         used.add(&c.req);
     }
-    if let Some(why) = policy::quota_block(&w.quota, used, &w.req) {
-        return Some(why);
-    }
-    let (array, limit) = w.array?;
-    let tasks = held.iter().filter(|h| h.array == Some(array)).count()
-        + claiming
-            .iter()
-            .filter(|c| c.array.is_some_and(|(a, _)| a == array))
-            .count();
-    (tasks >= limit as usize).then(|| format!("waiting: array limit of {limit} tasks"))
+    let why = policy::quota_block(&w.quota, used, &w.req)?;
+    claiming.push(w);
+    Some(why)
 }
 
 fn drained(host: &Host, room: &Headroom, req: &Request) -> Option<String> {

@@ -188,6 +188,15 @@ fn lower_ranked_jobs_never_delay_a_start() {
                 if cards == 1 && w.req.gpus == GpuSelect::Any(2) {
                     w.req.gpus = GpuSelect::Any(1);
                 }
+                // One owner under a quota. Only with every job needing a
+                // card: what a quota holds back reserves nothing of the
+                // machine, so others may delay it.
+                if seed % 2 == 0 {
+                    w.quota.max_gpus = Some(2);
+                    if w.req.gpus == GpuSelect::None {
+                        w.req.gpus = GpuSelect::Any(1);
+                    }
+                }
                 w
             })
             .collect();
@@ -530,6 +539,21 @@ fn nobody_starves() {
         }
     }
     panic!("the two-card job never started");
+}
+
+#[test]
+fn small_jobs_do_not_starve_their_owners_big_one() {
+    // One card of the two allowed is busy; an endless line of one-card jobs
+    // follows a two-card job.
+    let job = |id, cards| {
+        let mut w = waiter(id, GpuSelect::Any(cards), 20_000, Some(10));
+        w.quota.max_gpus = Some(2);
+        w
+    };
+    let running = [holder(&job(9, 1), vec![0], Some(5))];
+    let queue = [job(1, 2), job(2, 1), job(3, 1)];
+    let d = schedule(&host(2), &Headroom::default(), &running, &queue);
+    assert!(d.grants.is_empty(), "{d:?}");
 }
 
 #[test]
