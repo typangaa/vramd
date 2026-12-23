@@ -206,7 +206,33 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_group, lease_cards};
+    use super::*;
+
+    /// A daemon in system mode that never asks its helper, with one service.
+    fn system_daemon(dir: &Path) -> Arc<Daemon> {
+        let config = "[daemon]\ndashboard = ''\n[[service]]\nname = 'llm'\ngpus = [0]\n\
+                      vram = '20000M'\nlisten = '127.0.0.1:1'\nbackend = '127.0.0.1:2'\n\
+                      control = { systemd = 'llm.service' }\n";
+        Daemon::new(Config::parse(config).unwrap(), dir.into(), true).unwrap()
+    }
+
+    #[test]
+    fn a_service_outside_our_slice_gets_its_vram_in_system_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = system_daemon(dir.path());
+        let mut inner = daemon.lock();
+        inner.snapshot = serde_json::from_str(
+            r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":9000}],
+                "processes":[{"uuid":"a","pid":1,"used_mib":15000,
+                    "cgroup":"/user.slice/user-1000.slice/user@1000.service/app.slice/llm.service"}],
+                "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
+        )
+        .unwrap();
+        inner.servers[0].active = true;
+        inner.servers[0].handle.set_state(Svc::Running);
+        let holders = daemon.holders(&inner, &HashMap::new());
+        assert_eq!(holders[0].vram_used[&0], 15000);
+    }
 
     #[test]
     fn cards_map_to_the_users_holding_them() {
