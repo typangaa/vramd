@@ -522,6 +522,7 @@ impl Daemon {
                     && (j.rec.ask.kind == Kind::Submit || j.events.is_some())
                     // The unit of an earlier run is not reaped yet.
                     && !(self.system && usage.contains_key(&j.unit()))
+                    && !inner.reaping.contains(&j.rec.id)
             })
         };
         let grace = self.config.daemon.grace_s;

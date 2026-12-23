@@ -217,6 +217,38 @@ mod tests {
     }
 
     #[test]
+    fn a_job_is_not_granted_while_its_unit_is_being_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = system_daemon(dir.path());
+        let mut inner = daemon.lock();
+        let ask = serde_json::from_str(
+            r#"{"kind":"submit","name":"j","class":"batch",
+                "request":{"gpus":"none","vram_mib":0,"ram_mib":1,"cpus":1,"exclusive":false}}"#,
+        );
+        let new = store::NewJob {
+            uid: 1000,
+            gid: 1000,
+            user: "u".into(),
+            ask: ask.unwrap(),
+            limits: Default::default(),
+            client: None,
+            time_limit_s: None,
+            array: None,
+            after: Vec::new(),
+            created: 0,
+        };
+        let id = inner.store.insert(&new).unwrap()[0];
+        let rec = inner.store.job(id).unwrap().unwrap();
+        inner.jobs.insert(id, Job::new(rec, None));
+        let limits = daemon.config.limits.resolve("u", &[]);
+        inner.limits.insert(1000, limits);
+        assert_eq!(daemon.waiters(&inner, &HashMap::new()).len(), 1);
+        // A tick's unit list may no longer name it while a second reap runs.
+        inner.reaping.insert(id);
+        assert!(daemon.waiters(&inner, &HashMap::new()).is_empty());
+    }
+
+    #[test]
     fn a_service_outside_our_slice_gets_its_vram_in_system_mode() {
         let dir = tempfile::tempdir().unwrap();
         let daemon = system_daemon(dir.path());
