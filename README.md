@@ -45,6 +45,8 @@ vramd admin backup vramd-backup.db
 | `--cpus 8`, `--ram 32G` | reserved, and enforced except for `hold` | from `[defaults]` |
 | `--class batch\|interactive` | priority class | `batch` |
 | `--priority N` | order within a class | 0 |
+| `--nice N` | go after others of the same priority (instead of `--priority`) | 0 |
+| `--time 2h` | time limit (`hold` too): stopped, with grace, then `timeout` | `default_time` |
 | `--preemptible` | may be stopped for a more important request | off |
 | `--requeue` | `submit`: queue again after preemption | off |
 
@@ -54,11 +56,22 @@ A request that can never fit on this machine, headroom included, is refused with
 exit code 2; sizes and counts of 0 are refused too. A job is `done` only if its
 command exited 0; otherwise `vramd status` says `failed` and why.
 
+## Limits
+
+`[limits]` in the config sets what each user may do; `[limits.group.NAME]` and
+`[limits.user.NAME]` override it per key (user first, then the first matching
+group in file order). Keys: `max_gpus`, `max_cpus`, `max_ram`, `max_running`
+(held at once; the rest wait), `max_queued`, `max_time`, `default_time`,
+`max_hold`, `gpu_hours` per `window_days` (default 30), `interactive`, `share`.
+A request above a limit it could never meet, a time limit above `max_time` or
+too many queued jobs is refused. Nobody may have more than 1000 unfinished jobs.
+Groups are read once per user until the daemon restarts. `history_days` must
+exceed `window_days` when `gpu_hours` is used. Admins are limited too.
+
 ## Multi-user (preview)
 
 **Preview: do not rely on it to keep users apart yet.** Device permissions are
-not enforced on the host, so a user can still reach any card from outside a job,
-and there are no quotas, fair share or time limits.
+not enforced on the host, so a user can still reach any card from outside a job.
 
 In system mode one daemon serves every local user. It runs unprivileged as the
 `vramd` user; `vramd helper`, the only part running as root, starts each job as

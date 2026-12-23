@@ -34,6 +34,7 @@ fn new_job(name: &str, tasks: u32) -> NewJob {
             },
             preemptible: false,
             requeue: false,
+            time_s: None,
             cmd: vec!["true".into()],
             cwd: "/".into(),
             env: Vec::new(),

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use vramd::config::{parse_mib, Config};
+use vramd::config::{parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::proto::{Ask, Kind};
 use vramd::status::{Past, Status};
@@ -57,6 +57,9 @@ enum Cmd {
         cpus: Option<u32>,
         #[arg(long)]
         ram: Option<String>,
+        /// Longest it may last, e.g. 2h.
+        #[arg(long, value_parser = parse_duration)]
+        time: Option<u64>,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -158,6 +161,12 @@ struct JobArgs {
     /// Higher goes first within a class.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i32,
+    /// Go after others of the same priority, by N.
+    #[arg(long, conflicts_with = "priority", value_parser = clap::value_parser!(i32).range(0..))]
+    nice: Option<i32>,
+    /// Longest it may run, e.g. 2h; stopped with its grace after that.
+    #[arg(long, value_parser = parse_duration)]
+    time: Option<u64>,
     #[arg(long)]
     name: Option<String>,
     /// May be stopped when a more important request needs the room.
@@ -188,7 +197,7 @@ impl JobArgs {
                 ClassArg::Interactive => Class::Interactive,
                 ClassArg::Batch => Class::Batch,
             },
-            priority: self.priority,
+            priority: self.nice.map_or(self.priority, |n| -n),
             request: Request {
                 exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
                 gpus,
@@ -198,6 +207,7 @@ impl JobArgs {
             },
             preemptible: self.preemptible || requeue,
             requeue,
+            time_s: self.time,
             cmd,
             cwd: String::new(),
             env: Vec::new(),
@@ -285,6 +295,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             gpu,
             cpus,
             ram,
+            time,
             cmd,
         } => {
             if gpu.is_empty() {
@@ -307,6 +318,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 },
                 preemptible: false,
                 requeue: false,
+                time_s: time,
                 cmd,
                 cwd: String::new(),
                 env: Vec::new(),

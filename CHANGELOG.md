@@ -17,6 +17,11 @@
   `--always USER`, off by default) through ACLs on the NVIDIA device nodes. The
   daemon does not call it yet.
 
+- Per-user limits: `[limits]` with group and user overrides (cards, CPUs, RAM,
+  running and queued jobs, time limits, card-hours). `--time` and `--nice` for
+  `run`, `submit` and (`--time`) `hold`; a job past its limit is stopped and ends
+  as `timeout`. At most 1000 unfinished jobs per user.
+
 ### Changed
 
 - `jobs.json` and `last_id` are no longer used. vramd refuses to start while

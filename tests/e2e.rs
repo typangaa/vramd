@@ -1375,3 +1375,66 @@ fn a_shrunk_server_is_known_after_restarts() {
     }
     assert_eq!(control_log(&d), "");
 }
+
+/// A job that holds card `gpu` for 30 s, as `uid`.
+fn hold_card(d: &Daemon, uid: u32, gpu: u32) -> String {
+    let card = format!(
+        r#"{{"gpus":{{"pinned":[{gpu}]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}"#
+    );
+    let body = ask(&card).replace(r#""cmd":["true"]"#, r#""cmd":["sleep","30"]"#);
+    request(d, uid, "POST", "/v1/jobs", &body)
+}
+
+#[test]
+fn a_user_over_quota_waits_without_blocking_anybody() {
+    let d = Daemon::start(&format!("{PLAIN}[limits]\nmax_gpus = 1\nmax_queued = 3\n"));
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 1).contains("\"id\":2"));
+    assert!(hold_card(&d, BOB, 1).contains("\"id\":3"));
+    // Card 1 is free, but Alice may not use it: Bob may.
+    let s = d.job_state(3, "running");
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+    assert!(
+        job(&s, 2)["detail"].as_str().unwrap().contains("limit"),
+        "{s}"
+    );
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":4"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":5"));
+    let refused = hold_card(&d, ALICE, 0);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("3 jobs queued"), "{refused}");
+    // More than a user may ever hold is refused at once.
+    let two = r#"{"gpus":{"any":2},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}"#;
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &ask(two)).contains("never fits"));
+}
+
+#[test]
+fn a_job_is_stopped_at_its_time_limit_also_over_a_restart() {
+    let mut d = Daemon::start(&format!("{PLAIN}[limits]\nmax_time = '1h'\n"));
+    let (code, _) = d.output(&[
+        "submit", "--time", "2h", "--no-gpu", "--ram", "100M", "--", "true",
+    ]);
+    assert_ne!(code, 0);
+    let id = d.submit(&["--gpu", "0", "--time", "4s"], "sleep 30");
+    d.job_state(id, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let row = history(&d, &[])
+            .into_iter()
+            .find(|j| j["id"] == id)
+            .unwrap();
+        if row["state"] == "timeout" {
+            assert!(
+                row["detail"].as_str().unwrap().starts_with("time limit"),
+                "{row}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{row}");
+        pause(200);
+    }
+    assert!(start.elapsed() < Duration::from_secs(10));
+}

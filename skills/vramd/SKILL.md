@@ -35,6 +35,8 @@ queued and running (`detail` says why a job waits or how it ended).
   hard limits: going over `--ram` gets the job killed.
 - `--gpus 2` for two cards, `--no-gpu` for CPU-only work, `--gpu 1` only if it
   must be that card.
+- `--time 2h` sets a time limit; the job is stopped when it ends (state
+  `timeout`). A user's limits may refuse a request: read the message.
 - `--requeue` (submit) for work that can restart from a checkpoint.
 - Do not set `CUDA_VISIBLE_DEVICES` yourself; the job receives it. Do not pass
   `--class interactive` for your own jobs; that class is for a person waiting.

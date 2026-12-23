@@ -92,6 +92,19 @@ impl Daemon {
         tokio::spawn(async move { runner.stop(&unit, force).await });
     }
 
+    /// Tell a running job that its time is up.
+    fn time_out(&self, job: &mut Job) {
+        job.rec.state = State::Stopping;
+        job.rec.detail = TIMEOUT.into();
+        job.stop_since = Some(Instant::now());
+        job.send(Event::Revoke {
+            grace_s: self.config.daemon.grace_s,
+        });
+        if job.rec.ask.kind == Kind::Submit {
+            self.stop_unit(job, false);
+        }
+    }
+
     /// Notice ended jobs and kill those that outstayed their grace.
     pub(super) fn reap(&self, inner: &mut Inner, usage: &HashMap<String, Usage>, rebooting: bool) {
         let grace = Duration::from_secs(self.config.daemon.grace_s);
@@ -107,6 +120,16 @@ impl Daemon {
                 job.rec.detail = "client went away before it started".into();
             }
             if !job.rec.state.holds() {
+                continue;
+            }
+            let limit = job.rec.time_limit_s.map(Duration::from_secs);
+            let started = job.rec.state == State::Running && (job.spawned || attached);
+            if started
+                && limit
+                    .zip(job.run_since)
+                    .is_some_and(|(l, s)| s.elapsed() > l)
+            {
+                self.time_out(job);
                 continue;
             }
             let overdue = job.stop_since.is_some_and(|t| t.elapsed() > grace);

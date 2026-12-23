@@ -40,6 +40,9 @@ pub struct Ask {
     /// Go back into the queue after being preempted (submit only).
     #[serde(default)]
     pub requeue: bool,
+    /// Seconds it may run; the user's default when left out.
+    #[serde(default)]
+    pub time_s: Option<u64>,
     #[serde(default)]
     pub cmd: Vec<String>,
     #[serde(default)]

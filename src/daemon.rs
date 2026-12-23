@@ -3,6 +3,7 @@
 
 mod access;
 mod jobs;
+mod limits;
 mod reconcile;
 mod servers;
 mod system;
@@ -21,6 +22,7 @@ use crate::config::{Config, Control, Service};
 use crate::elastic::{self, Measured};
 use crate::helper;
 use crate::model::{Class, GpuSelect, Request};
+use crate::policy;
 use crate::probe::{self, Snapshot};
 use crate::proto::{Ask, Event, Kind};
 use crate::runner::{unreachable, JobSpec, Limits, Runner, Usage};
@@ -29,7 +31,7 @@ use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
 use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
 pub use access::Caller;
-use jobs::{Job, LOG_OVER, PREEMPTED};
+use jobs::{Job, LOG_OVER, PREEMPTED, TIMEOUT};
 use servers::{marker, shrunk_marker, Server};
 pub use system::CHUNK;
 
@@ -72,6 +74,8 @@ struct Inner {
     error: Option<String>,
     /// Units being reaped.
     reaping: BTreeSet<u64>,
+    /// Limits per uid, see [`Daemon::limits_of`].
+    limits: BTreeMap<u32, policy::Limits>,
 }
 
 pub struct Daemon {
@@ -174,6 +178,7 @@ impl Daemon {
             cards_known: false,
             error: None,
             reaping: BTreeSet::new(),
+            limits: BTreeMap::new(),
         };
         inner.sync();
         Ok(Arc::new(Self {
@@ -418,8 +423,19 @@ impl Daemon {
             used
         };
         let mut holders = Vec::new();
+        let grace = self.config.daemon.grace_s;
+        let left = |total: u64, since: Option<Instant>| {
+            since.map(|s| total.saturating_sub(s.elapsed().as_secs()))
+        };
         for job in inner.jobs.values().filter(|j| j.rec.state.holds()) {
             let unit = job.unit();
+            let ends_s = match job.rec.state {
+                State::Stopping => left(grace, job.stop_since),
+                _ => job
+                    .rec
+                    .time_limit_s
+                    .and_then(|t| left(t.saturating_add(grace), job.run_since)),
+            };
             holders.push(Holder {
                 id: job.rec.id,
                 class: job.rec.ask.class,
@@ -431,9 +447,9 @@ impl Daemon {
                     && job.rec.ask.class != Class::Interactive,
                 yields_to_lower: false,
                 leaving: job.rec.state == State::Stopping,
-                user: 0,
+                user: job.rec.uid,
                 array: None,
-                ends_s: None,
+                ends_s,
             });
         }
         for (i, s) in inner.servers.iter().enumerate().filter(|(_, s)| s.active) {
@@ -481,19 +497,25 @@ impl Daemon {
                     && !(self.system && usage.contains_key(&j.unit()))
             })
         };
+        let grace = self.config.daemon.grace_s;
         let mut waiters: Vec<Waiter> = queued()
             .map(|j| Waiter {
                 id: j.rec.id,
                 class: j.rec.ask.class,
-                priority: j.rec.ask.priority,
+                // Below 0 means going after the others: `nice`.
+                priority: j.rec.ask.priority.max(0),
                 seq: j.rec.id,
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
-                nice: 0,
+                nice: j.rec.ask.priority.saturating_neg().max(0),
                 score: 0.0,
-                time_s: None,
-                user: 0,
-                quota: Default::default(),
+                time_s: j.rec.time_limit_s.map(|t| t.saturating_add(grace)),
+                user: j.rec.uid,
+                quota: inner
+                    .limits
+                    .get(&j.rec.uid)
+                    .map(|l| l.quota.clone())
+                    .unwrap_or_default(),
                 array: None,
                 held: None,
             })
@@ -542,6 +564,14 @@ impl Daemon {
 
     fn schedule(self: &Arc<Self>, inner: &mut Inner, usage: &HashMap<String, Usage>) {
         self.reapply(inner);
+        let who: Vec<(u32, String)> = inner
+            .jobs
+            .values()
+            .map(|j| (j.rec.uid, j.rec.user.clone()))
+            .collect();
+        for (uid, user) in who {
+            self.limits_of(inner, uid, &user);
+        }
         let snap = &inner.snapshot;
         let cards = inner.cards.iter().map(|(&index, &total_mib)| {
             let now = snap.gpus.iter().find(|g| g.index == index);
@@ -685,12 +715,24 @@ impl Daemon {
             // Left by an earlier run, it would pass for this one's.
             let _ = std::fs::remove_file(self.exit_path(id));
         }
+        let totals: Vec<u64> = gpus
+            .iter()
+            .filter_map(|i| inner.cards.get(i).copied())
+            .collect();
+        let cost_rate = policy::charge_rate(
+            &ask.request,
+            &totals,
+            inner.cards.len(),
+            snap.cpus,
+            snap.ram_total_mib,
+        );
         let start = Change {
             state: State::Running,
             at: now(),
             gpus: gpus.clone(),
             limits: limits.clone(),
             gpu_uuids: uuids.clone(),
+            cost_rate,
             ..Change::default()
         };
         // Never start a job whose start is not on disk.
@@ -701,6 +743,7 @@ impl Daemon {
         }
         job.saved.0 = State::Running;
         job.rec.state = State::Running;
+        job.run_since = Some(Instant::now());
         job.rec.detail.clear();
         job.exit = None;
         job.rec.gpus = gpus.clone();

@@ -231,6 +231,19 @@ impl LimitSet {
         Ok(())
     }
 
+    /// The longest quota window in use, 0 when there is no quota.
+    pub fn longest_window(&self) -> u32 {
+        let sets: Vec<&LimitSet> = [self]
+            .into_iter()
+            .chain(self.group.0.iter().map(|(_, s)| s))
+            .chain(self.user.values())
+            .collect();
+        let hours = sets.iter().any(|s| s.gpu_hours > Some(0.0));
+        let default = Limits::default().window_days;
+        let windows = sets.iter().filter_map(|s| s.window_days);
+        windows.chain(hours.then_some(default)).max().unwrap_or(0)
+    }
+
     /// Per key: the user, then the first group in file order that they are
     /// in, then `[limits]` itself.
     pub fn resolve(&self, user: &str, groups: &[String]) -> Limits {
@@ -467,6 +480,10 @@ impl Config {
             bail!("[defaults] ram and cpus must be above 0");
         }
         config.limits.validate()?;
+        let (kept, window) = (config.daemon.history_days, config.limits.longest_window());
+        if kept > 0 && kept <= window.into() {
+            bail!("history_days must exceed every window_days ({window}) that a quota uses");
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
@@ -567,9 +584,19 @@ mod tests {
             "[limits]\ngpu_hours = -1.0",
             "[limits.user.a]\nmax_running = 0",
             "[limits.user.a.user.b]\nshare = 1",
+            "[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 30",
+            "[limits.user.a]\nwindow_days = 60\n[daemon]\nhistory_days = 60",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn history_must_outlast_the_quota_window() {
+        let ok = "[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 31";
+        assert_eq!(Config::parse(ok).unwrap().limits.longest_window(), 30);
+        assert!(Config::parse("[daemon]\nhistory_days = 30").is_ok());
+        assert!(Config::parse("[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 0").is_ok());
     }
 
     #[test]
