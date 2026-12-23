@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use indexmap::IndexMap;
 use serde::Deserialize;
 
-use crate::model::{Class, GpuSelect, Request, MAX_CPUS, MAX_MIB};
+use crate::model::{GpuSelect, Request, MAX_CPUS, MAX_MIB};
 use crate::policy::{Limits, Quota};
 use crate::sched::Headroom;
 
@@ -173,41 +174,6 @@ impl TryFrom<String> for Secs {
     }
 }
 
-/// A TOML table whose entries keep their file order.
-#[derive(Debug, Clone)]
-struct InOrder<T>(Vec<(String, T)>);
-
-impl<T> Default for InOrder<T> {
-    fn default() -> Self {
-        InOrder(Vec::new())
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for InOrder<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Visit<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for Visit<T> {
-            type Value = InOrder<T>;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a table")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut all = Vec::new();
-                while let Some(entry) = map.next_entry()? {
-                    all.push(entry);
-                }
-                Ok(InOrder(all))
-            }
-        }
-        d.deserialize_map(Visit(std::marker::PhantomData))
-    }
-}
-
 /// `[limits]`, and each `[limits.group.X]` and `[limits.user.X]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -225,7 +191,8 @@ pub struct LimitSet {
     interactive: Option<bool>,
     share: Option<u32>,
     /// Only in `[limits]` itself.
-    group: InOrder<LimitSet>,
+    /// In file order.
+    group: IndexMap<String, LimitSet>,
     user: BTreeMap<String, LimitSet>,
 }
 
@@ -250,11 +217,11 @@ impl LimitSet {
 
     fn validate(&self) -> Result<()> {
         self.check("[limits]")?;
-        let groups = self.group.0.iter().map(|(n, s)| ("group", n, s));
+        let groups = self.group.iter().map(|(n, s)| ("group", n, s));
         let users = self.user.iter().map(|(n, s)| ("user", n, s));
         for (kind, name, set) in groups.chain(users) {
             let at = format!("[limits.{kind}.{name}]");
-            if !set.group.0.is_empty() || !set.user.is_empty() {
+            if !set.group.is_empty() || !set.user.is_empty() {
                 bail!("{at}: cannot nest group or user tables");
             }
             set.check(&at)?;
@@ -263,8 +230,10 @@ impl LimitSet {
     }
 
     pub fn longest_window(&self) -> u32 {
-        let groups = self.group.0.iter().map(|(_, s)| s);
-        let sets = [self].into_iter().chain(groups).chain(self.user.values());
+        let sets = [self]
+            .into_iter()
+            .chain(self.group.values())
+            .chain(self.user.values());
         let used = sets.filter(|s| s.window_days.is_some() || s.gpu_hours > Some(0.0));
         used.map(|s| s.window_days.unwrap_or(30)).max().unwrap_or(0)
     }
@@ -272,7 +241,7 @@ impl LimitSet {
     /// Per key: the user, then the first group in file order that they are
     /// in, then `[limits]` itself.
     pub fn resolve(&self, user: &str, groups: &[String]) -> Limits {
-        let group = self.group.0.iter().find(|(name, _)| groups.contains(name));
+        let group = self.group.iter().find(|(name, _)| groups.contains(name));
         let sets = [self.user.get(user), group.map(|(_, s)| s), Some(self)];
         macro_rules! key {
             ($field:ident) => {
@@ -442,18 +411,18 @@ pub struct Service {
     #[serde(default)]
     pub resident: bool,
     /// Quiet time after which lower classes may take its cards.
-    #[serde(default = "d_idle")]
+    #[serde(default = "secs::<60>")]
     pub idle_yield_s: u64,
     /// Longest a request is held before a 503.
-    #[serde(default = "d_hold")]
+    #[serde(default = "secs::<300>")]
     pub max_hold_s: u64,
     /// Longest to wait for in-flight requests before stopping anyway.
-    #[serde(default = "d_drain")]
+    #[serde(default = "secs::<600>")]
     pub drain_timeout_s: u64,
-    #[serde(default = "d_start")]
+    #[serde(default = "secs::<600>")]
     pub start_timeout_s: u64,
     /// Longest to wait for the server's response headers before a 504.
-    #[serde(default = "d_response")]
+    #[serde(default = "secs::<600>")]
     pub response_timeout_s: u64,
     /// Smallest VRAM it can be shrunk to while it keeps running. With
     /// `resize` and `restore`, makes the server elastic.
@@ -468,20 +437,8 @@ pub struct Service {
 fn d_health() -> String {
     "/health".into()
 }
-fn d_idle() -> u64 {
-    60
-}
-fn d_hold() -> u64 {
-    300
-}
-fn d_drain() -> u64 {
-    600
-}
-fn d_start() -> u64 {
-    600
-}
-fn d_response() -> u64 {
-    600
+fn secs<const N: u64>() -> u64 {
+    N
 }
 
 impl Service {
@@ -510,10 +467,6 @@ impl Service {
             }
             _ => bail!("min_vram, resize and restore go together"),
         }
-    }
-
-    pub fn class(&self) -> Class {
-        Class::Service
     }
 
     pub fn keyed(&self, system: bool) -> bool {

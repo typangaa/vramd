@@ -487,7 +487,7 @@ impl Daemon {
                 .map_or(if settled { req.ram_mib } else { 0 }, |u| u.ram_mib);
             holders.push(Holder {
                 id: server_id(i),
-                class: s.cfg.class(),
+                class: Class::Service,
                 req,
                 gpus: s.cfg.gpus.clone(),
                 vram_used,
@@ -562,7 +562,7 @@ impl Daemon {
             if s.handle.waiting() > 0 || (s.cfg.resident && !job_waiting) {
                 waiters.push(Waiter {
                     id: server_id(i),
-                    class: s.cfg.class(),
+                    class: Class::Service,
                     // One with requests goes before one that is merely resident.
                     priority: i32::from(s.handle.waiting() > 0),
                     seq: i as u64,
