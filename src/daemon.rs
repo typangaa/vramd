@@ -402,6 +402,7 @@ impl Daemon {
             total_mib: total.saturating_add(SLACK_MIB),
             free_mib: 0,
             online: true,
+            drained: false,
         });
         let host = Host {
             gpus: gpus.collect(),
@@ -997,6 +998,9 @@ impl Daemon {
                     && job.rec.ask.class != Class::Interactive,
                 yields_to_lower: false,
                 leaving: job.rec.state == JobState::Stopping,
+                user: 0,
+                array: None,
+                ends_s: None,
             });
         }
         for (i, s) in inner.servers.iter().enumerate().filter(|(_, s)| s.active) {
@@ -1025,6 +1029,9 @@ impl Daemon {
                     && state == Svc::Running
                     && s.handle.idle_for() >= Duration::from_secs(s.cfg.idle_yield_s),
                 leaving: matches!(state, Svc::Draining | Svc::Stopping),
+                user: u32::MAX,
+                array: None,
+                ends_s: None,
             });
         }
         holders
@@ -1046,6 +1053,13 @@ impl Daemon {
                 seq: j.rec.id,
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
+                nice: 0,
+                score: 0.0,
+                time_s: None,
+                user: 0,
+                quota: Default::default(),
+                array: None,
+                held: None,
             })
             .collect();
         for (i, s) in inner.servers.iter().enumerate() {
@@ -1077,6 +1091,13 @@ impl Daemon {
                     seq: i as u64,
                     req: s.cfg.request(),
                     may_preempt: s.handle.waiting() > 0,
+                    nice: 0,
+                    score: 0.0,
+                    time_s: None,
+                    user: u32::MAX,
+                    quota: Default::default(),
+                    array: None,
+                    held: None,
                 });
             }
         }
@@ -1092,6 +1113,7 @@ impl Daemon {
                 total_mib: now.map_or(total_mib, |g| g.total_mib),
                 free_mib: now.map_or(0, |g| g.free_mib),
                 online: now.is_some(),
+                drained: false,
             }
         });
         let host = Host {

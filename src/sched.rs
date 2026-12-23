@@ -1,14 +1,23 @@
 //! Pure scheduling: no I/O, no clock. Given the host, the current holders and
 //! the queue, decide who starts and who must make room.
 //!
-//! Waiters are served by class, then priority, then arrival. A waiter that
-//! cannot start keeps its cards, RAM and CPUs away from everything behind it,
-//! so large or multi-card requests are not starved. All cards of a request are
+//! Waiters are served by class, priority, nice, score, then arrival. A waiter
+//! that cannot start makes a claim that everything behind it must respect, so
+//! large or multi-card requests are not starved. All cards of a request are
 //! granted together or not at all.
+//!
+//! When the holders in the way have a known end, the claim is a reservation
+//! from that time on, and a later job may run first if it leaves the
+//! reservation intact (conservative backfill). Otherwise the claim is strict.
+//! All times are seconds from now.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Class, GpuSelect, Request};
+use crate::policy::{self, Quota, Tally};
+
+/// Reservations per pass. Past this, nothing further back is considered.
+const MAX_RESERVATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Gpu {
@@ -18,6 +27,8 @@ pub struct Gpu {
     pub free_mib: u64,
     /// False when the card cannot be read: it exists but takes nothing new.
     pub online: bool,
+    /// Takes nothing new.
+    pub drained: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +64,10 @@ pub struct Holder {
     pub yields_to_lower: bool,
     /// Already asked to leave.
     pub leaving: bool,
+    pub user: u32,
+    pub array: Option<u64>,
+    /// Time limit plus grace still to run. `None`: nobody knows.
+    pub ends_s: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +79,17 @@ pub struct Waiter {
     pub req: Request,
     /// May ask holders to leave. A server nobody is asking for may not.
     pub may_preempt: bool,
+    pub nice: i32,
+    /// Fair-share and age; higher goes first.
+    pub score: f64,
+    /// Time limit plus grace. `None`: unlimited.
+    pub time_s: Option<u64>,
+    pub user: u32,
+    pub quota: Quota,
+    /// Array id and how many of its tasks may run at once.
+    pub array: Option<(u64, u32)>,
+    /// A reason decided elsewhere (dependency, card-hours) not to start.
+    pub held: Option<String>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -73,9 +99,11 @@ pub struct Decision {
     pub preempt: Vec<(u64, u64)>,
     /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
+    /// Latest expected start of the waiters that hold a reservation.
+    pub starts_in: Vec<(u64, u64)>,
 }
 
-/// What blocked waiters ahead in the queue have claimed.
+/// The strict claims of blocked waiters ahead in the queue.
 #[derive(Default)]
 struct Claims {
     gpus: BTreeSet<u32>,
@@ -83,13 +111,49 @@ struct Claims {
     cpus: u32,
 }
 
+/// Everything a waiter has to fit around.
+struct Plan<'a> {
+    host: &'a Host,
+    /// Running now, including what this pass has granted.
+    held: Vec<Holder>,
+    /// Reservations: when each starts, and what it will hold until `ends_s`.
+    booked: Vec<(u64, Holder)>,
+    claims: Claims,
+    /// Some time limit is in play.
+    timed: bool,
+}
+
+/// The machine at one moment.
+struct Moment<'a> {
+    host: Host,
+    held: Vec<&'a Holder>,
+}
+
+/// Moments already built, valid while the plan and the departed stay the same.
+type Moments<'a> = BTreeMap<u64, Moment<'a>>;
+
 pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Waiter]) -> Decision {
     let mut out = Decision::default();
-    let mut held: Vec<Holder> = holders.to_vec();
-    let mut claims = Claims::default();
+    let mut plan = Plan {
+        host,
+        held: holders.to_vec(),
+        booked: Vec::new(),
+        claims: Claims::default(),
+        timed: holders.iter().any(|h| h.ends_s.is_some())
+            || waiters.iter().any(|w| w.time_s.is_some()),
+    };
+    // Waiters with a claim or reservation, which count towards their quota.
+    let mut claiming: Vec<&Waiter> = Vec::new();
+    let mut full = false;
 
     let mut queue: Vec<&Waiter> = waiters.iter().collect();
-    queue.sort_by_key(|w| (w.class, std::cmp::Reverse(w.priority), w.seq));
+    queue.sort_by(|a, b| {
+        let key = |w: &Waiter| (w.class, std::cmp::Reverse(w.priority), w.nice);
+        key(a)
+            .cmp(&key(b))
+            .then(b.score.total_cmp(&a.score))
+            .then((a.seq, a.id).cmp(&(b.seq, b.id)))
+    });
 
     for w in queue {
         // A configured server's size is what it really takes; it has already
@@ -103,41 +167,92 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
         } else {
             room
         };
-        if let Some(reason) = never_fits(host, room, &w.req) {
+        let refused = never_fits(host, room, &w.req)
+            .or_else(|| w.held.clone())
+            .or_else(|| over_limit(w, &plan.held, &claiming))
+            .or_else(|| drained(host, room, &w.req))
+            .or_else(|| full.then(|| "waiting behind earlier requests".into()));
+        if let Some(reason) = refused {
             out.blocked.push((w.id, reason));
             continue;
         }
         // Holders that are leaving still occupy their resources.
-        if let Some(gpus) = place(host, room, &held, &claims, w) {
-            held.push(granted(w, &gpus));
+        let none = BTreeSet::new();
+        if let Some(gpus) = plan.place(room, w, 0, &none, &mut Moments::new()) {
+            plan.held.push(granted(w, &gpus, w.time_s));
             out.grants.push((w.id, gpus));
             continue;
         }
-        let victims = victims(host, room, &held, &claims, w);
-        let (reason, gpus) = match victims {
-            Some((ids, gpus)) => {
-                for h in held.iter_mut().filter(|h| ids.contains(&h.id)) {
-                    if !h.leaving {
-                        h.leaving = true;
-                        out.preempt.push((h.id, w.id));
-                    }
+        let now: Vec<&Holder> = plan.held.iter().collect();
+        let (reason, gpus) = if let Some((ids, gpus)) = plan.victims(room, w) {
+            for h in plan.held.iter_mut().filter(|h| ids.contains(&h.id)) {
+                if !h.leaving {
+                    h.leaving = true;
+                    out.preempt.push((h.id, w.id));
                 }
-                ("waiting for others to make room".to_string(), gpus)
             }
-            None => (
-                shortage(host, room, &held, &claims, &w.req),
-                likely_cards(host, room, &held, &w.req),
-            ),
+            ("waiting for others to make room".to_string(), gpus)
+        } else {
+            let reason = shortage(&plan, room, &now, &w.req);
+            if let Some((at, gpus)) = plan.earliest(room, w) {
+                claiming.push(w);
+                out.blocked.push((w.id, reason));
+                if plan.booked.len() < MAX_RESERVATIONS {
+                    let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
+                    plan.booked.push((at, granted(w, &gpus, ends)));
+                    out.starts_in.push((w.id, at));
+                } else {
+                    full = true;
+                }
+                continue;
+            }
+            (reason, likely_cards(host, room, &now, &w.req))
         };
-        claims.gpus.extend(gpus);
-        claims.ram_mib = claims.ram_mib.saturating_add(w.req.ram_mib);
-        claims.cpus = claims.cpus.saturating_add(w.req.cpus);
+        claiming.push(w);
+        plan.claims.gpus.extend(gpus);
+        plan.claims.ram_mib = plan.claims.ram_mib.saturating_add(w.req.ram_mib);
+        plan.claims.cpus = plan.claims.cpus.saturating_add(w.req.cpus);
         out.blocked.push((w.id, reason));
     }
     out
 }
 
-fn granted(w: &Waiter, gpus: &[u32]) -> Holder {
+/// Quota and array limit, counting what the user holds and has claimed, so
+/// that a later job cannot use up what an earlier one is waiting for.
+fn over_limit(w: &Waiter, held: &[Holder], claiming: &[&Waiter]) -> Option<String> {
+    let mut used = Tally::default();
+    for h in held.iter().filter(|h| h.user == w.user) {
+        used.add(&h.req);
+    }
+    for c in claiming.iter().filter(|c| c.user == w.user) {
+        used.add(&c.req);
+    }
+    if let Some(why) = policy::quota_block(&w.quota, used, &w.req) {
+        return Some(why);
+    }
+    let (array, limit) = w.array?;
+    let tasks = held.iter().filter(|h| h.array == Some(array)).count()
+        + claiming
+            .iter()
+            .filter(|c| c.array.is_some_and(|(a, _)| a == array))
+            .count();
+    (tasks >= limit as usize).then(|| format!("waiting: array limit of {limit} tasks"))
+}
+
+fn drained(host: &Host, room: &Headroom, req: &Request) -> Option<String> {
+    let usable = |g: &&Gpu| !g.drained && req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib;
+    let ok = match &req.gpus {
+        GpuSelect::None => true,
+        GpuSelect::Any(n) => host.gpus.iter().filter(usable).count() >= *n as usize,
+        GpuSelect::Pinned(ids) => !host
+            .gpus
+            .iter()
+            .any(|g| g.drained && ids.contains(&g.index)),
+    };
+    (!ok).then(|| "waiting: a GPU is drained".into())
+}
+
+fn granted(w: &Waiter, gpus: &[u32], ends_s: Option<u64>) -> Holder {
     Holder {
         id: w.id,
         class: w.class,
@@ -148,6 +263,9 @@ fn granted(w: &Waiter, gpus: &[u32]) -> Holder {
         yields_to_higher: false,
         yields_to_lower: false,
         leaving: false,
+        user: w.user,
+        array: w.array.map(|(a, _)| a),
+        ends_s,
     }
 }
 
@@ -171,7 +289,7 @@ pub fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String>
     None
 }
 
-fn vram_available(gpu: &Gpu, room: &Headroom, held: &[Holder]) -> u64 {
+fn vram_available(gpu: &Gpu, room: &Headroom, held: &[&Holder]) -> u64 {
     let reserved = held
         .iter()
         .filter(|h| h.gpus.contains(&gpu.index))
@@ -183,7 +301,7 @@ fn vram_available(gpu: &Gpu, room: &Headroom, held: &[Holder]) -> u64 {
     gpu.free_mib.saturating_sub(reserved)
 }
 
-fn ram_available(host: &Host, room: &Headroom, held: &[Holder]) -> u64 {
+fn ram_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u64 {
     let reserved = held
         .iter()
         .map(|h| h.req.ram_mib.saturating_sub(h.ram_used_mib))
@@ -191,7 +309,7 @@ fn ram_available(host: &Host, room: &Headroom, held: &[Holder]) -> u64 {
     host.ram_available_mib.saturating_sub(reserved)
 }
 
-fn cpus_available(host: &Host, room: &Headroom, held: &[Holder]) -> u32 {
+fn cpus_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u32 {
     let used = held
         .iter()
         .map(|h| h.req.cpus)
@@ -199,8 +317,8 @@ fn cpus_available(host: &Host, room: &Headroom, held: &[Holder]) -> u32 {
     host.cpus.saturating_sub(used)
 }
 
-fn card_usable(gpu: &Gpu, room: &Headroom, held: &[Holder], w: &Waiter) -> bool {
-    if !gpu.online {
+fn card_usable(gpu: &Gpu, room: &Headroom, held: &[&Holder], w: &Waiter) -> bool {
+    if !gpu.online || gpu.drained {
         return false;
     }
     let req = &w.req;
@@ -214,44 +332,167 @@ fn card_usable(gpu: &Gpu, room: &Headroom, held: &[Holder], w: &Waiter) -> bool 
     !on_card.any(|h| h.req.exclusive) && vram_available(gpu, room, held) >= req.vram_mib
 }
 
-/// Cards for a request that can start now, best fit first.
-fn place(
-    host: &Host,
-    room: &Headroom,
-    held: &[Holder],
-    claims: &Claims,
-    w: &Waiter,
-) -> Option<Vec<u32>> {
-    let req = &w.req;
-    // A request for nothing must not be refused because the host is already over.
-    if req.ram_mib > 0
-        && req.ram_mib.saturating_add(claims.ram_mib) > ram_available(host, room, held)
-    {
-        return None;
-    }
-    if req.cpus > 0 && req.cpus.saturating_add(claims.cpus) > cpus_available(host, room, held) {
-        return None;
-    }
-    let usable = |g: &&Gpu| !claims.gpus.contains(&g.index) && card_usable(g, room, held, w);
-    match &req.gpus {
-        GpuSelect::None => Some(Vec::new()),
-        GpuSelect::Pinned(ids) => ids
-            .iter()
-            .all(|i| host.gpus.iter().filter(usable).any(|g| g.index == *i))
-            .then(|| ids.clone()),
-        GpuSelect::Any(n) => {
-            let mut fit: Vec<&Gpu> = host.gpus.iter().filter(usable).collect();
-            if req.exclusive {
-                fit.sort_by_key(|g| (std::cmp::Reverse(g.free_mib), g.index));
-            } else {
-                fit.sort_by_key(|g| (vram_available(g, room, held), g.index));
+impl Plan<'_> {
+    /// The machine at `t`, without the holders in `gone`.
+    fn moment(&self, t: u64, gone: &BTreeSet<u64>) -> Moment<'_> {
+        let mut host = self.host.clone();
+        let mut held = Vec::new();
+        for h in &self.held {
+            // An overdue holder is still there now.
+            if !gone.contains(&h.id) && h.ends_s.is_none_or(|end| end.max(1) > t) {
+                held.push(h);
+                continue;
             }
-            (fit.len() >= *n as usize).then(|| {
-                let mut ids: Vec<u32> = fit.iter().take(*n as usize).map(|g| g.index).collect();
-                ids.sort_unstable();
-                ids
-            })
+            for g in &mut host.gpus {
+                let used = h.vram_used.get(&g.index).copied().unwrap_or(0);
+                g.free_mib = g.free_mib.saturating_add(used).min(g.total_mib);
+            }
+            host.ram_available_mib = host
+                .ram_available_mib
+                .saturating_add(h.ram_used_mib)
+                .min(host.ram_total_mib);
         }
+        let booked = self.booked.iter();
+        held.extend(
+            booked
+                .filter(|(at, h)| *at <= t && h.ends_s.is_none_or(|end| end > t))
+                .map(|(_, h)| h),
+        );
+        Moment { host, held }
+    }
+
+    /// Cards for `w` if it can start at `t` and run its whole time, best fit
+    /// first.
+    fn place<'a>(
+        &'a self,
+        room: &Headroom,
+        w: &Waiter,
+        t: u64,
+        gone: &BTreeSet<u64>,
+        moments: &mut Moments<'a>,
+    ) -> Option<Vec<u32>> {
+        let req = &w.req;
+        let end = w.time_s.map_or(u64::MAX, |d| t.saturating_add(d.max(1)));
+        let needed = policy::cards(req) as usize;
+        let claims = &self.claims;
+        // Use only grows when a reservation starts, so look at `t` and at
+        // each later start. Most impossible times fail on the first look.
+        let starts: BTreeSet<u64> = std::iter::once(t)
+            .chain(self.booked.iter().map(|(at, _)| *at))
+            .filter(|&at| at >= t && at < end)
+            .collect();
+        let mut fit: Vec<usize> = (0..self.host.gpus.len()).collect();
+        fit.retain(|&i| !claims.gpus.contains(&self.host.gpus[i].index));
+        for at in starts {
+            let m = moments.entry(at).or_insert_with(|| self.moment(at, gone));
+            // A request for nothing must not be refused because the host is
+            // already over.
+            if req.ram_mib > 0
+                && req.ram_mib.saturating_add(claims.ram_mib)
+                    > ram_available(&m.host, room, &m.held)
+            {
+                return None;
+            }
+            if req.cpus > 0
+                && req.cpus.saturating_add(claims.cpus) > cpus_available(&m.host, room, &m.held)
+            {
+                return None;
+            }
+            if req.gpus != GpuSelect::None {
+                fit.retain(|&i| card_usable(&m.host.gpus[i], room, &m.held, w));
+                if fit.len() < needed {
+                    return None;
+                }
+            }
+        }
+        let first = moments.get(&t)?;
+        let mut fit: Vec<&Gpu> = fit.iter().map(|&i| &first.host.gpus[i]).collect();
+        match &req.gpus {
+            GpuSelect::None => Some(Vec::new()),
+            GpuSelect::Pinned(ids) => ids
+                .iter()
+                .all(|i| fit.iter().any(|g| g.index == *i))
+                .then(|| ids.clone()),
+            GpuSelect::Any(n) => {
+                if self.timed {
+                    // An order that running jobs cannot change, so that a
+                    // backfilled job never moves a reservation to other cards.
+                    fit.sort_by_key(|g| (g.total_mib, g.index));
+                } else if req.exclusive {
+                    fit.sort_by_key(|g| (std::cmp::Reverse(g.free_mib), g.index));
+                } else {
+                    fit.sort_by_key(|g| (vram_available(g, room, &first.held), g.index));
+                }
+                (fit.len() >= *n as usize).then(|| {
+                    let mut ids: Vec<u32> = fit.iter().take(*n as usize).map(|g| g.index).collect();
+                    ids.sort_unstable();
+                    ids
+                })
+            }
+        }
+    }
+
+    /// The first known time `w` fits, and the cards it would get. `None` when
+    /// it depends on something with no known end.
+    fn earliest(&self, room: &Headroom, w: &Waiter) -> Option<(u64, Vec<u32>)> {
+        // The strict claims hold at all times: spare the search if they alone
+        // rule it out.
+        let (req, claims) = (&w.req, &self.claims);
+        let cards = self.host.gpus.iter();
+        let unclaimed = cards.filter(|g| !claims.gpus.contains(&g.index));
+        if (req.ram_mib > 0 && req.ram_mib.saturating_add(claims.ram_mib) > self.host.ram_total_mib)
+            || (req.cpus > 0 && req.cpus.saturating_add(claims.cpus) > self.host.cpus)
+            || unclaimed.count() < policy::cards(req) as usize
+        {
+            return None;
+        }
+        // Room only appears when something ends.
+        let times: BTreeSet<u64> = self
+            .held
+            .iter()
+            .chain(self.booked.iter().map(|(_, h)| h))
+            .filter_map(|h| h.ends_s.map(|end| end.max(1)))
+            .collect();
+        let (none, mut moments) = (BTreeSet::new(), Moments::new());
+        times.into_iter().find_map(|t| {
+            let gpus = self.place(room, w, t, &none, &mut moments)?;
+            Some((t, gpus))
+        })
+    }
+
+    /// The smallest set of holders (least important first) whose leaving lets
+    /// `w` start, and the cards it would get.
+    fn victims(&self, room: &Headroom, w: &Waiter) -> Option<(BTreeSet<u64>, Vec<u32>)> {
+        let mut candidates: Vec<&Holder> = self
+            .held
+            .iter()
+            .filter(|h| h.leaving || may_evict(h, w))
+            .collect();
+        candidates.sort_by_key(|h| (!h.leaving, std::cmp::Reverse(h.class), h.id));
+
+        let try_without = |gone: &BTreeSet<u64>| self.place(room, w, 0, gone, &mut Moments::new());
+        let mut gone = BTreeSet::new();
+        let mut found = None;
+        for h in &candidates {
+            gone.insert(h.id);
+            if let Some(gpus) = try_without(&gone) {
+                found = Some(gpus);
+                break;
+            }
+        }
+        let mut gpus = found?;
+        // Drop victims that turned out not to be needed.
+        for h in candidates.iter().filter(|h| !h.leaving) {
+            if gone.remove(&h.id) {
+                match try_without(&gone) {
+                    Some(g) => gpus = g,
+                    None => {
+                        gone.insert(h.id);
+                    }
+                }
+            }
+        }
+        Some((gone, gpus))
     }
 }
 
@@ -270,72 +511,8 @@ fn may_evict(h: &Holder, w: &Waiter) -> bool {
     }
 }
 
-/// The host and holders as they will be once `gone` have left.
-fn without(host: &Host, held: &[Holder], gone: &BTreeSet<u64>) -> (Host, Vec<Holder>) {
-    let mut host = host.clone();
-    let mut rest = Vec::new();
-    for h in held {
-        if !gone.contains(&h.id) {
-            rest.push(h.clone());
-            continue;
-        }
-        for g in &mut host.gpus {
-            let used = h.vram_used.get(&g.index).copied().unwrap_or(0);
-            g.free_mib = g.free_mib.saturating_add(used).min(g.total_mib);
-        }
-        host.ram_available_mib = host
-            .ram_available_mib
-            .saturating_add(h.ram_used_mib)
-            .min(host.ram_total_mib);
-    }
-    (host, rest)
-}
-
-/// The smallest set of holders (least important first) whose leaving lets `w`
-/// start, and the cards it would get.
-fn victims(
-    host: &Host,
-    room: &Headroom,
-    held: &[Holder],
-    claims: &Claims,
-    w: &Waiter,
-) -> Option<(BTreeSet<u64>, Vec<u32>)> {
-    let mut candidates: Vec<&Holder> = held
-        .iter()
-        .filter(|h| h.leaving || may_evict(h, w))
-        .collect();
-    candidates.sort_by_key(|h| (!h.leaving, std::cmp::Reverse(h.class), h.id));
-
-    let try_without = |gone: &BTreeSet<u64>| {
-        let (host, rest) = without(host, held, gone);
-        place(&host, room, &rest, claims, w)
-    };
-    let mut gone = BTreeSet::new();
-    let mut found = None;
-    for h in &candidates {
-        gone.insert(h.id);
-        if let Some(gpus) = try_without(&gone) {
-            found = Some(gpus);
-            break;
-        }
-    }
-    let mut gpus = found?;
-    // Drop victims that turned out not to be needed.
-    for h in candidates.iter().filter(|h| !h.leaving) {
-        if gone.remove(&h.id) {
-            match try_without(&gone) {
-                Some(g) => gpus = g,
-                None => {
-                    gone.insert(h.id);
-                }
-            }
-        }
-    }
-    Some((gone, gpus))
-}
-
 /// Cards to keep free for a waiter that must wait for holders to finish.
-fn likely_cards(host: &Host, room: &Headroom, held: &[Holder], req: &Request) -> Vec<u32> {
+fn likely_cards(host: &Host, room: &Headroom, held: &[&Holder], req: &Request) -> Vec<u32> {
     match &req.gpus {
         GpuSelect::None => Vec::new(),
         GpuSelect::Pinned(ids) => ids.clone(),
@@ -343,7 +520,7 @@ fn likely_cards(host: &Host, room: &Headroom, held: &[Holder], req: &Request) ->
             let mut all: Vec<&Gpu> = host
                 .gpus
                 .iter()
-                .filter(|g| req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib)
+                .filter(|g| !g.drained && req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib)
                 .collect();
             all.sort_by_key(|g| (std::cmp::Reverse(vram_available(g, room, held)), g.index));
             all.iter().take(*n as usize).map(|g| g.index).collect()
@@ -351,13 +528,8 @@ fn likely_cards(host: &Host, room: &Headroom, held: &[Holder], req: &Request) ->
     }
 }
 
-fn shortage(
-    host: &Host,
-    room: &Headroom,
-    held: &[Holder],
-    claims: &Claims,
-    req: &Request,
-) -> String {
+fn shortage(plan: &Plan, room: &Headroom, held: &[&Holder], req: &Request) -> String {
+    let (host, claims) = (plan.host, &plan.claims);
     let offline = |g: &Gpu| !g.online;
     let unreadable = match &req.gpus {
         GpuSelect::None => false,
@@ -377,7 +549,7 @@ fn shortage(
         "waiting for CPUs".into()
     } else if unreadable {
         "waiting: a GPU cannot be read".into()
-    } else if !claims.gpus.is_empty() {
+    } else if req.gpus == GpuSelect::None || !claims.gpus.is_empty() || !plan.booked.is_empty() {
         "waiting behind an earlier request".into()
     } else {
         "waiting for GPU memory".into()
@@ -396,6 +568,7 @@ mod tests {
                     total_mib: 24_000,
                     free_mib: 24_000,
                     online: true,
+                    drained: false,
                 })
                 .collect(),
             ram_total_mib: 256_000,
@@ -422,6 +595,13 @@ mod tests {
             seq: id,
             req,
             may_preempt: true,
+            nice: 0,
+            score: 0.0,
+            time_s: None,
+            user: 0,
+            quota: Quota::default(),
+            array: None,
+            held: None,
         }
     }
 
@@ -436,6 +616,9 @@ mod tests {
             yields_to_higher: true,
             yields_to_lower: idle,
             leaving: false,
+            user: 0,
+            array: None,
+            ends_s: None,
         }
     }
 
