@@ -1091,6 +1091,7 @@ fn every_route_answers_only_for_your_own_jobs() {
         ("POST", "/v1/jobs/{}/exit", r#"{"code":0}"#),
         ("GET", "/v1/jobs/{}/log", ""),
         ("GET", "/v1/jobs/{}/log?follow=true", ""),
+        ("GET", "/v1/jobs/{}/why", ""),
         ("POST", "/v1/lease/{}", r#"{"waiting":false}"#),
     ] {
         let none = request(&d, BOB, method, &path.replace("{}", "999"), body);
@@ -1422,6 +1423,175 @@ fn a_server_that_cannot_be_shrunk_again_beside_a_job_is_stopped() {
     assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
 }
 
+/// A job that holds card `gpu` for 30 s, as `uid`.
+fn hold_card(d: &Daemon, uid: u32, gpu: u32) -> String {
+    let card = format!(
+        r#"{{"gpus":{{"pinned":[{gpu}]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}"#
+    );
+    let body = ask(&card).replace(r#""cmd":["true"]"#, r#""cmd":["sleep","30"]"#);
+    request(d, uid, "POST", "/v1/jobs", &body)
+}
+
+#[test]
+fn a_user_over_quota_waits_without_blocking_anybody() {
+    let d = Daemon::start(&format!("{PLAIN}[limits]\nmax_gpus = 1\nmax_queued = 3\n"));
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 1).contains("\"id\":2"));
+    assert!(hold_card(&d, BOB, 1).contains("\"id\":3"));
+    // Card 1 is free, but Alice may not use it: Bob may.
+    let s = d.job_state(3, "running");
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+    assert!(
+        job(&s, 2)["detail"].as_str().unwrap().contains("limit"),
+        "{s}"
+    );
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":4"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":5"));
+    let refused = hold_card(&d, ALICE, 0);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("3 jobs queued"), "{refused}");
+    // More than a user may ever hold is refused at once.
+    let two = r#"{"gpus":{"any":2},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}"#;
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &ask(two)).contains("never fits"));
+}
+
+#[test]
+fn a_job_is_stopped_at_its_time_limit_also_over_a_restart() {
+    let mut d = Daemon::start(&format!("{PLAIN}[limits]\nmax_time = '1h'\n"));
+    let (code, _) = d.output(&[
+        "submit", "--time", "2h", "--no-gpu", "--ram", "100M", "--", "true",
+    ]);
+    assert_ne!(code, 0);
+    let id = d.submit(&["--gpu", "0", "--time", "4s"], "sleep 30");
+    d.job_state(id, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let row = history(&d, &[])
+            .into_iter()
+            .find(|j| j["id"] == id)
+            .unwrap();
+        if row["state"] == "timeout" {
+            assert!(
+                row["detail"].as_str().unwrap().starts_with("time limit"),
+                "{row}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{row}");
+        pause(200);
+    }
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn why_and_usage_are_for_your_own_jobs() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":2"));
+    d.job_state(1, "running");
+    let why = request(&d, ALICE, "GET", "/v1/jobs/2/why", "");
+    assert!(
+        why.starts_with("HTTP/1.1 200") && why.contains("\"score\":{"),
+        "{why}"
+    );
+    assert!(request(&d, 0, "GET", "/v1/jobs/2/why", "").contains("\"score\":{"));
+    assert!(d.output(&["why", "2"]).1.contains("job 2: queued"));
+    let rows = |uid| request(&d, uid, "GET", "/v1/usage?since=0", "");
+    assert!(rows(BOB).ends_with("[]"), "{}", rows(BOB));
+    for uid in [ALICE, 0] {
+        assert!(rows(uid).contains("\"uid\":2001"), "{}", rows(uid));
+    }
+}
+
+#[test]
+fn dependencies_and_arrays_hold_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    let array = d.submit(
+        &["--no-gpu", "--array", "0-3%2"],
+        "echo i=$VRAMD_ARRAY_INDEX; sleep 2",
+    );
+    assert_eq!(array, 1);
+    let last = d.submit(&["--no-gpu", "--after", "ok:1"], "true");
+    d.job_state(1, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let s = d.status().unwrap();
+        let state = |i| job(&s, i)["state"].clone();
+        assert!(
+            (1..=4).filter(|&i| state(i) == "running").count() <= 2,
+            "{s}"
+        );
+        if (1..=4).all(|i| state(i) == "done") {
+            break;
+        }
+        // It waits for every task, not just the first.
+        assert_eq!(state(last), "queued", "{s}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{s}");
+        pause(100);
+    }
+    d.job_state(last, "done");
+    assert_eq!(d.output(&["logs", "4"]).1, "i=3\n");
+    let failed = d.submit(&["--no-gpu"], "exit 1");
+    let never = d.submit(&["--no-gpu", "--after", &format!("ok:{failed}")], "true");
+    let s = d.job_state(never, "failed");
+    assert!(
+        job(&s, never)["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("never runs"),
+        "{s}"
+    );
+    let any = d.submit(&["--no-gpu", "--after", &format!("any:{failed}")], "true");
+    d.job_state(any, "done");
+    // Nobody waits for, or sees, another user's job.
+    let body = ask(r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}"#);
+    let body = body.replace(r#""kind""#, r#""after":[["ok",1]],"kind""#);
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &body).contains("no such job"));
+    assert!(d.output(&["submit", "--array", "5-2", "--", "true"]).0 != 0);
+}
+
+#[test]
+fn a_drained_card_gets_no_new_work_and_stays_drained_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    probed(&d);
+    let running = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(running, "running");
+    assert_eq!(d.output(&["drain", "0", "--reason", "fan"]).0, 0);
+    let waiting = d.submit(&["--gpu", "0"], "true");
+    d.restart("-KILL");
+    assert!(d.output(&["drain"]).1.contains("GPU-0") && d.output(&["drain"]).1.contains("fan"));
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, running)["state"], "running", "{s}");
+    assert_eq!(job(&s, waiting)["state"], "queued", "{s}");
+    assert!(
+        job(&s, waiting)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("drained"),
+        "{s}"
+    );
+    let other = d.submit(&["--gpu", "1"], "true");
+    d.job_state(other, "done");
+    for (method, path, body) in [
+        ("POST", "/v1/drains", r#"["1","x"]"#),
+        ("DELETE", "/v1/drains/GPU-0", ""),
+    ] {
+        let answer = request(&d, BOB, method, path, body);
+        assert!(answer.contains("only an admin"), "{answer}");
+    }
+    assert_eq!(d.output(&["cancel", &running.to_string()]).0, 0);
+    pause(1000);
+    assert_eq!(job(&d.status().unwrap(), waiting)["state"], "queued");
+    assert_eq!(d.output(&["undrain", "GPU-0"]).0, 0);
+    d.job_state(waiting, "done");
+}
+
 #[test]
 fn keys_are_each_users_own() {
     let d = Daemon::start(PLAIN);
@@ -1431,13 +1601,7 @@ fn keys_are_each_users_own() {
         made.starts_with("HTTP/1.1 200") && made.contains("\"vk_"),
         "{made}"
     );
-    let id = made
-        .split("\"id\":")
-        .nth(1)
-        .unwrap()
-        .split([',', '}'])
-        .next()
-        .unwrap();
+    let id = made.split(['[', ',']).nth(1).unwrap();
     assert!(!request(&d, BOB, "GET", "/v1/keys", "").contains("vk_"));
     assert!(request(&d, BOB, "GET", "/v1/keys", "").contains("[]"));
     assert!(request(&d, ALICE, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));

@@ -50,8 +50,6 @@ fn open() -> Access {
     Access {
         keys: None,
         backend_key: None,
-        max_in_flight: 8,
-        max_held: 32,
     }
 }
 
@@ -168,12 +166,10 @@ async fn gives_504_when_the_server_never_answers() {
     assert_eq!(handle.in_flight(), 0);
 }
 
-fn keyed(keys: &Keys, backend_key: Option<&str>, max: usize) -> Access {
+fn keyed(keys: &Keys, backend_key: Option<&str>) -> Access {
     Access {
         keys: Some(keys.clone()),
-        backend_key: backend_key.map(Into::into),
-        max_in_flight: max,
-        max_held: max,
+        backend_key: backend_key.map(|k| format!("Bearer {k}").parse().unwrap()),
     }
 }
 
@@ -186,7 +182,7 @@ async fn a_key_is_needed_and_not_forwarded() {
     let (backend, _finish) = backend().await;
     let keys = Keys::default();
     keys.write().unwrap().insert(hash_key("k1"), 1000);
-    let access = keyed(&keys, Some("secret"), 8);
+    let access = keyed(&keys, Some("secret"));
     let (addr, _h) = gate_with(backend, State::Running, Duration::from_secs(1), access).await;
     let no = read_all(send(&addr, "/echo").await).await;
     assert!(no.starts_with("HTTP/1.1 401"), "{no}");
@@ -210,7 +206,7 @@ async fn without_a_backend_key_none_is_sent() {
     let (backend, _finish) = backend().await;
     let keys = Keys::default();
     keys.write().unwrap().insert(hash_key("k1"), 1000);
-    let access = keyed(&keys, None, 8);
+    let access = keyed(&keys, None);
     let (addr, _h) = gate_with(backend, State::Running, Duration::from_secs(1), access).await;
     let ok = read_all(send_with(&addr, "/echo", &bearer("k1")).await).await;
     assert!(ok.ends_with("auth=[none]"), "{ok}");
@@ -218,48 +214,32 @@ async fn without_a_backend_key_none_is_sent() {
 
 #[tokio::test]
 async fn one_users_cap_leaves_the_others_alone() {
-    let (backend, finish) = backend().await;
-    let keys = Keys::default();
-    keys.write().unwrap().insert(hash_key("a"), 1000);
-    keys.write().unwrap().insert(hash_key("b"), 1001);
-    let access = keyed(&keys, None, 1);
-    let (addr, handle) = gate_with(backend, State::Running, Duration::from_secs(1), access).await;
-    // A's stream takes A's only slot.
-    let mut s = send_with(&addr, "/stream", &bearer("a")).await;
-    let mut seen = Vec::new();
-    while !String::from_utf8_lossy(&seen).contains("first") {
-        let mut buf = [0; 256];
-        let n = s.read(&mut buf).await.unwrap();
-        seen.extend_from_slice(&buf[..n]);
-    }
-    let again = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
-    assert!(again.starts_with("HTTP/1.1 429"), "{again}");
-    let other = read_all(send_with(&addr, "/v1/chat", &bearer("b")).await).await;
-    assert!(other.starts_with("HTTP/1.1 200"), "{other}");
-    finish.send(()).unwrap();
-    read_all(s).await;
-    for _ in 0..100 {
-        if handle.in_flight() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let after = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
-    assert!(after.starts_with("HTTP/1.1 200"), "{after}");
-}
-
-#[tokio::test]
-async fn held_requests_are_capped_too() {
     let (backend, _finish) = backend().await;
     let keys = Keys::default();
     keys.write().unwrap().insert(hash_key("a"), 1000);
-    let access = keyed(&keys, None, 1);
+    keys.write().unwrap().insert(hash_key("b"), 1001);
+    let access = keyed(&keys, None);
     let (addr, handle) = gate_with(backend, State::Stopped, Duration::from_secs(10), access).await;
-    let held = send_with(&addr, "/v1/chat", &bearer("a")).await;
-    while handle.waiting() == 0 {
+    // A's eight requests are held.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(send_with(&addr, "/v1/chat", &bearer("a")).await);
+    }
+    while handle.waiting() < 8 {
         tokio::task::yield_now().await;
     }
     let more = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
     assert!(more.starts_with("HTTP/1.1 429"), "{more}");
-    drop(held);
+    // B is let in, and everyone is served once the server runs.
+    let other = send_with(&addr, "/v1/chat", &bearer("b")).await;
+    while handle.waiting() < 9 {
+        tokio::task::yield_now().await;
+    }
+    handle.set_state(State::Running);
+    assert!(read_all(other).await.starts_with("HTTP/1.1 200"));
+    for s in held {
+        assert!(read_all(s).await.starts_with("HTTP/1.1 200"));
+    }
+    let after = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
+    assert!(after.starts_with("HTTP/1.1 200"), "{after}");
 }

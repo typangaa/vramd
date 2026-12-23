@@ -110,6 +110,20 @@ impl Daemon {
             if !job.rec.state.holds() {
                 continue;
             }
+            let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
+            let started = job.rec.state == State::Running && (job.spawned || attached);
+            if started && job.rec.time_limit_s.is_some_and(|t| ran > t) {
+                job.rec.state = State::Stopping;
+                job.rec.detail = TIMEOUT.into();
+                job.stop_since = Some(Instant::now());
+                job.send(Event::Revoke {
+                    grace_s: grace.as_secs(),
+                });
+                if !attached {
+                    self.stop_unit(job, false);
+                }
+                continue;
+            }
             let overdue = job.stop_since.is_some_and(|t| t.elapsed() > grace);
             if attached {
                 let seen = usage.get(&job.unit()).map(|u| u.alive);

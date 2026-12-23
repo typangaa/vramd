@@ -23,7 +23,6 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
-use crate::config::Auth;
 use crate::daemon::{Caller, Daemon, CHUNK};
 use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Event, Kind};
@@ -200,6 +199,39 @@ async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Respon
     }
 }
 
+fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
+async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    reply(d.why(&who, id))
+}
+
+#[derive(serde::Deserialize)]
+struct Since {
+    since: u64,
+}
+
+async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
+    reply(d.usage(&who, q.since))
+}
+
+async fn drains(State(d): App) -> Response {
+    reply(d.drains())
+}
+
+/// `[card, reason]`.
+async fn drain(State(d): App, who: Caller, Json((gpu, why)): Json<(String, String)>) -> Response {
+    reply(d.set_drain(&who, &gpu, Some(why)))
+}
+
+async fn undrain(State(d): App, who: Caller, UrlPath(gpu): UrlPath<String>) -> Response {
+    reply(d.set_drain(&who, &gpu, None))
+}
+
 #[derive(serde::Deserialize)]
 struct Backup {
     path: std::path::PathBuf,
@@ -212,15 +244,8 @@ async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response 
     }
 }
 
-fn reply<T: serde::Serialize>(r: Result<T>) -> Response {
-    r.map_or_else(refuse, |v| Json(v).into_response())
-}
-
 async fn key_new(State(d): App, who: Caller) -> Response {
-    reply(
-        d.new_key(&who)
-            .map(|(id, key)| serde_json::json!({ "id": id, "key": key })),
-    )
+    reply(d.new_key(&who))
 }
 
 async fn key_list(State(d): App, who: Caller) -> Response {
@@ -367,6 +392,10 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
+        .route("/v1/jobs/{id}/why", get(why))
+        .route("/v1/usage", get(usage))
+        .route("/v1/drains", get(drains).post(drain))
+        .route("/v1/drains/{gpu}", delete(undrain))
         .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
@@ -446,15 +475,16 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             .await
             .with_context(|| format!("service {}: {}", cfg.name, cfg.listen))?;
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
-        let key_file = |f: &std::path::PathBuf| {
-            let key = std::fs::read_to_string(f).with_context(|| format!("{}", f.display()))?;
-            anyhow::Ok(key.trim().to_string())
-        };
         let access = crate::gate::Access {
-            keys: (cfg.auth(daemon.system()) == Auth::Key).then(|| daemon.keys.clone()),
-            backend_key: cfg.backend_key_file.as_ref().map(key_file).transpose()?,
-            max_in_flight: cfg.max_in_flight.unwrap_or(8),
-            max_held: cfg.max_held.unwrap_or(32),
+            keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
+            backend_key: cfg
+                .backend_key_file
+                .as_ref()
+                .map(|f| {
+                    anyhow::Ok(format!("Bearer {}", std::fs::read_to_string(f)?.trim()).parse()?)
+                })
+                .transpose()
+                .context("backend_key_file")?,
         };
         tokio::spawn(crate::gate::serve(
             listener,

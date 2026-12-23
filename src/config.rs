@@ -134,6 +134,29 @@ pub fn parse_duration(s: &str) -> Result<u64> {
     secs.filter(|&n| n > 0 && n <= MAX_SECS).with_context(bad)
 }
 
+/// Most unfinished jobs, array tasks included, one user may have.
+pub const QUEUE_CAP: usize = 1_000;
+
+pub fn array_tasks(array: Option<(u32, u32, u32)>) -> Option<usize> {
+    let (first, last, limit) = array.unwrap_or((0, 0, 1));
+    let n = last.checked_sub(first)? as usize + 1;
+    (limit > 0 && n <= QUEUE_CAP).then_some(n)
+}
+
+/// Parse `N` (indices 0 to N-1) or `A-B`, either with `%L` to run L at once.
+pub fn parse_array(s: &str) -> Result<(u32, u32, u32)> {
+    let bad = || format!("bad array {s:?}: use N, A-B or %LIMIT after them, e.g. 0-99%4");
+    let num = |n: &str| n.parse::<u32>().ok().with_context(bad);
+    let (range, limit) = s.split_once('%').map_or((s, None), |(r, l)| (r, Some(l)));
+    let (first, last) = match range.split_once('-') {
+        Some((a, b)) => (num(a)?, num(b)?),
+        None => (0, num(range)?.checked_sub(1).with_context(bad)?),
+    };
+    let limit = limit.map_or(Ok(u32::MAX), num)?;
+    let tasks = array_tasks(Some((first, last, limit))).with_context(bad)?;
+    Ok((first, last, limit.min(tasks as u32)))
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(transparent)]
 struct Size(#[serde(deserialize_with = "size")] u64);
@@ -237,6 +260,13 @@ impl LimitSet {
             set.check(&at)?;
         }
         Ok(())
+    }
+
+    pub fn longest_window(&self) -> u32 {
+        let groups = self.group.0.iter().map(|(_, s)| s);
+        let sets = [self].into_iter().chain(groups).chain(self.user.values());
+        let used = sets.filter(|s| s.window_days.is_some() || s.gpu_hours > Some(0.0));
+        used.map(|s| s.window_days.unwrap_or(30)).max().unwrap_or(0)
     }
 
     /// Per key: the user, then the first group in file order that they are
@@ -365,24 +395,21 @@ impl Default for Defaults {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Control {
-    /// A systemd unit: the user's, or a system unit without `user` (system mode).
     Systemd {
         systemd: String,
-        #[serde(default)]
         user: Option<String>,
     },
-    /// Commands that start and stop the server. Both must return.
-    Command { command: Cmds },
+    Command {
+        command: Cmds,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Cmds {
     pub start: Vec<String>,
     pub stop: Vec<String>,
 }
 
-/// Who may use a service's gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Auth {
@@ -433,9 +460,6 @@ pub struct Service {
     pub restore: Option<Hook>,
     pub auth: Option<Auth>,
     pub backend_key_file: Option<std::path::PathBuf>,
-    /// Per key owner, default 8 and 32.
-    pub max_in_flight: Option<usize>,
-    pub max_held: Option<usize>,
 }
 
 fn d_health() -> String {
@@ -489,30 +513,19 @@ impl Service {
         Class::Service
     }
 
-    pub fn auth(&self, system: bool) -> Auth {
-        self.auth
-            .unwrap_or(if system { Auth::Key } else { Auth::None })
+    pub fn keyed(&self, system: bool) -> bool {
+        self.auth.map_or(system, |a| a == Auth::Key)
     }
 
-    /// What only the mode tells.
     pub fn check_mode(&self, system: bool) -> Result<()> {
-        let n = &self.name;
-        let local = self.listen.parse::<std::net::SocketAddr>();
-        match &self.control {
-            Control::Systemd { user: Some(_), .. } if !system => {
-                bail!("service {n:?}: `user` is for system mode")
-            }
-            Control::Command { .. } if system => {
-                bail!("service {n:?}: system mode needs a systemd control")
-            }
-            _ if system
-                && self.auth(true) == Auth::None
-                && !local.is_ok_and(|a| a.ip().is_loopback()) =>
-            {
-                bail!("service {n:?}: auth = \"none\" needs a loopback listen address")
-            }
-            _ => Ok(()),
-        }
+        let local = self.listen.starts_with("localhost:")
+            || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
+        let bad = match &self.control {
+            Control::Command { .. } if system => "system mode needs a systemd control",
+            _ if system && !self.keyed(true) && !local => "auth = none needs a loopback listen",
+            _ => return Ok(()),
+        };
+        bail!("service {:?}: {bad}", self.name)
     }
 }
 
@@ -523,6 +536,10 @@ impl Config {
             bail!("[defaults] ram and cpus must be above 0");
         }
         config.limits.validate()?;
+        let (kept, window) = (config.daemon.history_days, config.limits.longest_window());
+        if kept > 0 && kept <= window.into() {
+            bail!("history_days must exceed every window_days ({window}) that a quota uses");
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
@@ -623,9 +640,29 @@ mod tests {
             "[limits]\ngpu_hours = -1.0",
             "[limits.user.a]\nmax_running = 0",
             "[limits.user.a.user.b]\nshare = 1",
+            "[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 30",
+            "[limits.user.a]\nwindow_days = 60\n[daemon]\nhistory_days = 60",
         ] {
             assert!(Config::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn arrays_are_parsed_and_bounded() {
+        assert_eq!(parse_array("10").unwrap(), (0, 9, 10));
+        assert_eq!(parse_array("0-99%4").unwrap(), (0, 99, 4));
+        assert_eq!(parse_array("5-5%9").unwrap(), (5, 5, 1));
+        for bad in ["5-2", "%0", "0", "", "1-2%", "2000", "0-1000", "a"] {
+            assert!(parse_array(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn history_must_outlast_the_quota_window() {
+        let ok = "[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 31";
+        assert_eq!(Config::parse(ok).unwrap().limits.longest_window(), 30);
+        assert!(Config::parse("[daemon]\nhistory_days = 30").is_ok());
+        assert!(Config::parse("[limits]\ngpu_hours = 5\n[daemon]\nhistory_days = 0").is_ok());
     }
 
     #[test]
@@ -652,11 +689,10 @@ mod tests {
         assert!(svc("listen='127.0.0.1:1'\nauth='none'", unit)
             .check_mode(true)
             .is_ok());
-        assert_eq!(svc("listen='1:1'", unit).auth(true), Auth::Key);
-        assert_eq!(svc("listen='1:1'", unit).auth(false), Auth::None);
+        assert!(svc("listen='1:1'", unit).keyed(true));
+        assert!(!svc("listen='1:1'", unit).keyed(false));
         let user = "{systemd='x.service', user='alice'}";
         assert!(svc("listen='1:1'", user).check_mode(true).is_ok());
-        assert!(svc("listen='1:1'", user).check_mode(false).is_err());
         let typo = "[[service]]\nname='a'\ngpus=[0]\nvram='1G'\nlisten='1:1'\nbackend='1:2'\ncontrol={systemd='x', usr='a'}";
         assert!(Config::parse(typo).is_err());
         let cmd = "{command={start=['a'],stop=['b']}}";

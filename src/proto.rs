@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Class, Request};
+use crate::policy::After;
 use crate::runner::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +41,15 @@ pub struct Ask {
     /// Go back into the queue after being preempted (submit only).
     #[serde(default)]
     pub requeue: bool,
+    /// Seconds it may run; the user's default when left out.
+    #[serde(default)]
+    pub time_s: Option<u64>,
+    /// Jobs to wait for (submit only).
+    #[serde(default)]
+    pub after: Vec<(After, u64)>,
+    /// First and last task index, and how many may run at once (submit only).
+    #[serde(default)]
+    pub array: Option<(u32, u32, u32)>,
     #[serde(default)]
     pub cmd: Vec<String>,
     #[serde(default)]

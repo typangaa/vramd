@@ -3,11 +3,14 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
 
-use vramd::config::{parse_mib, Config};
+use vramd::config::{parse_array, parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
+use vramd::policy;
 use vramd::proto::{Ask, Kind};
-use vramd::status::{Past, Status};
+use vramd::status::{Past, Status, Why};
+use vramd::store::DayUsage;
 use vramd::{api, client, daemon::Daemon, doctor, helper, job_exec, paths};
 
 #[derive(Parser)]
@@ -45,6 +48,12 @@ enum Cmd {
         /// Queue it again if it is preempted.
         #[arg(long)]
         requeue: bool,
+        /// Wait for jobs: ok:ID (it succeeded) or any:ID (it ended), comma-separated.
+        #[arg(long)]
+        after: Option<String>,
+        /// Run N tasks (0 to N-1) or A-B, with %L to run L at once; see VRAMD_ARRAY_INDEX.
+        #[arg(long)]
+        array: Option<String>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -57,6 +66,9 @@ enum Cmd {
         cpus: Option<u32>,
         #[arg(long)]
         ram: Option<String>,
+        /// Longest it may last, e.g. 2h.
+        #[arg(long, value_parser = parse_duration)]
+        time: Option<u64>,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -78,6 +90,22 @@ enum Cmd {
         limit: u32,
         #[arg(long)]
         json: bool,
+    },
+    /// Give a card no new work (nothing running is stopped); without CARD, list them.
+    Drain {
+        /// Index or UUID.
+        gpu: Option<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Let a drained card take work again.
+    Undrain { gpu: String },
+    /// Why a job waits, or how it ended.
+    Why { id: u64 },
+    /// What users reserved: GPU-hours and CPU-hours (admins see everyone).
+    Usage {
+        #[arg(long, default_value_t = 30)]
+        days: u64,
     },
     /// Manage the daemon's database.
     #[command(subcommand)]
@@ -127,11 +155,11 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum KeyCmd {
-    /// Make a key and print it; it is shown only once.
+    /// Make a key and print it once.
     New,
-    /// List your keys (all of them, for an admin).
+    /// List your keys (an admin: all).
     List,
-    /// Remove a key: it stops working at once.
+    /// Remove a key at once.
     Revoke { id: i64 },
 }
 
@@ -168,9 +196,12 @@ struct JobArgs {
     ram: Option<String>,
     #[arg(long, default_value = "batch")]
     class: ClassArg,
-    /// Higher goes first within a class.
+    /// Higher goes first within a class; below 0 goes after the others.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i32,
+    /// Longest it may run, e.g. 2h; stopped with its grace after that.
+    #[arg(long, value_parser = parse_duration)]
+    time: Option<u64>,
     #[arg(long)]
     name: Option<String>,
     /// May be stopped when a more important request needs the room.
@@ -211,6 +242,9 @@ impl JobArgs {
             },
             preemptible: self.preemptible || requeue,
             requeue,
+            time_s: self.time,
+            after: Vec::new(),
+            array: None,
             cmd,
             cwd: String::new(),
             env: Vec::new(),
@@ -282,8 +316,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Run { job, cmd } => {
             return client::lease(&socket, job.ask(Kind::Run, cmd, false)?).await;
         }
-        Cmd::Submit { job, requeue, cmd } => {
+        Cmd::Submit {
+            job,
+            requeue,
+            after,
+            array,
+            cmd,
+        } => {
             let mut ask = job.ask(Kind::Submit, cmd, requeue)?;
+            ask.after = after
+                .map_or(Ok(Vec::new()), |a| policy::parse_after(&a))
+                .map_err(anyhow::Error::msg)?;
+            ask.array = array.as_deref().map(parse_array).transpose()?;
             ask.cwd = std::env::current_dir()?.display().to_string();
             ask.env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -298,6 +342,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             gpu,
             cpus,
             ram,
+            time,
             cmd,
         } => {
             if gpu.is_empty() {
@@ -320,6 +365,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 },
                 preemptible: false,
                 requeue: false,
+                time_s: time,
+                after: Vec::new(),
+                array: None,
                 cmd,
                 cwd: String::new(),
                 env: Vec::new(),
@@ -362,6 +410,50 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Cmd::Drain { gpu: None, .. } => {
+            let list: Value = client::json(&socket, "GET", "/v1/drains", Vec::new()).await?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Cmd::Drain {
+            gpu: Some(gpu),
+            reason,
+        } => {
+            let body = serde_json::to_vec(&[gpu, reason])?;
+            client::call(&socket, "POST", "/v1/drains", body).await?;
+        }
+        Cmd::Undrain { gpu } => {
+            client::call(&socket, "DELETE", &format!("/v1/drains/{gpu}"), Vec::new()).await?;
+        }
+        Cmd::Why { id } => {
+            let path = format!("/v1/jobs/{id}/why");
+            let w: Why = client::json(&socket, "GET", &path, Vec::new()).await?;
+            println!("job {id}: {}, {}", w.state, w.detail);
+            if let Some(s) = w.score {
+                println!(
+                    "score {:.2} (fair share {:.2}, waiting {:.2})",
+                    s.total, s.fair, s.age
+                );
+            }
+        }
+        Cmd::Usage { days } => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let since = now.as_secs().saturating_sub(days.saturating_mul(86_400));
+            let path = format!("/v1/usage?since={since}");
+            let rows: Vec<DayUsage> = client::json(&socket, "GET", &path, Vec::new()).await?;
+            let mut sums = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+            for r in &rows {
+                let sum = sums.entry(&r.user).or_default();
+                *sum = (sum.0 + r.gpu_s, sum.1 + r.cpu_s);
+            }
+            let hours = |s: u64| s as f64 / 3600.0;
+            for (user, (gpu, cpu)) in sums {
+                println!(
+                    "{user:<16} {:>9.1} GPU-h {:>9.1} CPU-h",
+                    hours(gpu),
+                    hours(cpu)
+                );
+            }
+        }
         Cmd::Admin(Admin::Backup { file }) => {
             let path = std::env::current_dir()?.join(file);
             let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
@@ -391,16 +483,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             helper::run(settings, &refuse_group).await?;
         }
         Cmd::Key(KeyCmd::New) => {
-            let made: serde_json::Value = client::json(&socket, "POST", "/v1/keys", vec![]).await?;
-            println!("{}", made["key"].as_str().unwrap_or_default());
-            eprintln!("key {}: it cannot be shown again", made["id"]);
+            let (_, key): (i64, String) = client::json(&socket, "POST", "/v1/keys", vec![]).await?;
+            println!("{key}");
         }
         Cmd::Key(KeyCmd::List) => {
-            let keys: Vec<(i64, u32, String, u64)> =
-                client::json(&socket, "GET", "/v1/keys", vec![]).await?;
-            for (id, uid, user, at) in keys {
-                println!("{id:>4}  {uid:>6} {user:<12} created {at}");
-            }
+            let keys: Vec<(i64, u32)> = client::json(&socket, "GET", "/v1/keys", vec![]).await?;
+            keys.iter()
+                .for_each(|(id, uid)| println!("{id:>4}  uid {uid}"));
         }
         Cmd::Key(KeyCmd::Revoke { id }) => {
             client::call(&socket, "DELETE", &format!("/v1/keys/{id}"), vec![]).await?;

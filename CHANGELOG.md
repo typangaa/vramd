@@ -7,7 +7,7 @@
 - LLM gate keys: `auth = "none" | "key"` per service (default `key` in system
   mode), `vramd key new|list|revoke`, keys stored only as SHA-256, `401` without
   a valid key, the header is stripped; `backend_key_file`; per-user
-  `max_in_flight` (8) and `max_held` (32) with `429`.
+  a per-user cap of 8 held or in-flight requests with `429`.
 - `[[service]]` works in system mode: `control = { systemd = "x.service", user =
   "alice" }`. Command controls are refused there.
 - Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
@@ -22,6 +22,18 @@
 - Root helper: optional host-wide device enforcement (`--enforce-devices`,
   `--always USER`, off by default) through ACLs on the NVIDIA device nodes. The
   daemon does not call it yet.
+
+- Per-user limits: `[limits]` with group and user overrides (cards, CPUs, RAM,
+  running and queued jobs, time limits, card-hours). `--time` for
+  `run`, `submit` and (`--time`) `hold`; a job past its limit is stopped and ends
+  as `timeout`. At most 1000 unfinished jobs per user.
+- Fair share: waiting jobs of users who used less recently go first.
+  `vramd why ID` and `vramd usage` (`GET /v1/jobs/{id}/why`, `GET /v1/usage`),
+  both limited to your own jobs unless you are an admin.
+- `vramd submit --after ok:ID,any:ID` and `--array A-B%LIMIT` (tasks get
+  `VRAMD_ARRAY_INDEX`/`VRAMD_ARRAY_ID`); jobs that can never start fail with
+  `never runs`. `vramd drain CARD`, `vramd undrain CARD` (admin): a drained card
+  gets no new work, also after a restart.
 
 ### Changed
 

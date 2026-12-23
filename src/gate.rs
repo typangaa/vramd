@@ -17,9 +17,9 @@ use tokio::net::TcpListener;
 
 use crate::service::{Handle, InFlight, State};
 
+const MAX_PER_USER: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// SHA-256 of each key to its owner's uid; the daemon keeps it current.
 pub type Keys = Arc<RwLock<HashMap<String, u32>>>;
 
 pub fn hash_key(key: &str) -> String {
@@ -27,22 +27,18 @@ pub fn hash_key(key: &str) -> String {
     format!("{:x}", Sha256::digest(key.as_bytes()))
 }
 
-/// Who may use the gate (`keys`: `None` is everyone) and how much each may.
 pub struct Access {
     pub keys: Option<Keys>,
-    pub backend_key: Option<String>,
-    pub max_in_flight: usize,
-    pub max_held: usize,
+    pub backend_key: Option<HeaderValue>,
 }
 
-type Counts = Arc<Mutex<HashMap<(u32, usize), usize>>>;
-
-/// A user's request counted as held (0) or in flight (1) until dropped.
-struct Slot(Counts, (u32, usize));
+struct Slot(Option<(Arc<Gate>, u32)>);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        *self.0.lock().expect("lock").entry(self.1).or_default() -= 1;
+        if let Some((gate, uid)) = &self.0 {
+            *gate.counts.lock().expect("lock").entry(*uid).or_default() -= 1;
+        }
     }
 }
 
@@ -59,34 +55,28 @@ struct Gate {
     /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
     access: Access,
-    counts: Counts,
+    counts: Mutex<HashMap<u32, usize>>,
 }
 
 impl Gate {
-    fn slot(&self, uid: Option<u32>, kind: usize, max: usize) -> Result<Option<Slot>, Response> {
-        let Some(uid) = uid else { return Ok(None) };
+    fn admit(self: &Arc<Self>, headers: &HeaderMap) -> Result<Slot, Response> {
+        let Some(keys) = &self.access.keys else {
+            return Ok(Slot(None));
+        };
+        let auth = headers
+            .get(header::AUTHORIZATION)
+            .map_or("", |v| v.to_str().unwrap_or(""));
+        let hash = hash_key(auth.strip_prefix("Bearer ").unwrap_or("").trim());
+        let Some(uid) = keys.read().expect("lock").get(&hash).copied() else {
+            return Err(error(StatusCode::UNAUTHORIZED, "a key is needed (Bearer)"));
+        };
         let mut counts = self.counts.lock().expect("lock");
-        let n = counts.entry((uid, kind)).or_default();
-        if *n >= max {
+        let n = counts.entry(uid).or_default();
+        if *n >= MAX_PER_USER {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
         }
         *n += 1;
-        Ok(Some(Slot(self.counts.clone(), (uid, kind))))
-    }
-
-    /// The key owner, `None` when no key is needed. Err: the 401.
-    fn who(&self, headers: &HeaderMap) -> Result<Option<u32>, Response> {
-        let Some(keys) = &self.access.keys else {
-            return Ok(None);
-        };
-        let token = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "));
-        let uid = token.and_then(|t| keys.read().expect("lock").get(&hash_key(t.trim())).copied());
-        let msg = "a key is needed: Authorization: Bearer";
-        uid.map(Some)
-            .ok_or_else(|| error(StatusCode::UNAUTHORIZED, msg))
+        Ok(Slot(Some((self.clone(), uid))))
     }
 }
 
@@ -118,7 +108,7 @@ pub async fn serve(
         response_timeout,
         client,
         access,
-        counts: Arc::default(),
+        counts: Mutex::default(),
     });
     axum::serve(listener, Router::new().fallback(proxy).with_state(gate)).await
 }
@@ -144,13 +134,7 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
     }
     let health = matches!(*request.method(), Method::GET | Method::HEAD)
         && request.uri().path() == gate.health_path;
-    // Health stays open for monitoring; it neither wakes the server nor costs it.
-    let uid = match gate.who(request.headers()) {
-        Ok(uid) => uid,
-        Err(_) if health => None,
-        Err(r) => return r,
-    };
-    // A health check must not wake the server.
+    // A health check must not wake the server, and needs no key.
     let guard = if health {
         let state = gate.handle.state();
         if state != State::Running {
@@ -163,17 +147,12 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
         }
         None
     } else {
-        let held = match gate.slot(uid, 0, gate.access.max_held) {
+        let slot = match gate.admit(request.headers()) {
             Ok(slot) => slot,
             Err(r) => return r,
         };
-        let entered = gate.handle.enter(gate.max_hold).await;
-        drop(held);
-        match entered {
-            Ok(guard) => match gate.slot(uid, 1, gate.access.max_in_flight) {
-                Ok(slot) => Some((guard, slot)),
-                Err(r) => return r,
-            },
+        match gate.handle.enter(gate.max_hold).await {
+            Ok(guard) => Some((guard, slot)),
             Err(busy) => {
                 let mut r = error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -188,11 +167,7 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
     forward(&gate, request, guard).await
 }
 
-async fn forward(
-    gate: &Gate,
-    mut request: Request,
-    guard: Option<(InFlight, Option<Slot>)>,
-) -> Response {
+async fn forward(gate: &Gate, mut request: Request, guard: Option<(InFlight, Slot)>) -> Response {
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
     let Ok(uri) = format!("http://{}{path}", gate.backend).parse() else {
         return error(StatusCode::BAD_GATEWAY, "bad backend address");
@@ -200,15 +175,13 @@ async fn forward(
     *request.uri_mut() = uri;
     *request.version_mut() = Version::HTTP_11;
     strip_hop_by_hop(request.headers_mut());
-    // The client's key is for us; the server gets its own, if it wants one.
     if gate.access.keys.is_some() || gate.access.backend_key.is_some() {
         request.headers_mut().remove(header::AUTHORIZATION);
     }
-    if let Some(k) = &gate.access.backend_key {
-        let bearer = HeaderValue::from_str(&format!("Bearer {k}"));
+    if let Some(v) = &gate.access.backend_key {
         request
             .headers_mut()
-            .extend(bearer.map(|v| (header::AUTHORIZATION, v)));
+            .insert(header::AUTHORIZATION, v.clone());
     }
     if let Ok(host) = HeaderValue::from_str(&gate.backend) {
         request.headers_mut().insert(header::HOST, host);
@@ -260,7 +233,7 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
 /// Keeps the request counted until its response has been sent or abandoned.
 struct Counted {
     body: Body,
-    _guard: Option<(InFlight, Option<Slot>)>,
+    _guard: Option<(InFlight, Slot)>,
 }
 
 impl HttpBody for Counted {

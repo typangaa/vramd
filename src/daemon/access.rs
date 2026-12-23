@@ -52,6 +52,12 @@ pub(super) fn user_name(uid: u32) -> String {
     name
 }
 
+pub(super) fn groups(user: &str) -> Vec<String> {
+    let out = Command::new("id").args(["-Gn", "--", user]).output();
+    let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
+    text.split_whitespace().map(str::to_string).collect()
+}
+
 /// An unknown group is an error: a typo must not go unnoticed.
 pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
     if name.is_empty() {
@@ -246,32 +252,28 @@ impl Daemon {
         Ok(past.collect())
     }
 
-    /// A new gate key; only its hash is kept.
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
         let mut raw = [0u8; 32];
         std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
-        let key = raw
-            .iter()
-            .fold("vk_".to_string(), |k, b| k + &format!("{b:02x}"));
+        let key = format!("vk_{}", raw.map(|b| format!("{b:02x}")).concat());
         let hash = crate::gate::hash_key(&key);
-        let user = user_name(who.uid);
-        let id = self.lock().store.add_key(&hash, who.uid, &user, now())?;
+        let id = self.lock().store.add_key(&hash, who.uid)?;
         self.keys.write().expect("lock").insert(hash, who.uid);
         Ok((id, key))
     }
 
-    /// `(id, uid, user, created)` of the caller's keys, or of all for an admin.
-    pub fn list_keys(&self, who: &Caller) -> Result<Vec<(i64, u32, String, u64)>> {
-        self.lock().store.keys((!who.admin).then_some(who.uid))
+    pub fn list_keys(&self, who: &Caller) -> Result<Vec<(i64, u32)>> {
+        let keys = self.lock().store.keys((!who.admin).then_some(who.uid))?;
+        Ok(keys.into_iter().map(|(id, uid, _)| (id, uid)).collect())
     }
 
     pub fn revoke_key(&self, who: &Caller, id: i64) -> Result<()> {
         let inner = self.lock();
-        let uid = (!who.admin).then_some(who.uid);
-        if !inner.store.revoke_key(id, uid)? {
-            bail!("no key {id}");
-        }
-        *self.keys.write().expect("lock") = inner.store.key_hashes()?.into_iter().collect();
+        let revoked = inner
+            .store
+            .revoke_key(id, (!who.admin).then_some(who.uid))?;
+        anyhow::ensure!(revoked, "no key {id}");
+        *self.keys.write().expect("lock") = inner.store.hashes()?;
         Ok(())
     }
 

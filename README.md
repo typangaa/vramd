@@ -44,9 +44,12 @@ vramd admin backup vramd-backup.db
 | `--gpu 0,1` / `--gpus 2` / `--no-gpu` | which or how many cards | one card |
 | `--cpus 8`, `--ram 32G` | reserved, and enforced except for `hold` | from `[defaults]` |
 | `--class batch\|interactive` | priority class | `batch` |
-| `--priority N` | order within a class | 0 |
+| `--priority N` | order within a class; below 0 goes after the others | 0 |
+| `--time 2h` | time limit (`hold` too): stopped, with grace, then `timeout` | `default_time` |
 | `--preemptible` | may be stopped for a more important request | off |
 | `--requeue` | `submit`: queue again after preemption | off |
+| `--after ok:ID,any:ID` | `submit`: wait until those jobs succeeded (`ok`) or ended (`any`); `ok` on an array means every task; a job that can never start fails with `never runs` | |
+| `--array 0-99%4` | `submit`: tasks A-B (or N for 0 to N-1), at most 4 at once; each gets `VRAMD_ARRAY_INDEX` and `VRAMD_ARRAY_ID` | |
 
 Jobs get `CUDA_VISIBLE_DEVICES`, `VRAMD_GPUS` and `VRAMD_JOB_ID`.
 
@@ -54,11 +57,30 @@ A request that can never fit on this machine, headroom included, is refused with
 exit code 2; sizes and counts of 0 are refused too. A job is `done` only if its
 command exited 0; otherwise `vramd status` says `failed` and why.
 
+## Limits
+
+`[limits]` in the config sets what each user may do; `[limits.group.NAME]` and
+`[limits.user.NAME]` override it per key (user first, then the first matching
+group in file order). Keys: `max_gpus`, `max_cpus`, `max_ram`, `max_running`
+(held at once; the rest wait), `max_queued`, `max_time`, `default_time`,
+`max_hold`, `gpu_hours` per `window_days` (default 30), `interactive`, `share`.
+A request above a limit it could never meet, a time limit above `max_time` or
+too many queued jobs is refused. Nobody may have more than 1000 unfinished jobs.
+Waiting jobs are ordered by class and priority, then by fair share: users who
+used less lately (usage decays with a 7-day half-life, weighted by `share`) go
+first, and long waits count a little. `vramd why ID` shows the score and what a
+job waits for; `vramd usage [--days 30] [--user NAME] [--json]` shows GPU-hours
+and CPU-hours per user (others' only for admins). `gpu_hours` counts whole cards
+inside the window and holds back a user who has used them up. You can wait only for your own jobs, for at most 8 at a time. Admins can
+`vramd drain CARD [--reason R]` a card (index or UUID): it gets no new work,
+nothing running is stopped, and it stays drained over restarts; `vramd drain`
+lists them and `vramd undrain CARD` ends it. Groups are read once per user until the daemon restarts. `history_days` must
+exceed `window_days` when `gpu_hours` is used. Admins are limited too.
+
 ## Multi-user (preview)
 
 **Preview: do not rely on it to keep users apart yet.** Device permissions are
-not enforced on the host, so a user can still reach any card from outside a job,
-and there are no quotas, fair share or time limits.
+not enforced on the host, so a user can still reach any card from outside a job.
 
 In system mode one daemon serves every local user. It runs unprivileged as the
 `vramd` user; `vramd helper`, the only part running as root, starts each job as
@@ -146,9 +168,8 @@ vramd key list
 vramd key revoke 3    # stops working at once
 ```
 
-In system mode `auth = "none"` needs a loopback `listen`. Per key owner, at most
-`max_in_flight` (8) requests are served and `max_held` (32) are held for the
-server; more get `429` while other users carry on. `/health` needs no key.
+In system mode `auth = "none"` needs a loopback `listen`. Per key owner, at most 8
+requests are held or served at once; more get `429` while other users carry on. `/health` needs no key.
 
 `backend_key_file = "/etc/vramd/llm.key"` makes the gate send that file's
 contents to the server as `Authorization: Bearer`; start the server with the

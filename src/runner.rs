@@ -333,20 +333,14 @@ impl Runner {
 
     pub async fn service(&self, control: &Control, start: bool) -> Result<()> {
         let c = match control {
-            Control::Systemd {
-                systemd: unit,
-                user,
-            } => {
+            Control::Systemd { systemd, user } => {
                 let mut c = Command::new("systemctl");
-                // System mode: a system unit, or one in the user's manager.
-                match (self, user) {
-                    (Runner::Helper(_), None) => &mut c,
-                    (Runner::Helper(_), Some(u)) => {
-                        c.args(["--user", &format!("--machine={u}@.host")])
-                    }
-                    _ => c.arg("--user"),
-                };
-                c.args([if start { "start" } else { "stop" }, unit]);
+                if let Some(u) = user {
+                    c.args(["--user", &format!("--machine={u}@.host")]);
+                } else if !matches!(self, Runner::Helper(_)) {
+                    c.arg("--user");
+                }
+                c.args([if start { "start" } else { "stop" }, systemd]);
                 c
             }
             Control::Command { command } => {

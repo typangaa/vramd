@@ -10,6 +10,7 @@ pub(super) struct Job {
     pub saved: (State, bool),
     pub events: Option<mpsc::UnboundedSender<Event>>,
     pub stop_since: Option<Instant>,
+    pub run_since: Option<Instant>,
     /// The unit has been started (submit only).
     pub spawned: bool,
     /// What the command returned, when known.
@@ -21,19 +22,25 @@ pub(super) struct Job {
 pub(super) const PREEMPTED: &str = "preempted";
 /// The detail of a job stopped for its output.
 pub(super) const LOG_OVER: &str = "log larger than max_log";
+/// The detail of a job stopped for outstaying its time limit.
+pub(super) const TIMEOUT: &str = "time limit";
 /// Also the answer about another user's job.
 pub(super) const NO_SUCH_JOB: &str = "no such job";
 
+fn since(at: u64) -> Instant {
+    let ago = Duration::from_secs(now().saturating_sub(at));
+    Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
+}
+
 impl Job {
     pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
-        // Grace runs on over a restart.
-        let stop_since = (rec.state == State::Stopping).then(|| {
-            let ago = Duration::from_secs(now().saturating_sub(rec.stopping.unwrap_or(0)));
-            Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
-        });
+        // Grace and time limits run on over a restart.
+        let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping.unwrap_or(0)));
+        let run_since = (rec.state == State::Running).then(|| since(rec.started.unwrap_or(0)));
         Job {
             events,
             stop_since,
+            run_since,
             spawned: rec.state.holds(),
             saved: (rec.state, rec.cancelled),
             exit: None,
@@ -53,14 +60,15 @@ impl Job {
             Some("cancelled")
         } else if self.preempted() {
             Some(PREEMPTED)
-        } else if self.rec.detail == LOG_OVER {
-            Some(LOG_OVER)
+        } else if [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str()) {
+            Some(self.rec.detail.as_str())
         } else {
             None
         };
-        let ended = match self.rec.cancelled {
-            true => State::Cancelled,
-            false => State::Failed,
+        let ended = match (self.rec.cancelled, stopped) {
+            (true, _) => State::Cancelled,
+            (_, Some(TIMEOUT)) => State::Timeout,
+            _ => State::Failed,
         };
         let (state, detail) = match (stopped, self.exit) {
             (Some(why), Some(c)) => (ended, format!("{why}, exit {c}")),
@@ -102,7 +110,9 @@ impl Inner {
             }
         }
         self.fault = result.err().map(|e| format!("{e:#}"));
+        let before = self.jobs.len();
         self.jobs.retain(|_, j| !j.saved.0.ended());
+        self.deps_dirty |= self.jobs.len() != before;
         self.fault.is_none()
     }
 
@@ -167,6 +177,13 @@ impl Daemon {
             bail!("the service class is for configured services");
         }
         ask.request.check()?;
+        let tasks = config::array_tasks(ask.array).context("bad array")?;
+        if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
+            bail!("only submit takes --array and --after");
+        }
+        if ask.after.len() > 8 {
+            bail!("at most 8 jobs to wait for");
+        }
         if ask.priority > 0 && !who.admin {
             bail!("a priority above 0 needs an admin");
         }
@@ -205,6 +222,8 @@ impl Daemon {
             bail!("--ram and --cpus must be above 0");
         }
         let user = access::user_name(who.uid);
+        // Outside the lock: the group lookup may be slow.
+        let limits = self.config.limits.resolve(&user, &access::groups(&user));
         let mut inner = self.lock();
         if let Some(reason) = self.impossible(&inner, &ask.request) {
             bail!("{reason}");
@@ -213,29 +232,52 @@ impl Daemon {
             let why = inner.fault.as_deref().unwrap_or_default();
             bail!("cannot record new jobs: {why}");
         }
+        inner.limits.insert(who.uid, limits.clone());
+        let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);
+        let (unfinished, queued) = own.fold((0, 0), |(n, q), j| {
+            (n + 1, q + usize::from(j.rec.state == State::Queued))
+        });
+        if unfinished + tasks > QUEUE_CAP {
+            bail!("at most {QUEUE_CAP} unfinished jobs, array tasks included");
+        }
+        for &(_, on) in &ask.after {
+            inner.own(who, on)?;
+        }
+        let time_limit_s = policy::admit(
+            &limits,
+            ask.class,
+            ask.kind == Kind::Hold,
+            &ask.request,
+            ask.time_s,
+            u32::try_from(queued + tasks - 1).unwrap_or(u32::MAX),
+        )
+        .map_err(anyhow::Error::msg)?;
         let new = NewJob {
             uid: who.uid,
             gid: who.gid,
             user,
-            ask,
             limits: Limits::default(),
             client,
-            time_limit_s: None,
-            array: None,
-            after: Vec::new(),
+            time_limit_s,
+            array: ask.array.map(|(a, b, l)| ((a..=b).collect(), l)),
+            after: ask.after.clone(),
             created: now(),
+            ask,
         };
         // Acknowledged only once it is on disk.
-        let id = inner.store.insert(&new).inspect_err(|e| {
+        let ids = inner.store.insert(&new).inspect_err(|e| {
             inner.fault = Some(format!("{e:#}"));
-        })?[0];
-        let rec = inner.store.job(id)?.context("the new job is gone")?;
-        let job = Job::new(rec, events);
-        job.send(Event::Queued { id });
-        inner.jobs.insert(id, job);
+        })?;
+        for &id in &ids {
+            let rec = inner.store.job(id)?.context("the new job is gone")?;
+            let job = Job::new(rec, events.clone());
+            job.send(Event::Queued { id });
+            inner.jobs.insert(id, job);
+        }
+        inner.deps_dirty = true;
         drop(inner);
         self.kick.notify_one();
-        Ok(id)
+        Ok(ids[0])
     }
 
     /// An attached client says what its command returned, before it leaves.

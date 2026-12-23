@@ -1,0 +1,140 @@
+//! What each user may do, and who goes first.
+
+use super::*;
+
+const CHARGE_EVERY: Duration = Duration::from_secs(60);
+
+pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '_ {
+    let mut users: BTreeSet<u32> = inner.charged.keys().copied().collect();
+    users.extend(inner.jobs.values().map(|j| j.rec.uid));
+    let share = |u: &u32| inner.limits.get(u).map_or(1, |l| l.share);
+    let shares = users.iter().map(|u| u64::from(share(u))).sum();
+    let total = inner.charged.values().map(|c| c.0).sum();
+    move |rec| {
+        let used = inner.charged.get(&rec.uid).map_or(0.0, |c| c.0);
+        let wait_s = now().saturating_sub(rec.eligible.unwrap_or(rec.created));
+        policy::score(share(&rec.uid), shares, used, total, wait_s)
+    }
+}
+
+pub(super) fn hours_block(inner: &Inner, uid: u32) -> Option<String> {
+    let used = inner.charged.get(&uid).map_or(0.0, |c| c.1);
+    policy::hours_block(&inner.limits[&uid], used)
+}
+
+impl Daemon {
+    /// What users have used, worked out again now and then.
+    pub(super) fn charge(&self, inner: &mut Inner) {
+        if inner.charged_at.is_some_and(|t| t.elapsed() < CHARGE_EVERY) {
+            return;
+        }
+        inner.charged_at = Some(Instant::now());
+        let now = now();
+        let days = self.config.limits.longest_window().max(60);
+        let since = now.saturating_sub(u64::from(days) * 86_400);
+        let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
+        for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
+            let window = inner.limits.get(&uid).map_or(30, |l| l.window_days);
+            let sum = charged.entry(uid).or_default();
+            sum.0 += policy::decayed_usage(rate, start, end, now);
+            sum.1 += policy::card_hours(f64::from(cards), start, end, now, window);
+        }
+        inner.charged = charged;
+    }
+
+    pub(super) fn release_ready(&self, inner: &mut Inner) {
+        if !std::mem::take(&mut inner.deps_dirty) {
+            return;
+        }
+        let waiting = inner.jobs.values().filter(|j| j.rec.eligible.is_none());
+        let ids: Vec<u64> = waiting
+            .filter(|j| j.rec.state == State::Queued)
+            .map(|j| j.rec.id)
+            .collect();
+        for id in ids {
+            let outcome = |on| {
+                if inner.jobs.contains_key(&on) {
+                    return Some(policy::Outcome::Unfinished);
+                }
+                match inner.store.job(on) {
+                    Ok(Some(r)) if r.state == State::Done => Some(policy::Outcome::Ok),
+                    Ok(Some(_)) => Some(policy::Outcome::Failed),
+                    Ok(None) => None,
+                    Err(_) => Some(policy::Outcome::Unfinished),
+                }
+            };
+            let verdict = inner
+                .store
+                .deps(id)
+                .map(|d| policy::dependencies(&d, outcome));
+            let at = now();
+            let job = inner.jobs.get_mut(&id).expect("listed above");
+            match verdict {
+                Ok(policy::Dependency::Ready) if inner.store.set_eligible(id, at).is_ok() => {
+                    job.rec.eligible = Some(at);
+                }
+                Ok(policy::Dependency::Waiting(why)) => job.rec.detail = why,
+                Ok(policy::Dependency::Never(why)) => {
+                    job.rec.state = State::Failed;
+                    job.rec.detail = format!("never runs: {why}");
+                }
+                _ => inner.deps_dirty = true,
+            }
+        }
+    }
+
+    pub fn why(&self, who: &Caller, id: u64) -> Result<status::Why> {
+        let mut inner = self.lock();
+        let live = inner.own(who, id)?.map(|j| j.rec.clone());
+        let rec = match live {
+            Some(rec) => rec,
+            None => inner.store.job(id)?.context(jobs::NO_SUCH_JOB)?,
+        };
+        Ok(status::Why {
+            state: format!("{:?}", rec.state).to_lowercase(),
+            detail: rec.detail.clone(),
+            score: (rec.state == State::Queued).then(|| scorer(&inner)(&rec)),
+        })
+    }
+
+    /// Drain card `gpu` (index or UUID) with a reason; without, undrain it.
+    pub fn set_drain(&self, who: &Caller, gpu: &str, reason: Option<String>) -> Result<()> {
+        if !who.admin {
+            bail!("only an admin may do that");
+        }
+        let mut inner = self.lock();
+        let cards = &inner.snapshot.gpus;
+        let found = cards
+            .iter()
+            .find(|g| g.uuid == gpu || g.index.to_string() == gpu);
+        let uuid = found.map(|g| g.uuid.clone());
+        let uuid = uuid.or_else(|| inner.drained.contains(gpu).then(|| gpu.to_string()));
+        let uuid = uuid.with_context(|| format!("no card {gpu}"))?;
+        match reason {
+            Some(reason) => {
+                let since = now();
+                inner.store.drain(&store::Drain {
+                    gpu_uuid: uuid.clone(),
+                    reason,
+                    by_uid: who.uid,
+                    since,
+                })?;
+                inner.drained.insert(uuid);
+            }
+            None => {
+                inner.store.resume(&uuid)?;
+                inner.drained.remove(&uuid);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn drains(&self) -> Result<Vec<store::Drain>> {
+        self.lock().store.drains()
+    }
+
+    pub fn usage(&self, who: &Caller, since: u64) -> Result<Vec<store::DayUsage>> {
+        let uid = (!who.admin).then_some(who.uid);
+        self.lock().store.usage(since, now(), uid)
+    }
+}

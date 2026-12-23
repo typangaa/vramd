@@ -1,6 +1,8 @@
 //! Pure per-user policy: limits, admission, dependencies, fair-share and
 //! charging. No I/O, no clock: times are seconds handed in by the caller.
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Class, GpuSelect, Request};
 
 const DAY: u64 = 86_400;
@@ -144,11 +146,11 @@ pub fn hours_block(limits: &Limits, used_hours: f64) -> Option<String> {
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum After {
     Ok,
     Any,
-    NotOk,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,16 +168,15 @@ pub enum Dependency {
     Never(String),
 }
 
-/// Parse `ok:12,any:13,notok:14`.
+/// Parse `ok:12,any:13`.
 pub fn parse_after(s: &str) -> Result<Vec<(After, u64)>, String> {
     s.split(',')
         .map(|item| {
-            let bad = || format!("bad dependency {item:?}: use ok:ID, any:ID or notok:ID");
+            let bad = || format!("bad dependency {item:?}: use ok:ID or any:ID");
             let (kind, id) = item.trim().split_once(':').ok_or_else(bad)?;
             let kind = match kind {
                 "ok" => After::Ok,
                 "any" => After::Any,
-                "notok" => After::NotOk,
                 _ => return Err(bad()),
             };
             Ok((kind, id.parse().map_err(|_| bad())?))
@@ -192,9 +193,6 @@ pub fn dependencies(deps: &[(After, u64)], outcome: impl Fn(u64) -> Option<Outco
             (None, _) => return Dependency::Never(format!("job {id} does not exist")),
             (Some(Outcome::Unfinished), _) => {
                 waiting.get_or_insert_with(|| format!("waiting for job {id}"));
-            }
-            (Some(Outcome::Ok), After::NotOk) => {
-                return Dependency::Never(format!("job {id} succeeded"));
             }
             (Some(Outcome::Failed), After::Ok) => {
                 return Dependency::Never(format!("job {id} failed"));
@@ -255,7 +253,7 @@ pub fn card_hours(cards: f64, start: u64, end: Option<u64>, now: u64, window_day
 }
 
 /// The terms of a job's score, as shown by `why`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     /// The user's part of all shares in play.
     pub share: f64,
@@ -340,12 +338,12 @@ mod tests {
             _ => None,
         };
         let eval = |s| dependencies(&parse_after(s).unwrap(), outcome);
-        assert_eq!(eval("ok:1,any:2,notok:2"), Dependency::Ready);
+        assert_eq!(eval("ok:1,any:2,any:1"), Dependency::Ready);
         assert!(matches!(eval("ok:1,any:3"), Dependency::Waiting(_)));
-        for never in ["ok:3,ok:2", "notok:1", "any:9"] {
+        for never in ["ok:3,ok:2", "any:9"] {
             assert!(matches!(eval(never), Dependency::Never(_)), "{never}");
         }
-        assert!(parse_after("ok12").is_err() && parse_after("after:1").is_err());
+        assert!(parse_after("ok12").is_err() && parse_after("notok:1").is_err());
     }
 
     #[test]
