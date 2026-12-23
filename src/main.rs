@@ -504,7 +504,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match dispatch(Cli::parse()).await {
+    let cli = Cli::parse();
+    // `vramd status | head` ends quietly, not with a panic.
+    if matches!(cli.command, Cmd::Status { .. } | Cmd::History { .. }) {
+        // SAFETY: restores the default before anything is written.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match dispatch(cli).await {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("vramd: {e:#}");

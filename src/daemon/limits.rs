@@ -10,9 +10,11 @@ pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '
     let share = |u: &u32| inner.limits.get(u).map_or(1, |l| l.share);
     let shares = users.iter().map(|u| u64::from(share(u))).sum();
     let total = inner.charged.values().map(|c| c.0).sum();
+    // One time for all, or FIFO order breaks when the second turns mid-pass.
+    let at = now();
     move |rec| {
         let used = inner.charged.get(&rec.uid).map_or(0.0, |c| c.0);
-        let wait_s = now().saturating_sub(rec.eligible.unwrap_or(rec.created));
+        let wait_s = at.saturating_sub(rec.eligible.unwrap_or(rec.created));
         policy::score(share(&rec.uid), shares, used, total, wait_s)
     }
 }

@@ -2401,3 +2401,77 @@ fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
     let s = d.until("all ports ours", |s| s["error"].is_null());
     assert_eq!(s["services"][0]["state"], "stopped");
 }
+
+#[test]
+fn a_server_ready_during_a_probe_keeps_its_memory() {
+    let (backend, listen) = (free_port(), free_port());
+    let config = with_server(&backend, &listen).replace("max_hold_s", "start_timeout_s");
+    let d = Daemon::start(&config);
+    d.until("starting", |s| s["services"][0]["state"] == "starting");
+    // The next probe does not return until it is fed.
+    let fifo = d.path("probe.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    std::fs::rename(&fifo, d.path("probe.json")).unwrap();
+    pause(1500);
+    let listener = std::net::TcpListener::bind(&backend).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    // What the card looked like before the server had loaded.
+    let mut stale = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.path("probe.json"))
+        .unwrap();
+    std::fs::write(d.path("loaded.json"), probe([4000, 24000])).unwrap();
+    std::fs::rename(d.path("loaded.json"), d.path("probe.json")).unwrap();
+    std::io::Write::write_all(&mut stale, probe([24000, 24000]).as_bytes()).unwrap();
+    drop(stale);
+    pause(1500);
+    let s = d.status().unwrap();
+    assert!(
+        job(&s, id)["state"] == "queued",
+        "started beside a server that fills the card: {s}"
+    );
+}
+
+#[test]
+fn a_log_that_cannot_be_written_stops_nothing() {
+    let mut d = Daemon::start(PLAIN);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::write(d.path("config.toml"), dead_server("false", "false", 1)).unwrap();
+    d.child = d
+        .command()
+        .arg("daemon")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Every write to the log now fails.
+    drop(d.child.stderr.take());
+    let s = d.until("given up", |s| s["services"][0]["state"] == "stopped");
+    let detail = s["services"][0]["detail"].to_string();
+    assert!(detail.contains("stop failed (try 3/3)"), "{detail}");
+}
+
+#[test]
+fn status_into_a_closed_pipe_does_not_panic() {
+    let d = Daemon::start(PLAIN);
+    let mut status = d
+        .command()
+        .arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(status.stdout.take());
+    let out = status.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+}
