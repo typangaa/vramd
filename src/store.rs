@@ -517,15 +517,18 @@ impl Store {
     /// `since` to the one holding `now`. Runs still open count up to `now`.
     pub fn usage(&self, since: u64, now: u64, uid: Option<u32>) -> Result<Vec<DayUsage>> {
         let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE days(d) AS (
-               SELECT ?1 UNION ALL SELECT d + ?4 FROM days WHERE d + ?4 <= ?2),
-             part AS (
-               SELECT d, job.uid, user, cards, cpus,
-                 max(0, min(ifnull(run.ended, ?2), d + ?4) - max(run.started, d)) AS secs
+            // One row per day of each run: the cost does not depend on `since`.
+            "WITH RECURSIVE part(d, uid, user, cards, cpus, s, e) AS (
+               SELECT max(run.started, ?1) / ?4 * ?4, job.uid, user, cards, cpus,
+                 max(run.started, ?1), min(ifnull(run.ended, ?2), ?2)
                FROM run JOIN job ON job.id = run.job_id
-               JOIN days ON run.started < d + ?4 AND ifnull(run.ended, ?2) > d
-               WHERE (run.ended IS NULL OR run.ended > ?1) AND (?3 IS NULL OR job.uid = ?3))
-             SELECT date(d, 'unixepoch'), uid, max(user), sum(cards * secs), sum(cpus * secs)
+               WHERE (run.ended IS NULL OR run.ended > ?1) AND run.started <= ?2
+                 AND (?3 IS NULL OR job.uid = ?3)
+               UNION ALL
+               SELECT d + ?4, uid, user, cards, cpus, s, e FROM part WHERE d + ?4 < e)
+             SELECT date(d, 'unixepoch'), uid, max(user),
+               sum(cards * max(0, min(e, d + ?4) - max(s, d))),
+               sum(cpus * max(0, min(e, d + ?4) - max(s, d)))
              FROM part GROUP BY d, uid ORDER BY d, uid",
         )?;
         let first = since.min(now) / DAY * DAY;
@@ -929,6 +932,20 @@ mod tests {
         assert_eq!(got, [("1970-01-01", 20, 40), ("1970-01-02", 50, 100)]);
         assert_eq!(s.usage(DAY, DAY + 105, Some(1000)).unwrap().len(), 1);
         assert!(s.usage(0, DAY + 105, Some(1)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn usage_since_the_epoch_costs_only_the_runs() {
+        let (_dir, mut s) = fresh();
+        let late = 20_000 * DAY;
+        for _ in 0..200 {
+            let id = s.insert(&new_job("a")).unwrap()[0];
+            s.transition(id, &to(State::Running, late)).unwrap();
+            s.transition(id, &to(State::Done, late + 60)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(s.usage(0, late + 100, None).unwrap().len(), 1);
+        assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
     }
 
     #[test]
