@@ -95,6 +95,9 @@ pub struct Daemon {
     /// Tests may claim to be another user, see [`Daemon::caller`].
     fake_users: bool,
     inner: Mutex<Inner>,
+    /// Card access last sent to the helper, and when; held while sending.
+    #[allow(clippy::type_complexity)]
+    devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
     kick: Notify,
     /// We are exiting: a dropped lease says nothing about its client.
     closing: AtomicBool,
@@ -208,6 +211,7 @@ impl Daemon {
             admin_group,
             fake_users,
             inner: Mutex::new(inner),
+            devices: tokio::sync::Mutex::new(None),
             kick: Notify::new(),
             closing: AtomicBool::new(false),
             _lock: lock,
@@ -310,6 +314,7 @@ impl Daemon {
         tokio::spawn(self.clone().watch());
         loop {
             self.tick().await;
+            self.sync_devices().await;
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
                 () = self.kick.notified() => {}
@@ -798,6 +803,7 @@ impl Daemon {
         // Nothing starts on a machine that is going down: it stays queued.
         let mut result = None;
         let mut why = "waiting: shutting down";
+        self.sync_devices().await;
         if !self.runner.shutting_down().await {
             result = Some(self.runner.spawn(&spec).await);
         }

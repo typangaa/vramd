@@ -10,6 +10,7 @@ use crate::runner::unreachable;
 /// One read of a log.
 pub const CHUNK: u32 = 1 << 16;
 
+const DEVICES_EVERY: Duration = Duration::from_secs(5);
 const REAP_RETRY: Duration = Duration::from_secs(60);
 
 /// Whether process `pid` has been moved into `unit`.
@@ -57,7 +58,39 @@ pub(super) fn grant_env(rec: &store::Job) -> Vec<(String, String)> {
     env
 }
 
+pub(super) fn lease_cards<'a>(
+    leases: impl Iterator<Item = (u32, &'a [String])>,
+) -> BTreeMap<String, Vec<u32>> {
+    let mut cards: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    for (uid, uuids) in leases {
+        for uuid in uuids {
+            cards.entry(uuid.clone()).or_default().insert(uid);
+        }
+    }
+    let users = |(card, uids): (String, BTreeSet<u32>)| (card, uids.into_iter().collect());
+    cards.into_iter().map(users).collect()
+}
+
 impl Daemon {
+    /// Tell the helper who holds which card when that changed or it has been a
+    /// while (system mode). A failure only shows in `status`.
+    pub(super) async fn sync_devices(&self) {
+        let mut last = self.devices.lock().await;
+        let cards = {
+            let inner = self.lock();
+            let held = inner.jobs.values().filter(|j| j.rec.state.holds());
+            lease_cards(held.map(|j| (j.rec.uid, &j.rec.gpu_uuids[..])))
+        };
+        if matches!(&*last, Some((old, at)) if *old == cards && at.elapsed() < DEVICES_EVERY) {
+            return;
+        }
+        *last = None;
+        match self.runner.devices(cards.clone()).await {
+            Ok(()) => *last = Some((cards, Instant::now())),
+            Err(e) => self.lock().error = Some(format!("card access: {e:#}")),
+        }
+    }
+
     pub(super) fn log_path(&self, id: u64, uid: u32) -> PathBuf {
         match self.system {
             true => Path::new(LOG_DIR).join(format!("{id}.{uid}.log")),
@@ -85,6 +118,7 @@ impl Daemon {
         };
         let bare = rec.ask.kind == Kind::Hold && rec.ask.cmd.is_empty();
         let pid = rec.client.map_or(0, |c| c.pid);
+        self.sync_devices().await;
         let result = self.runner.adopt(id, rec.uid, pid, grant, bare).await;
         let mut inner = self.lock();
         let Some(job) = inner.jobs.get_mut(&id) else {
@@ -187,7 +221,21 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
-    use super::in_group;
+    use super::{in_group, lease_cards};
+
+    #[test]
+    fn cards_map_to_the_users_holding_them() {
+        let (a, b) = (
+            vec!["GPU-a".to_string()],
+            vec!["GPU-a".to_string(), "GPU-b".to_string()],
+        );
+        assert!(lease_cards(std::iter::empty()).is_empty());
+        let one = lease_cards([(1001, &a[..])].into_iter());
+        assert_eq!(one["GPU-a"], [1001]);
+        let two = lease_cards([(1002, &b[..]), (1001, &a[..]), (1002, &a[..])].into_iter());
+        assert_eq!(two["GPU-a"], [1001, 1002]);
+        assert_eq!(two["GPU-b"], [1002]);
+    }
 
     #[test]
     fn only_the_helpers_slice_counts_in_system_mode() {
