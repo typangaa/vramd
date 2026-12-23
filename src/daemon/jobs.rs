@@ -229,6 +229,9 @@ impl Daemon {
             bail!("the service class is for configured services");
         }
         ask.request.check()?;
+        if ask.time_s.is_some_and(|t| t > config::MAX_SECS) {
+            bail!("absurdly long time limit");
+        }
         let tasks = config::array_tasks(ask.array).context("bad array")?;
         if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
             bail!("only submit takes --array and --after");

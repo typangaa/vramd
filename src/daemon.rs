@@ -940,4 +940,13 @@ mod tests {
         let rec = daemon.lock().record(&who, id).unwrap();
         assert_eq!(rec.state, State::Queued, "{}", rec.detail);
     }
+
+    #[tokio::test]
+    async fn an_absurd_time_limit_is_refused_not_a_database_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, mut ask) = idle(dir.path());
+        ask.time_s = Some(u64::MAX);
+        assert!(daemon.submit(&who, ask, None).is_err());
+        assert_eq!(daemon.lock().fault, None);
+    }
 }
