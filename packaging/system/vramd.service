@@ -7,6 +7,10 @@ Wants=vramd-helper.service
 After=vramd-helper.service
 
 [Service]
+Type=notify
+# Longest one step of the scheduling loop may take: a helper that does not
+# answer is given up after 150 s, twice in the worst case.
+WatchdogSec=360
 User=vramd
 Group=vramd
 ExecStart=/usr/bin/vramd daemon --system
