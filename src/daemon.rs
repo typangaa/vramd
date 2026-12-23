@@ -899,18 +899,6 @@ impl Daemon {
     }
 }
 
-fn lock_dir(dir: &std::path::Path) -> Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
-    let path = dir.join("lock");
-    let file = std::fs::File::create(&path).context("create lock file")?;
-    // SAFETY: flock() on a descriptor we own has no memory effects.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = std::io::Error::last_os_error();
-        bail!("another vramd is using {} ({e})", dir.display());
-    }
-    Ok(file)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

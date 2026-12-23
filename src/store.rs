@@ -259,23 +259,29 @@ pub struct Store {
     _lock: File,
 }
 
+/// Take the lock file at `path`, held until the result is dropped. A child that
+/// a killed owner was just starting can hold it for a moment longer, so wait.
+pub(crate) fn lock(path: &Path) -> Result<File> {
+    let file = (OpenOptions::new().create(true).truncate(false).write(true))
+        .mode(0o600)
+        .open(path)
+        .with_context(|| path.display().to_string())?;
+    for _ in 0..20 {
+        // SAFETY: flock on a descriptor we own; no memory is involved.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    bail!("another vramd is using {}", path.display())
+}
+
 impl Store {
     /// Open or create the database, check it and migrate it. A damaged, newer
     /// or foreign file is an error; it is never replaced. Fsyncs; also reads
     /// the whole database, so call it once at start.
     pub fn open(path: &Path) -> Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(suffixed(path, ".lock"))
-            .with_context(|| format!("create the lock for {}", path.display()))?;
-        // SAFETY: flock on a descriptor we own; no memory is involved.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let e = std::io::Error::last_os_error();
-            bail!("{} is in use by another vramd: {e}", path.display());
-        }
+        let lock = lock(&suffixed(path, ".lock"))?;
         if !path.try_exists()? {
             create(path)?;
         }
