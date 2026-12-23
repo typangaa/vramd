@@ -2005,3 +2005,40 @@ async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
     assert!(runner.devices(Default::default()).await.is_err());
     assert!(start.elapsed() < Duration::from_secs(30));
 }
+
+/// Ports held by another program cost what listens on them, and nothing else.
+#[test]
+fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
+    let hold = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (web, gate) = (hold(), hold());
+    let addr = |l: &std::net::TcpListener| l.local_addr().unwrap().to_string();
+    let (web_at, gate_at) = (addr(&web), addr(&gate));
+    let d = Daemon::start(&format!(
+        "[daemon]\ndashboard = '{web_at}'\ngrace_s = 2\n\
+         [[service]]\nname = 'llm'\ngpus = [0]\nvram = '1G'\nlisten = '{gate_at}'\n\
+         backend = '{}'\ncontrol = {{ command = {{ start = ['true'], stop = ['true'] }} }}\n",
+        free_port()
+    ));
+    let s = d.status().unwrap();
+    assert!(s["error"]
+        .as_str()
+        .unwrap()
+        .contains("another program holds"));
+    assert_eq!(s["services"][0]["state"], "unavailable");
+    assert_ne!(d.output(&["web"]).0, 0, "a link to someone else's port");
+    let (code, said) = d.output(&["doctor"]);
+    assert!(
+        code != 0 && said.contains("another program holds"),
+        "{said}"
+    );
+    // The rest works meanwhile.
+    let id = d.submit(&["--no-gpu"], "true");
+    d.job_state(id, "done");
+
+    drop(web);
+    d.until("the web port is ours", |_| d.output(&["web"]).0 == 0);
+    assert_eq!(d.status().unwrap()["services"][0]["state"], "unavailable");
+    drop(gate);
+    let s = d.until("all ports ours", |s| s["error"].is_null());
+    assert_eq!(s["services"][0]["state"], "stopped");
+}
