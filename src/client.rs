@@ -86,6 +86,7 @@ impl Events {
 }
 
 struct Grant {
+    id: u64,
     unit: String,
     gpus: Vec<u32>,
     env: Vec<(String, String)>,
@@ -93,9 +94,13 @@ struct Grant {
 }
 
 async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
+    let mut job = 0;
     while let Some(event) = events.next().await {
         match event {
-            Event::Queued { id } => eprintln!("vramd: job {id} queued"),
+            Event::Queued { id } => {
+                job = id;
+                eprintln!("vramd: job {id} queued");
+            }
             Event::Waiting { reason } => eprintln!("vramd: {reason}"),
             Event::Granted {
                 unit,
@@ -104,6 +109,7 @@ async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
                 limits,
             } => {
                 return Ok(Grant {
+                    id: job,
                     unit,
                     gpus,
                     env,
@@ -207,9 +213,18 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
     };
     use std::os::unix::process::ExitStatusExt;
-    Ok(status
+    let code = status
         .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    // Tell the daemon while we still hold the lease: without this the job
+    // counts as failed.
+    if connected {
+        let path = format!("/v1/jobs/{}/exit", grant.id);
+        let body = serde_json::to_vec(&serde_json::json!({ "code": code }))?;
+        let report = call(socket, "POST", &path, body);
+        let _ = tokio::time::timeout(Duration::from_secs(5), report).await;
+    }
+    Ok(code)
 }
 
 async fn send_signal(systemd: bool, unit: &str, pid: i32, sig: i32) {

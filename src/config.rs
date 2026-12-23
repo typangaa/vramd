@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
-use crate::model::{Class, GpuSelect, Request};
+use crate::model::{Class, GpuSelect, Request, MAX_CPUS, MAX_MIB};
 use crate::sched::Headroom;
 
 /// Parse `512M`, `8G`, `1.5G` or a bare MiB number into MiB.
@@ -20,10 +20,11 @@ pub fn parse_mib(s: &str) -> Result<u64> {
         .trim()
         .parse()
         .with_context(|| format!("bad size {s:?}"))?;
-    if !value.is_finite() || value < 0.0 {
+    let mib = (value * scale).round();
+    if !value.is_finite() || value < 0.0 || mib > MAX_MIB as f64 {
         bail!("bad size {s:?}");
     }
-    Ok((value * scale).round() as u64)
+    Ok(mib as u64)
 }
 
 fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
@@ -34,7 +35,8 @@ fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
         Text(String),
     }
     match Raw::deserialize(d)? {
-        Raw::Mib(n) => Ok(n),
+        Raw::Mib(n) if n <= MAX_MIB => Ok(n),
+        Raw::Mib(n) => Err(serde::de::Error::custom(format!("size {n} is absurd"))),
         Raw::Text(s) => parse_mib(&s).map_err(serde::de::Error::custom),
     }
 }
@@ -201,6 +203,9 @@ impl Service {
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text).context("invalid config")?;
+        if config.defaults.ram == 0 || config.defaults.cpus == 0 {
+            bail!("[defaults] ram and cpus must be above 0");
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
@@ -219,6 +224,9 @@ impl Config {
             }
             if s.gpus.is_empty() {
                 bail!("service {:?}: gpus must not be empty", s.name);
+            }
+            if s.vram == 0 || s.cpus > MAX_CPUS {
+                bail!("service {:?}: bad vram or cpus", s.name);
             }
             if let Control::Command { start, stop } = &s.control {
                 if start.is_empty() || stop.is_empty() {

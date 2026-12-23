@@ -35,6 +35,9 @@ pub struct Snapshot {
     pub ram_total_mib: u64,
     pub ram_available_mib: u64,
     pub cpus: u32,
+    /// Why some or all cards could not be read. The rest is still good.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 pub async fn snapshot() -> Result<Snapshot> {
@@ -42,12 +45,20 @@ pub async fn snapshot() -> Result<Snapshot> {
         let text = tokio::fs::read(path).await.context("read fake probe")?;
         return serde_json::from_slice(&text).context("parse fake probe");
     }
-    let gpus = parse_gpus(
-        &smi("--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu").await?,
-    )?;
+    let mut error = None;
+    let mut read = |r: Result<(String, Option<String>)>| {
+        let (out, failed) = r.unwrap_or_else(|e| (String::new(), Some(format!("{e:#}"))));
+        error = error.take().or(failed);
+        out
+    };
+    let csv =
+        read(smi("--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu").await);
     // Graphics programs do not show up here; their memory still counts as not free.
-    let mut processes =
-        parse_processes(&smi("--query-compute-apps=gpu_uuid,pid,used_memory").await?);
+    let mut processes = parse_processes(&read(
+        smi("--query-compute-apps=gpu_uuid,pid,used_memory").await,
+    ));
+    let (gpus, bad_row) = parse_gpus(&csv);
+    error = error.or(bad_row);
     for p in &mut processes {
         p.cgroup = cgroup_of(p.pid);
     }
@@ -58,10 +69,13 @@ pub async fn snapshot() -> Result<Snapshot> {
         ram_total_mib: meminfo_mib(&meminfo, "MemTotal:")?,
         ram_available_mib: meminfo_mib(&meminfo, "MemAvailable:")?,
         cpus: std::thread::available_parallelism()?.get() as u32,
+        error,
     })
 }
 
-async fn smi(query: &str) -> Result<String> {
+/// The output, and why `nvidia-smi` failed if it did: it may still have listed
+/// the cards that work.
+async fn smi(query: &str) -> Result<(String, Option<String>)> {
     let run = Command::new("nvidia-smi")
         .args([query, "--format=csv,noheader,nounits"])
         .kill_on_drop(true)
@@ -69,38 +83,42 @@ async fn smi(query: &str) -> Result<String> {
     let out = match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
         Err(_) => bail!("nvidia-smi timed out"),
         // A machine without an NVIDIA driver still schedules CPU and RAM.
-        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), None)),
         Ok(r) => r.context("run nvidia-smi")?,
     };
-    if !out.status.success() {
-        bail!(
-            "nvidia-smi failed: {}",
-            String::from_utf8_lossy(&out.stdout).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let failed = (!out.status.success()).then(|| format!("nvidia-smi failed: {}", text.trim()));
+    Ok((text, failed))
 }
 
-fn parse_gpus(csv: &str) -> Result<Vec<GpuInfo>> {
-    csv.lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| {
-            let f: Vec<&str> = line.split(',').map(str::trim).collect();
-            let [index, uuid, name, used, free, util] = f[..] else {
-                bail!("unexpected nvidia-smi line: {line}");
-            };
-            let (used, free): (u64, u64) = (used.parse()?, free.parse()?);
-            Ok(GpuInfo {
-                index: index.parse()?,
-                uuid: uuid.into(),
-                name: name.into(),
-                // Not memory.total: the driver keeps some for itself.
-                total_mib: used + free,
-                free_mib: free,
-                util_pct: util.parse().unwrap_or(0),
-            })
-        })
-        .collect()
+/// Every card that can be read, and the first line that could not be.
+fn parse_gpus(csv: &str) -> (Vec<GpuInfo>, Option<String>) {
+    let mut gpus = Vec::new();
+    let mut error = None;
+    for line in csv.lines().filter(|l| !l.trim().is_empty()) {
+        match parse_gpu(line) {
+            Some(g) => gpus.push(g),
+            None => error = error.or(Some(format!("unexpected nvidia-smi line: {line}"))),
+        }
+    }
+    (gpus, error)
+}
+
+fn parse_gpu(line: &str) -> Option<GpuInfo> {
+    let f: Vec<&str> = line.split(',').map(str::trim).collect();
+    let [index, uuid, name, used, free, util] = f[..] else {
+        return None;
+    };
+    let (used, free): (u64, u64) = (used.parse().ok()?, free.parse().ok()?);
+    Some(GpuInfo {
+        index: index.parse().ok()?,
+        uuid: uuid.into(),
+        name: name.into(),
+        // Not memory.total: the driver keeps some for itself.
+        total_mib: used.checked_add(free)?,
+        free_mib: free,
+        util_pct: util.parse().unwrap_or(0),
+    })
 }
 
 fn parse_processes(csv: &str) -> Vec<GpuProcess> {
@@ -142,14 +160,16 @@ mod tests {
 
     #[test]
     fn parses_nvidia_smi() {
-        let g = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 23011, 1071, 28\n").unwrap();
+        let (g, _) = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 23011, 1071, 28\n");
         assert_eq!(
             (g[0].total_mib, g[0].free_mib, g[0].util_pct),
             (24082, 1071, 28)
         );
         let p = parse_processes("GPU-a, 42, 23326\n");
         assert_eq!((p[0].pid, p[0].used_mib), (42, 23326));
-        assert!(parse_gpus("garbage").is_err());
+        let (g, error) = parse_gpus("0, GPU-a, x, [N/A], [N/A], 0\n1, GPU-b, x, 0, 9, 0\n");
+        assert_eq!((g.len(), g[0].index), (1, 1));
+        assert!(error.is_some());
     }
 
     #[test]

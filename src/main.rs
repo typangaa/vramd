@@ -49,7 +49,7 @@ enum Cmd {
         /// Card indices, e.g. 1 or 0,1.
         #[arg(long, value_delimiter = ',')]
         gpu: Vec<u32>,
-        #[arg(long)]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
         cpus: Option<u32>,
         #[arg(long)]
         ram: Option<String>,
@@ -96,7 +96,7 @@ struct JobArgs {
     /// CPU and RAM only.
     #[arg(long)]
     no_gpu: bool,
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     cpus: Option<u32>,
     /// RAM limit, e.g. 32G.
     #[arg(long)]
@@ -127,8 +127,8 @@ impl JobArgs {
             let first = cmd.first().map(String::as_str).unwrap_or("job");
             first.rsplit('/').next().unwrap_or(first).to_string()
         });
-        let vram_mib = self.vram.as_deref().map(parse_mib).transpose()?;
-        let ram_mib = self.ram.as_deref().map(parse_mib).transpose()?;
+        let vram_mib = self.vram.as_deref().map(size).transpose()?;
+        let ram_mib = self.ram.as_deref().map(size).transpose()?;
         Ok(Ask {
             kind,
             name,
@@ -151,6 +151,15 @@ impl JobArgs {
             env: Vec::new(),
         })
     }
+}
+
+/// A size given on the command line. Zero would reserve or limit nothing.
+fn size(text: &str) -> Result<u64> {
+    let mib = parse_mib(text)?;
+    if mib == 0 {
+        bail!("size {text:?}: must be above 0 (leave the flag out instead)");
+    }
+    Ok(mib)
 }
 
 fn gib(mib: u64) -> String {
@@ -260,7 +269,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 request: Request {
                     gpus: GpuSelect::Pinned(gpu),
                     vram_mib: 0,
-                    ram_mib: ram.as_deref().map(parse_mib).transpose()?.unwrap_or(0),
+                    ram_mib: ram.as_deref().map(size).transpose()?.unwrap_or(0),
                     cpus: cpus.unwrap_or(0),
                     exclusive: true,
                 },

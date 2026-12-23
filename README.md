@@ -48,6 +48,10 @@ vramd cancel 12
 
 Jobs get `CUDA_VISIBLE_DEVICES`, `VRAMD_GPUS` and `VRAMD_JOB_ID`.
 
+A request that can never fit on this machine, headroom included, is refused with
+exit code 2; sizes and counts of 0 are refused too. A job is `done` only if its
+command exited 0; otherwise `vramd status` says `failed` and why.
+
 ## For agents
 
 [`skills/vramd/SKILL.md`](skills/vramd/SKILL.md) tells a coding agent when to
@@ -100,6 +104,9 @@ Please read before relying on it.
 - Set a server's `vram` to what it really uses (`nvidia-smi`), not the card's
   size: the driver keeps a few hundred MiB. If it cannot fit, `vramd status`
   says why.
+- If a card cannot be read, nothing new is put on it and `vramd status` says
+  why; the other cards and CPU-only jobs carry on.
+- One daemon per state directory.
 - VRAM cannot be hard-limited. It is reserved and watched; a job that takes more
   than it declared can still starve others.
 - CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.

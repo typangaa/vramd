@@ -40,7 +40,8 @@ queued and running (`detail` says why a job waits or how it ended).
   `--class interactive` for your own jobs; that class is for a person waiting.
 
 `run` returns the command's exit code. Exit 2 with a `vramd:` message means
-vramd itself refused or failed.
+vramd itself refused or failed. `never fits` means this machine cannot satisfy
+the request: ask for less, do not retry as is.
 
 ## Follow a submitted job
 

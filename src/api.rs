@@ -49,6 +49,18 @@ async fn cancel(State(d): App, UrlPath(id): UrlPath<u64>) -> Response {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct Exit {
+    code: i32,
+}
+
+async fn exit(State(d): App, UrlPath(id): UrlPath<u64>, Json(e): Json<Exit>) -> Response {
+    match d.exited(id, e.code) {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
 /// A stream of events; dropping it gives the lease back.
 async fn lease(State(d): App, Json(mut ask): Json<Ask>) -> Response {
     if ask.kind == Kind::Submit {
@@ -89,6 +101,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
+        .route("/v1/jobs/{id}/exit", post(exit))
         .route("/v1/lease", post(lease))
         .with_state(d)
 }

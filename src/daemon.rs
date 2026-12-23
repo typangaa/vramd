@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, Notify};
 
 use crate::config::{Config, Control, Service};
-use crate::model::{Class, GpuSelect};
+use crate::model::{Class, GpuSelect, Request};
 use crate::probe::{self, Snapshot};
 use crate::proto::{Ask, Event, Kind};
 use crate::runner::{JobSpec, Limits, Runner, Usage};
@@ -27,6 +27,10 @@ const UNHEALTHY: u32 = 5;
 /// Extra time a client has to stop its command before the daemon does it.
 const CLIENT_SLACK: Duration = Duration::from_secs(5);
 const HISTORY: usize = 100;
+/// How long a queued job must look impossible before it is failed.
+const NEVER_AFTER: Duration = Duration::from_secs(10);
+/// A card's total is `used + free`, which moves a little.
+const SLACK_MIB: u64 = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -73,9 +77,48 @@ struct Job {
     stop_since: Option<Instant>,
     /// The unit has been started (submit only).
     spawned: bool,
+    preempted: bool,
+    /// What the client said its command returned (attached only).
+    exit: Option<i32>,
+    impossible_since: Option<Instant>,
 }
 
 impl Job {
+    fn new(rec: Record, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
+        Job {
+            events,
+            stop_since: (rec.state == JobState::Stopping).then(Instant::now),
+            spawned: rec.state.holds(),
+            preempted: false,
+            exit: None,
+            impossible_since: None,
+            rec,
+        }
+    }
+
+    /// The end of an attached job. Only a reported exit 0, or letting go of a
+    /// hold without a command, is success.
+    fn settle(&mut self) {
+        let stopped = if self.rec.cancelled {
+            Some("cancelled")
+        } else if self.preempted {
+            Some("preempted")
+        } else {
+            None
+        };
+        let (state, detail) = match (stopped, self.exit) {
+            (Some(why), Some(c)) => (JobState::Failed, format!("{why}, exit {c}")),
+            (Some(why), None) => (JobState::Failed, why.into()),
+            (None, Some(0)) => (JobState::Done, "exit 0".into()),
+            (None, Some(c)) => (JobState::Failed, format!("exit {c}")),
+            (None, None) if self.rec.ask.cmd.is_empty() => (JobState::Done, "released".into()),
+            (None, None) => (JobState::Failed, "client went away".into()),
+        };
+        self.stop_since = None;
+        self.rec.state = state;
+        self.rec.detail = detail;
+    }
+
     fn unit(&self) -> String {
         unit_name(&self.rec)
     }
@@ -128,6 +171,11 @@ struct Inner {
     servers: Vec<Server>,
     next_id: u64,
     snapshot: Snapshot,
+    /// Total VRAM of every card ever read, so that one that stops answering is
+    /// not mistaken for one that does not exist.
+    cards: BTreeMap<u32, u64>,
+    /// There has been a probe that read every card.
+    cards_known: bool,
     error: Option<String>,
 }
 
@@ -137,6 +185,8 @@ pub struct Daemon {
     dir: PathBuf,
     inner: Mutex<Inner>,
     kick: Notify,
+    /// Held for as long as we live: one daemon per state directory.
+    _lock: std::fs::File,
 }
 
 /// Scheduler ids for services, well away from job ids.
@@ -155,6 +205,7 @@ impl Daemon {
         use std::os::unix::fs::PermissionsExt;
         std::fs::create_dir_all(dir.join("jobs")).context("create state dir")?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        let lock = lock_dir(&dir)?;
         let saved: Vec<Record> = match std::fs::read(dir.join("jobs.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).context("jobs.json is damaged")?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -178,17 +229,7 @@ impl Daemon {
                     rec.gpus.clear();
                     rec.detail = "queued again after a reboot".into();
                 }
-                let spawned = rec.state.holds();
-                let stop_since = (rec.state == JobState::Stopping).then(Instant::now);
-                (
-                    rec.id,
-                    Job {
-                        rec,
-                        events: None,
-                        stop_since,
-                        spawned,
-                    },
-                )
+                (rec.id, Job::new(rec, None))
             })
             .collect();
         let servers = config
@@ -217,9 +258,12 @@ impl Daemon {
                 servers,
                 next_id,
                 snapshot: Snapshot::default(),
+                cards: BTreeMap::new(),
+                cards_known: false,
                 error: None,
             }),
             kick: Notify::new(),
+            _lock: lock,
         }))
     }
 
@@ -251,16 +295,15 @@ impl Daemon {
         if ask.class == Class::Service {
             bail!("the service class is for configured services");
         }
-        if let GpuSelect::Pinned(ids) = &ask.request.gpus {
-            let unique: BTreeSet<_> = ids.iter().collect();
-            if ids.is_empty() || unique.len() != ids.len() {
-                bail!("bad card list");
-            }
-        }
-        if ask.request.gpus == GpuSelect::Any(0) {
-            bail!("ask for at least one card, or none at all");
+        ask.request.check()?;
+        // A hold has no limits, so it may leave RAM and CPUs out.
+        if ask.kind != Kind::Hold && (ask.request.ram_mib == 0 || ask.request.cpus == 0) {
+            bail!("--ram and --cpus must be above 0");
         }
         let mut inner = self.lock();
+        if let Some(reason) = self.impossible(&inner, &ask.request) {
+            bail!("{reason}");
+        }
         let id = inner.next_id;
         inner.next_id += 1;
         std::fs::write(self.dir.join("last_id"), id.to_string())?;
@@ -274,18 +317,88 @@ impl Daemon {
             created: now(),
             cancelled: false,
         };
-        let job = Job {
-            rec,
-            events,
-            stop_since: None,
-            spawned: false,
-        };
+        let job = Job::new(rec, events);
         job.send(Event::Queued { id });
         inner.jobs.insert(id, job);
         self.save(&inner);
         drop(inner);
         self.kick.notify_one();
         Ok(id)
+    }
+
+    /// Why this can never run here, or `None` when in doubt: nothing probed
+    /// yet, or cards that could not all be read.
+    fn impossible(&self, inner: &Inner, req: &Request) -> Option<String> {
+        let snap = &inner.snapshot;
+        if snap.cpus == 0 {
+            return None;
+        }
+        let mut req = req.clone();
+        if !inner.cards_known {
+            req.gpus = GpuSelect::None;
+        }
+        let gpus = inner.cards.iter().map(|(&index, &total)| Gpu {
+            index,
+            total_mib: total.saturating_add(SLACK_MIB),
+            free_mib: 0,
+            online: true,
+        });
+        let host = Host {
+            gpus: gpus.collect(),
+            ram_total_mib: snap.ram_total_mib,
+            ram_available_mib: 0,
+            cpus: snap.cpus,
+        };
+        sched::never_fits(&host, &self.config.headroom.headroom(), &req)
+    }
+
+    /// Fail queued jobs that got in before the machine was known, or that it
+    /// has since become too small for.
+    fn refuse_impossible(&self, inner: &mut Inner) -> bool {
+        let verdicts: Vec<(u64, Option<String>)> = inner
+            .jobs
+            .values()
+            .filter(|j| j.rec.state == JobState::Queued)
+            .map(|j| (j.rec.id, self.impossible(inner, &j.rec.ask.request)))
+            .collect();
+        let mut changed = false;
+        for (id, verdict) in verdicts {
+            let Some(job) = inner.jobs.get_mut(&id) else {
+                continue;
+            };
+            let Some(reason) = verdict else {
+                job.impossible_since = None;
+                continue;
+            };
+            if job
+                .impossible_since
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                < NEVER_AFTER
+            {
+                continue;
+            }
+            job.send(Event::Waiting {
+                reason: reason.clone(),
+            });
+            job.send(Event::Revoke { grace_s: 0 });
+            job.events = None;
+            job.rec.state = JobState::Failed;
+            job.rec.detail = reason;
+            changed = true;
+        }
+        changed
+    }
+
+    /// An attached client says what its command returned, before it leaves.
+    pub fn exited(&self, id: u64, code: i32) -> Result<()> {
+        let mut inner = self.lock();
+        let job = inner.jobs.get_mut(&id).context("no such job")?;
+        if job.rec.ask.kind == Kind::Submit || !job.rec.state.holds() {
+            bail!("job {id} is not an attached job that is running");
+        }
+        job.exit = Some(code);
+        Ok(())
     }
 
     /// An attached client went away. Its command may still be running (the
@@ -296,8 +409,8 @@ impl Daemon {
             job.events = None;
             match job.rec.state {
                 JobState::Queued => {
-                    job.rec.state = JobState::Done;
-                    job.rec.detail = "released".into();
+                    job.rec.state = JobState::Failed;
+                    job.rec.detail = "client went away before it started".into();
                 }
                 JobState::Running if !job.rec.ask.cmd.is_empty() => {
                     job.rec.state = JobState::Stopping;
@@ -305,14 +418,10 @@ impl Daemon {
                     let (runner, unit) = (self.runner.clone(), job.unit());
                     tokio::spawn(async move { runner.stop(&unit, false).await });
                 }
-                JobState::Running => {
-                    job.rec.state = JobState::Done;
-                    job.rec.detail = "released".into();
+                JobState::Running | JobState::Stopping if job.rec.ask.cmd.is_empty() => {
+                    job.settle();
                 }
-                JobState::Stopping if job.rec.ask.cmd.is_empty() => {
-                    job.rec.state = JobState::Done;
-                }
-                JobState::Stopping | JobState::Done | JobState::Failed => {}
+                JobState::Running | JobState::Stopping | JobState::Done | JobState::Failed => {}
             }
         }
         drop(inner);
@@ -410,17 +519,34 @@ impl Daemon {
         let usage = self.runner.usage(&units).await;
 
         let mut inner = self.lock();
-        let (snapshot, usage) = match (probed, usage) {
-            (Ok(s), Ok(u)) => (s, u),
-            (Err(e), _) | (_, Err(e)) => {
-                // Without a picture of the machine, do nothing rather than guess.
-                inner.error = Some(format!("{e:#}"));
-                return;
+        // A failure costs only what depends on it: ending jobs, killing and
+        // handing out CPU and RAM go on.
+        match probed {
+            Ok(snapshot) => inner.snapshot = snapshot,
+            Err(e) => {
+                inner.snapshot.gpus.clear();
+                inner.snapshot.processes.clear();
+                inner.snapshot.error = Some(format!("{e:#}"));
             }
-        };
-        inner.error = None;
-        inner.snapshot = snapshot;
+        }
+        inner.error = inner.snapshot.error.clone();
+        let usage = usage.unwrap_or_else(|e| {
+            inner.error = Some(format!("{e:#}"));
+            Default::default()
+        });
+        let Inner {
+            snapshot,
+            cards,
+            cards_known,
+            ..
+        } = &mut *inner;
+        for g in &snapshot.gpus {
+            let total = cards.entry(g.index).or_insert(0);
+            *total = g.total_mib.max(*total);
+        }
+        *cards_known |= snapshot.error.is_none();
         let changed = self.reap(&mut inner, &usage);
+        let changed = self.refuse_impossible(&mut inner) || changed;
         self.drain(&mut inner);
         let changed = self.schedule(&mut inner, &usage) || changed;
         if changed {
@@ -438,8 +564,10 @@ impl Daemon {
                 continue;
             }
             let overdue = job.stop_since.is_some_and(|t| t.elapsed() > grace);
+            // When systemd cannot be asked, only a recorded end counts as one.
+            let seen = usage.get(&job.unit()).map(|u| u.alive);
             if job.rec.ask.kind != Kind::Submit {
-                let alive = usage.get(&job.unit()).is_some_and(|u| u.alive);
+                let alive = seen.unwrap_or(job.exit.is_none());
                 let late = job
                     .stop_since
                     .is_some_and(|t| t.elapsed() > grace + CLIENT_SLACK);
@@ -453,20 +581,14 @@ impl Daemon {
                 } else if !alive && (job.events.is_none() || late) {
                     changed = true;
                     job.events = None;
-                    job.stop_since = None;
-                    job.rec.state = if job.rec.cancelled {
-                        JobState::Failed
-                    } else {
-                        JobState::Done
-                    };
+                    job.settle();
                 }
                 continue;
             }
-            let alive = job.spawned && usage.get(&job.unit()).is_none_or(|u| u.alive);
             if !job.spawned {
                 continue;
             }
-            if alive {
+            if seen.unwrap_or_else(|| !self.exit_path(job.rec.id).exists()) {
                 if overdue {
                     let (runner, unit) = (self.runner.clone(), job.unit());
                     tokio::spawn(async move { runner.stop(&unit, true).await });
@@ -776,16 +898,17 @@ impl Daemon {
         usage: &std::collections::HashMap<String, Usage>,
     ) -> bool {
         let snap = &inner.snapshot;
+        let cards = inner.cards.iter().map(|(&index, &total_mib)| {
+            let now = snap.gpus.iter().find(|g| g.index == index);
+            Gpu {
+                index,
+                total_mib: now.map_or(total_mib, |g| g.total_mib),
+                free_mib: now.map_or(0, |g| g.free_mib),
+                online: now.is_some(),
+            }
+        });
         let host = Host {
-            gpus: snap
-                .gpus
-                .iter()
-                .map(|g| Gpu {
-                    index: g.index,
-                    total_mib: g.total_mib,
-                    free_mib: g.free_mib,
-                })
-                .collect(),
+            gpus: cards.collect(),
             ram_total_mib: snap.ram_total_mib,
             ram_available_mib: snap.ram_available_mib,
             cpus: snap.cpus,
@@ -800,6 +923,7 @@ impl Daemon {
             (index < servers).then_some(index)
         };
         let mut changed = false;
+        let snap_failed = inner.snapshot.error.is_some();
 
         for (id, waiter) in &decision.preempt {
             if let Some(i) = server_of(*id) {
@@ -813,6 +937,7 @@ impl Daemon {
                 changed = true;
                 job.rec.state = JobState::Stopping;
                 job.rec.detail = "preempted".into();
+                job.preempted = true;
                 job.stop_since = Some(Instant::now());
                 job.send(Event::Revoke {
                     grace_s: self.config.daemon.grace_s,
@@ -839,7 +964,11 @@ impl Daemon {
             self.grant(inner, id, gpus);
         }
 
-        for (id, reason) in decision.blocked {
+        for (id, mut reason) in decision.blocked {
+            // A card never read is not proof that it is missing.
+            if snap_failed && reason.contains("cards of that size") {
+                reason = "waiting: GPUs cannot be read".into();
+            }
             let index = (u64::MAX - id) as usize;
             if let Some(s) = inner.servers.get_mut(index) {
                 // Say why, or clients just wait with nothing to go on.
@@ -907,6 +1036,7 @@ impl Daemon {
         env.push(("CUDA_VISIBLE_DEVICES".into(), uuids.join(",")));
         job.rec.state = JobState::Running;
         job.rec.detail.clear();
+        job.preempted = false;
         job.rec.gpus = gpus.clone();
         job.rec.limits = limits.clone();
         job.send(Event::Granted {
@@ -1014,7 +1144,7 @@ impl Daemon {
                     .filter(|s| s.active)
                     .map(|s| s.cfg.cpus),
             )
-            .sum();
+            .fold(0, u32::saturating_add);
         Status {
             version: env!("CARGO_PKG_VERSION").into(),
             gpus: snap.gpus.clone(),
@@ -1039,6 +1169,18 @@ fn forget_old(inner: &mut Inner) {
     for id in ended.iter().take(ended.len().saturating_sub(HISTORY)) {
         inner.jobs.remove(id);
     }
+}
+
+fn lock_dir(dir: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let path = dir.join("lock");
+    let file = std::fs::File::create(&path).context("create lock file")?;
+    // SAFETY: flock() on a descriptor we own has no memory effects.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = std::io::Error::last_os_error();
+        bail!("another vramd is using {} ({e})", dir.display());
+    }
+    Ok(file)
 }
 
 async fn healthy(backend: &str, path: &str) -> bool {
