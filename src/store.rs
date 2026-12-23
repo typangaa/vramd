@@ -30,7 +30,7 @@ CREATE TABLE job(
   array_id INTEGER, array_index INTEGER, array_limit INTEGER, time_limit_s INTEGER,
   created INTEGER NOT NULL, eligible INTEGER, started INTEGER, stopping INTEGER, ended INTEGER,
   exit INTEGER, signal INTEGER, gpu_uuids TEXT NOT NULL DEFAULT '[]',
-  cost_rate REAL NOT NULL DEFAULT 0, cpu_s REAL, ram_peak INTEGER, vram_peak INTEGER);
+  cost_rate REAL NOT NULL DEFAULT 0);
 CREATE INDEX job_state ON job(state);
 CREATE INDEX job_uid ON job(uid, id);
 CREATE INDEX job_ended ON job(ended);
