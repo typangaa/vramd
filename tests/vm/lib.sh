@@ -6,6 +6,7 @@ as() {
     shift
     runuser -u "$user" -- env HOME="/home/$user" USER="$user" \
         XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" \
+        VRAMD_SOCKET="/run/user/$(id -u "$user")/vramd.sock" \
         PATH="/home/$user/.local/bin:/usr/local/bin:/usr/bin:/bin" \
         sh -c 'cd && exec "$@"' sh "$@"
 }
@@ -66,3 +67,20 @@ job_log() {
 }
 # drop ID: reap a job of alice's and delete its log.
 drop() { ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\",\"drop_log\":$(id -u alice)}"; }
+
+# System mode, through the daemon. sys USER ARGS...: vramd as USER, in their home.
+sys() {
+    local user=$1
+    shift
+    runuser -u "$user" -- env HOME="/home/$user" USER="$user" PATH=/usr/bin:/bin \
+        sh -c 'cd && exec "$@"' sh /usr/local/bin/vramd "$@"
+}
+# sjob ID FIELD, as the admin sees it.
+sjob() {
+    sys carol history --json --limit 1000 |
+        python3 -c 'import json,sys; print(next(j[sys.argv[2]] for j in json.load(sys.stdin) if j["id"] == int(sys.argv[1])))' "$@"
+}
+sis() { [ "$(sjob "$1" state)" = "$2" ]; }
+swait() { wait_for "system job $1 to be $2" sis "$1" "$2"; }
+ssubmit() { local user=$1; shift; sys "$user" submit --cpus 1 --ram 200M "$@"; }
+no_units() { [ -z "$(systemctl list-units --all --no-legend 'vramd-job-*' 'vramd-run-*')" ]; }
