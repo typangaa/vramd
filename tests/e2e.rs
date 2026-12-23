@@ -1928,3 +1928,44 @@ fn web_log_pieces_end_on_a_character_boundary() {
     let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
     assert_eq!(tail["data"], "\n");
 }
+
+/// A queued job asked for by `uid`, with `env_kib` of environment.
+fn ask_as(d: &Daemon, uid: u32, env_kib: usize) -> String {
+    let env = vec![("E", "x".repeat(1024)); env_kib];
+    let body = serde_json::json!({ "kind": "submit", "name": "n", "class": "batch",
+        "cmd": ["true"], "cwd": "/", "env": env,
+        "request": { "gpus": { "pinned": [0] }, "vram_mib": 0, "ram_mib": 100, "cpus": 1, "exclusive": true } });
+    request(d, uid, "POST", "/v1/jobs", &body.to_string())
+}
+
+#[test]
+fn one_users_flood_of_submits_is_held_back() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..400)
+        .take_while(|_| ask_as(&d, ALICE, 0).contains("200 OK"))
+        .count();
+    assert!((200..300).contains(&taken), "{taken}");
+    let no = ask_as(&d, ALICE, 0);
+    assert!(
+        no.contains("200 OK") || no.contains("submitting too fast"),
+        "{no}"
+    );
+    assert!(ask_as(&d, BOB, 0).contains("200 OK"));
+    assert!(ask_as(&d, 0, 0).contains("200 OK"));
+}
+
+#[test]
+fn one_users_unfinished_specs_are_capped() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..100)
+        .take_while(|_| ask_as(&d, ALICE, 900).contains("200 OK"))
+        .count();
+    assert_eq!(taken, 72);
+    let no = ask_as(&d, ALICE, 900);
+    assert!(no.contains("at most 64 MiB"), "{no}");
+    assert!(ask_as(&d, BOB, 900).contains("200 OK"));
+}
