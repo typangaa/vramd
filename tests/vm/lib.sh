@@ -72,7 +72,7 @@ drop() { ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\",\"drop_log\":$(id -u 
 sys() {
     local user=$1
     shift
-    runuser -u "$user" -- env HOME="/home/$user" USER="$user" PATH=/usr/bin:/bin \
+    runuser -u "$user" -- env HOME="$(getent passwd "$user" | cut -d: -f6)" USER="$user" PATH=/usr/bin:/bin \
         sh -c 'cd && exec "$@"' sh /usr/local/bin/vramd "$@"
 }
 # sjob ID FIELD, as the admin sees it.

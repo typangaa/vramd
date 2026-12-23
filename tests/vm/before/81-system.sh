@@ -29,10 +29,10 @@ nvidia1 EPERM"
 
 # A running job of hers, full of things that must not leak.
 id=$(cd /home/alice && runuser -u alice -- env SECRET=hunter2 PATH=/usr/bin:/bin /usr/local/bin/vramd submit --cpus 1 --ram 200M --gpu 0 \
-    --name hush-name -- sh -c 'echo hush-output; exec sleep 711; : hush-arg')
+    --name hush-name -- sh -c 'echo hush-output; exec sleep 8471; : hush-arg')
 wait_for "output" sh -c "runuser -u alice -- /usr/local/bin/vramd logs $id | grep -q hush-output"
 echo "$id" >/root/hush
-leaks='hush|hunter2|alice|711'
+leaks='hush|hunter2|alice|8471'
 look() {
     sys bob status
     sys bob status --json
