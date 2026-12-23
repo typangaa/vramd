@@ -123,6 +123,7 @@ Please read before relying on it.
 
 ```sh
 cargo test                # no GPU needed
+tests/vm/run.sh           # in a VM: systemd, several users, reboot (see tests/vm/README.md)
 scripts/line-budget.sh
 ```
 
