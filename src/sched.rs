@@ -360,15 +360,16 @@ pub fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String>
 }
 
 fn vram_available(gpu: &Gpu, room: &Headroom, held: &[&Holder]) -> u64 {
-    let reserved = held
-        .iter()
-        .filter(|h| h.gpus.contains(&gpu.index))
-        .map(|h| {
-            let used = h.vram_used.get(&gpu.index).copied().unwrap_or(0);
-            h.req.vram_mib.saturating_sub(used)
-        })
-        .fold(room.vram_mib, u64::saturating_add);
-    gpu.free_mib.saturating_sub(reserved)
+    let (mut reserved, mut declared) = (room.vram_mib, room.vram_mib);
+    for h in held.iter().filter(|h| h.gpus.contains(&gpu.index)) {
+        let used = h.vram_used.get(&gpu.index).copied().unwrap_or(0);
+        reserved = reserved.saturating_add(h.req.vram_mib.saturating_sub(used));
+        declared = declared.saturating_add(h.req.vram_mib);
+    }
+    // Free memory and use are read one after the other: what was asked for
+    // must fit on the card whatever they say.
+    let unasked = gpu.total_mib.saturating_sub(declared);
+    gpu.free_mib.saturating_sub(reserved).min(unasked)
 }
 
 fn ram_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u64 {

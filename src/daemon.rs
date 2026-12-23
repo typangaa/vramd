@@ -172,6 +172,7 @@ impl Daemon {
                         .ok()
                         .and_then(|t| t.parse().ok()),
                     resizing: None,
+                    resized_at: None,
                     rigid: false,
                     fails: 0,
                 }
@@ -321,6 +322,7 @@ impl Daemon {
     }
 
     pub async fn tick(self: &Arc<Self>) {
+        let probed_at = Instant::now();
         let probed = probe::snapshot().await;
         let units: Vec<String> = {
             let inner = self.lock();
@@ -381,8 +383,12 @@ impl Daemon {
         self.reap(&mut inner, &usage, rebooting);
         self.refuse_impossible(&mut inner);
         self.drain(&mut inner);
+        // A server resized since the probe is not as measured: the kick it sent
+        // brings a tick that knows.
+        let stale = |s: &Server| s.resized_at.is_some_and(|t| t >= probed_at);
+        let stale = inner.servers.iter().any(stale);
         // Nothing starts unless what has happened so far is on disk.
-        if inner.sync() && self.note_boot(&mut inner) && !degraded {
+        if inner.sync() && self.note_boot(&mut inner) && !degraded && !stale {
             self.release_ready(&mut inner);
             self.schedule(&mut inner, &usage);
             inner.sync();
@@ -433,10 +439,11 @@ impl Daemon {
 
     fn holders(&self, inner: &Inner, usage: &HashMap<String, Usage>) -> Vec<Holder> {
         let snap = &inner.snapshot;
-        let vram_of = |unit: &str| {
+        // Jobs are only ours in the helper's slice; services run anywhere.
+        let vram_of = |unit: &str, strict: bool| {
             let mut used = BTreeMap::new();
             for p in &snap.processes {
-                if !system::in_group(&p.cgroup, unit, self.system) {
+                if !system::in_group(&p.cgroup, unit, strict) {
                     continue;
                 }
                 if let Some(g) = snap.gpus.iter().find(|g| g.uuid == p.uuid) {
@@ -461,7 +468,7 @@ impl Daemon {
                 class: job.rec.ask.class,
                 req: job.rec.ask.request.clone(),
                 gpus: job.rec.gpus.clone(),
-                vram_used: vram_of(&unit),
+                vram_used: vram_of(&unit, self.system),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
                 yields_to_higher: job.rec.ask.preemptible
                     && job.rec.ask.class != Class::Interactive,
@@ -479,7 +486,7 @@ impl Daemon {
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
             // A healthy server that cannot be attributed has what it asked for.
             let settled = state == Svc::Running;
-            let mut vram_used = s.unit().map(vram_of).unwrap_or_default();
+            let mut vram_used = s.unit().map(|u| vram_of(u, false)).unwrap_or_default();
             if settled && vram_used.is_empty() {
                 vram_used = s.cfg.gpus.iter().map(|g| (*g, req.vram_mib)).collect();
             }
@@ -515,6 +522,7 @@ impl Daemon {
                     && (j.rec.ask.kind == Kind::Submit || j.events.is_some())
                     // The unit of an earlier run is not reaped yet.
                     && !(self.system && usage.contains_key(&j.unit()))
+                    && !inner.reaping.contains(&j.rec.id)
             })
         };
         let grace = self.config.daemon.grace_s;

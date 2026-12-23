@@ -1171,7 +1171,7 @@ echo $! > "$dir/$unit.pid"
 const SYSTEMCTL: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 case $2 in
-  start) rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
+  start) [ -e "$dir/stopped" ] || exit 0; rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
   stop) touch "$dir/stopped"; echo stop >> "$dir/control.log"; cp "$dir/../down.json" "$dir/../probe.json" ;;
   show)
     [ -e "$dir/broken" ] && exit 1
@@ -1236,6 +1236,9 @@ impl Llm {
                     self.report(free.map_or(FULL, |f| (24000 - f).min(FULL)));
                 }
             }
+        }
+        if request.starts_with("GET /health") && self.dir.lock().unwrap().join("sick").exists() {
+            return "503 Service Unavailable";
         }
         if request.starts_with("GET /slow") {
             std::thread::sleep(Duration::from_secs(3));
@@ -1933,4 +1936,72 @@ fn web_log_pieces_end_on_a_character_boundary() {
         (tail["next_offset"].as_u64(), tail["eof"].as_bool()),
         (Some(65538), Some(true))
     );
+}
+
+#[tokio::test]
+async fn system_mode_does_not_call_an_unlisted_service_dead() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        let mut s = BufReader::new(listener.accept().await.unwrap().0);
+        s.read_line(&mut String::new()).await.unwrap();
+        // The helper only ever lists vramd's own units.
+        s.write_all(b"{\"ok\":true}\n").await.unwrap();
+    });
+    let runner = vramd::runner::Runner::Helper(sock);
+    let usage = runner.usage(&["llm.service".into()]).await.unwrap();
+    assert!(!usage.contains_key("llm.service"));
+}
+
+#[test]
+fn an_old_snapshot_does_not_repeat_a_resize() {
+    let (d, llm, _listen) = elastic(Mood::Works);
+    // A slow `show`, so that resizes end between a tick's probe and its lock.
+    let ctl = SYSTEMCTL.replace("  show)\n", "  show)\n    sleep 0.4\n");
+    std::fs::write(d.path("bin/systemctl"), ctl).unwrap();
+    for _ in 0..3 {
+        let before = llm.resizes.load(SeqCst);
+        let id = job_beside(&d, 1);
+        d.until("running", |s| job(s, id)["state"] != "queued");
+        assert_eq!(llm.resizes.load(SeqCst) - before, 1);
+        d.until("grown", |s| {
+            job(s, id)["state"] == "done"
+                && size(s) == FULL
+                && s["services"][0]["state"] == "running"
+        });
+        pause(300);
+    }
+}
+
+#[test]
+fn a_shrunk_server_sick_at_a_daemon_restart_still_grows_back() {
+    let (mut d, _llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 4);
+    d.job_state(id, "running");
+    std::fs::write(d.path("sick"), "").unwrap();
+    d.restart("-KILL");
+    d.until("waiting for health", |s| {
+        s["services"][0]["state"] == "starting"
+    });
+    std::fs::remove_file(d.path("sick")).unwrap();
+    d.job_state(id, "done");
+    d.until("grown", |_| {
+        let real = std::fs::read_to_string(d.path("probe.json")).unwrap();
+        real.contains(&format!("\"used_mib\":{FULL},"))
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    // Listens, and never answers.
+    let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let runner = vramd::runner::Runner::Helper(sock);
+    let start = tokio::time::Instant::now();
+    assert!(runner.usage(&[]).await.is_err());
+    assert!(runner.devices(Default::default()).await.is_err());
+    assert!(start.elapsed() < Duration::from_secs(30));
 }
