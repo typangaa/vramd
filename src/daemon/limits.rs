@@ -53,29 +53,26 @@ impl Daemon {
             .filter(|j| j.rec.state == State::Queued)
             .map(|j| j.rec.id)
             .collect();
+        // Every task of a submission waits for the same, so ask once.
+        let mut verdicts = HashMap::new();
         for id in ids {
+            let key = inner.jobs[&id].rec.array.map_or(id, |a| a.id);
+            let store = &inner.store;
             let outcome = |on| {
-                if inner.jobs.contains_key(&on) {
-                    return Some(policy::Outcome::Unfinished);
-                }
-                match inner.store.job(on) {
-                    Ok(Some(r)) if r.state == State::Done => Some(policy::Outcome::Ok),
-                    Ok(Some(_)) => Some(policy::Outcome::Failed),
-                    Ok(None) => None,
-                    Err(_) => Some(policy::Outcome::Unfinished),
-                }
+                let unknown = Some(policy::Outcome::Unfinished);
+                store.outcome(on).unwrap_or(unknown)
             };
-            let verdict = inner
-                .store
-                .deps(id)
-                .map(|d| policy::dependencies(&d, outcome));
+            let verdict = verdicts.entry(key).or_insert_with(|| {
+                let deps = store.deps(id);
+                deps.map(|d| policy::dependencies(&d, outcome))
+            });
             let at = now();
             let job = inner.jobs.get_mut(&id).expect("listed above");
             match verdict {
                 Ok(policy::Dependency::Ready) if inner.store.set_eligible(id, at).is_ok() => {
                     job.rec.eligible = Some(at);
                 }
-                Ok(policy::Dependency::Waiting(why)) => job.rec.detail = why,
+                Ok(policy::Dependency::Waiting(why)) => job.rec.detail.clone_from(why),
                 Ok(policy::Dependency::Never(why)) => {
                     job.rec.state = State::Failed;
                     job.rec.detail = format!("never runs: {why}");

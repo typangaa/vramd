@@ -15,7 +15,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-use crate::policy::After;
+use crate::policy::{After, Outcome};
 use crate::proto::Ask;
 use crate::runner::Limits;
 
@@ -62,6 +62,15 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
     // CLOCK_MONOTONIC seconds (no suspend, no clock steps) of the start in this
     // boot, and how long each run really ran. `job.stopping` is monotonic too.
     "ALTER TABLE job ADD started_mono INTEGER; ALTER TABLE run ADD secs INTEGER;",
+    // Dependencies once per submission, naming a job or a whole array: rows per
+    // pair of tasks grew with the square of the array size.
+    "
+CREATE TABLE need(spec_id INTEGER NOT NULL REFERENCES spec(id) ON DELETE CASCADE,
+  on_id INTEGER NOT NULL, kind TEXT NOT NULL);
+INSERT INTO need SELECT DISTINCT spec_id, on_id, dep.kind FROM dep JOIN job ON job.id = job_id;
+DROP TABLE dep;
+CREATE INDEX need_spec ON need(spec_id);
+",
 ];
 
 const DAY: u64 = 86_400;
@@ -330,19 +339,18 @@ impl Store {
             if index.is_some() && ids.is_empty() {
                 tx.execute("UPDATE job SET array_id = id WHERE id = ?1", [id])?;
             }
-            for (kind, on) in &new.after {
-                // Only older jobs can be named, so there are no cycles. An
-                // array is every one of its tasks.
-                let n = tx.execute(
-                    "INSERT INTO dep SELECT ?1, id, ?3 FROM job \
-                     WHERE (id = ?2 OR array_id = ?2) AND spec_id != ?4",
-                    params![id, on, word(kind)?, spec],
-                )?;
-                if n == 0 {
-                    bail!("dependency on unknown job {on}");
-                }
-            }
             ids.push(id);
+        }
+        for (kind, on) in &new.after {
+            // Only older jobs can be named, so there are no cycles.
+            let n = tx.execute(
+                "INSERT INTO need SELECT ?1, ?2, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM job WHERE (id = ?2 OR array_id = ?2) AND spec_id != ?1)",
+                params![spec, on, word(kind)?],
+            )?;
+            if n == 0 {
+                bail!("dependency on unknown job {on}");
+            }
         }
         tx.commit()?;
         Ok(ids)
@@ -451,10 +459,14 @@ impl Store {
         Ok(())
     }
 
-    /// Note when a job's dependencies were met. Fsyncs.
+    /// Note when the dependencies of a job, and so of every task submitted with
+    /// it, were met. Fsyncs, unless that is already noted.
     pub fn set_eligible(&mut self, id: u64, at: u64) -> Result<()> {
-        self.conn
-            .execute("UPDATE job SET eligible = ?2 WHERE id = ?1", [id, at])?;
+        self.conn.execute(
+            "UPDATE job SET eligible = ?2 WHERE eligible IS NULL AND state = 'queued' \
+                 AND spec_id = (SELECT spec_id FROM job WHERE id = ?1)",
+            [id, at],
+        )?;
         Ok(())
     }
 
@@ -537,15 +549,31 @@ impl Store {
 
     /// The jobs `id` waits for.
     pub fn deps(&self, id: u64) -> Result<Vec<(After, u64)>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT on_id, kind FROM dep WHERE job_id = ?1 ORDER BY on_id")?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT on_id, kind FROM need WHERE spec_id = \
+                 (SELECT spec_id FROM job WHERE id = ?1) ORDER BY on_id",
+        )?;
         let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| {
             let (on, kind) = r?;
             Ok((parse(&kind)?, on))
         })
         .collect()
+    }
+
+    /// How the job, or array, that a dependency names stands.
+    pub fn outcome(&self, on: u64) -> Result<Option<Outcome>> {
+        let sql = "SELECT count(*), total(ended IS NULL) > 0, \
+                   total(ended IS NOT NULL AND state != 'done') > 0 \
+                   FROM job WHERE id = ?1 OR array_id = ?1";
+        let row = |r: &Row| Ok((r.get::<_, u64>(0)?, r.get(1)?, r.get(2)?));
+        let (jobs, open, failed) = self.conn.prepare_cached(sql)?.query_row([on], row)?;
+        Ok((jobs > 0).then_some(match (open, failed) {
+            (false, false) => Outcome::Ok,
+            (false, true) => Outcome::Failed,
+            (true, false) => Outcome::Unfinished,
+            (true, true) => Outcome::Failing,
+        }))
     }
 
     /// Reserved GPU and CPU seconds per user and UTC day, from the day holding
@@ -630,8 +658,10 @@ impl Store {
         let old: Vec<(u64, i64, u32, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT id, spec_id, uid, kind = 'submit' FROM job WHERE ended < ?1 AND id NOT IN \
-                 (SELECT on_id FROM dep JOIN job w ON w.id = dep.job_id WHERE w.ended IS NULL) \
+                "WITH wanted AS (SELECT on_id FROM need WHERE spec_id IN \
+                 (SELECT spec_id FROM job WHERE ended IS NULL)) \
+                 SELECT id, spec_id, uid, kind = 'submit' FROM job WHERE ended < ?1 \
+                 AND id NOT IN wanted AND ifnull(array_id, 0) NOT IN wanted \
                  ORDER BY ended LIMIT ?2",
             )?
             .query_map(params![ended_before, PRUNE_BATCH], |r| {
@@ -988,6 +1018,19 @@ mod tests {
     }
 
     #[test]
+    fn an_array_after_an_array_stores_one_dependency() {
+        let (_dir, mut s) = fresh();
+        let mut array = new_job("a");
+        array.array = Some(((0..100).collect(), 100));
+        let first = s.insert(&array).unwrap()[0];
+        array.after = vec![(After::Ok, first)];
+        let task = s.insert(&array).unwrap()[99];
+        assert_eq!(s.deps(task).unwrap(), [(After::Ok, first)]);
+        s.transition(first, &to(State::Failed, 1)).unwrap();
+        assert_eq!(s.outcome(first).unwrap(), Some(Outcome::Failing));
+    }
+
+    #[test]
     fn a_version_1_database_is_migrated() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("vramd.db");
@@ -1014,8 +1057,7 @@ mod tests {
         let mut next = new_job("next");
         next.after = vec![(After::Ok, ids[0])];
         let next_id = s.insert(&next).unwrap()[0];
-        let tasks: Vec<_> = ids.iter().map(|&id| (After::Ok, id)).collect();
-        assert_eq!(s.deps(next_id).unwrap(), tasks);
+        assert_eq!(s.deps(next_id).unwrap(), [(After::Ok, ids[0])]);
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, None);
         s.set_eligible(next_id, 50).unwrap();
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, Some(50));
