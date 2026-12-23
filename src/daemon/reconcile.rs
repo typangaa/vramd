@@ -109,8 +109,13 @@ impl Daemon {
                 continue;
             }
             let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
-            let started = job.rec.state == State::Running && (job.spawned || attached);
-            if started && job.rec.time_limit_s.is_some_and(|t| ran > t) {
+            // One that has ended (perhaps while we were away) did not outstay it.
+            let live =
+                job.exit.is_none() && (attached || job.spawned) && self.alive(job, Some(usage));
+            if live
+                && job.rec.state == State::Running
+                && job.rec.time_limit_s.is_some_and(|t| ran > t)
+            {
                 job.stop(TIMEOUT);
                 job.send(Event::Revoke {
                     grace_s: grace.as_secs(),

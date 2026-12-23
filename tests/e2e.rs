@@ -1934,3 +1934,14 @@ fn web_log_pieces_end_on_a_character_boundary() {
         (Some(65538), Some(true))
     );
 }
+
+#[test]
+fn a_job_that_ended_inside_its_limit_while_the_daemon_was_away_is_done() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1s"], "sleep 0.5");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    pause(2500);
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}
