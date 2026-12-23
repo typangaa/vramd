@@ -243,3 +243,41 @@ async fn one_users_cap_leaves_the_others_alone() {
     let after = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
     assert!(after.starts_with("HTTP/1.1 200"), "{after}");
 }
+
+#[tokio::test]
+async fn no_spelling_reaches_a_reserved_path() {
+    let (backend, _finish) = backend().await;
+    let (addr, _h) = gate(backend, State::Running, Duration::from_secs(1)).await;
+    for path in [
+        "/v1/vram",
+        "//v1/vram",
+        "/v1//vram",
+        "/v1/./vram",
+        "/v1/x/../vram",
+        "/v1/%2e/vram",
+        "/v1/x/%2E%2e/vram",
+        "/v1/%76ram",
+        "/v1%2Fvram",
+        "/v1%2f%2fvram",
+        "/v1/%2576ram",
+        "/v1%5Cvram",
+        "/v1;a/vram",
+        "/V1/VRAM",
+        "http://localhost/v1/vram",
+        "http://localhost//v1/vram",
+    ] {
+        let answer = read_all(send(&addr, path).await).await;
+        let refused = answer.starts_with("HTTP/1.1 403") || answer.starts_with("HTTP/1.1 400");
+        assert!(refused, "{path}: {answer}");
+    }
+    for path in [
+        "/",
+        "/v1/chat/completions",
+        "/v1/models/",
+        "/v1/models/org%2Fmodel-1.5%3Alatest",
+        "/v1/files?path=//a/../b%25",
+    ] {
+        let answer = read_all(send(&addr, path).await).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+    }
+}
