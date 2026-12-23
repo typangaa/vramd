@@ -1967,3 +1967,22 @@ fn a_server_ready_during_a_probe_keeps_its_memory() {
         "started beside a server that fills the card: {s}"
     );
 }
+
+#[test]
+fn a_log_that_cannot_be_written_stops_nothing() {
+    let mut d = Daemon::start(PLAIN);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::write(d.path("config.toml"), dead_server("false", "false", 1)).unwrap();
+    d.child = d
+        .command()
+        .arg("daemon")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Every write to the log now fails.
+    drop(d.child.stderr.take());
+    let s = d.until("given up", |s| s["services"][0]["state"] == "stopped");
+    let detail = s["services"][0]["detail"].to_string();
+    assert!(detail.contains("stop failed (try 3/3)"), "{detail}");
+}
