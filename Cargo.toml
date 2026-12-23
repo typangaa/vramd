@@ -2,7 +2,7 @@
 name = "vramd"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.82"
 license = "MIT"
 description = "Small single-machine GPU/CPU/RAM scheduler that makes LLM servers yield to renders and training"
 repository = "https://github.com/typangaa/vramd"
@@ -26,6 +26,7 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
+serde_json = "1"
 
 [profile.release]
 lto = true

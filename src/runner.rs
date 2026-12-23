@@ -15,7 +15,8 @@ use crate::config::Control;
 use crate::model::Class;
 
 /// Runs the command and records its exit status where a restarted daemon finds it.
-const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; "$@"; code=$?; echo $code > "$out"; exit $code"#;
+const WRAPPER: &str =
+    r#"trap : TERM INT; out=$1; shift; "$@"; code=$?; echo $code > "$out"; exit $code"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
@@ -159,8 +160,17 @@ impl Runner {
         match self {
             Runner::Systemd => {
                 let mut c = Command::new("systemctl");
-                c.args(["--user", "show", "-p", "Id", "-p", "ActiveState", "-p", "MemoryCurrent"])
-                    .args(units);
+                c.args([
+                    "--user",
+                    "show",
+                    "-p",
+                    "Id",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "MemoryCurrent",
+                ])
+                .args(units);
                 let out = c.output().await.context("systemctl show")?;
                 if !out.status.success() {
                     bail!("systemctl: {}", String::from_utf8_lossy(&out.stderr).trim());
@@ -202,7 +212,10 @@ impl Runner {
                 c.args(["--user", if start { "start" } else { "stop" }, unit]);
                 c
             }
-            Control::Command { start: up, stop: down } => {
+            Control::Command {
+                start: up,
+                stop: down,
+            } => {
                 let argv = if start { up } else { down };
                 let mut c = Command::new(&argv[0]);
                 c.args(&argv[1..]);
@@ -229,7 +242,10 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
             let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key));
             let state = get("ActiveState=")?;
             let usage = Usage {
-                alive: matches!(state, "active" | "activating" | "deactivating" | "reloading"),
+                alive: matches!(
+                    state,
+                    "active" | "activating" | "deactivating" | "reloading"
+                ),
                 ram_mib: get("MemoryCurrent=")
                     .and_then(|v| v.parse::<u64>().ok())
                     .map_or(0, |b| b >> 20),
@@ -262,9 +278,16 @@ mod tests {
 
     #[test]
     fn limits_become_properties() {
-        let l = Limits { cpus: 4, ram_mib: 1024, cpu_list: vec![2, 3] };
+        let l = Limits {
+            cpus: 4,
+            ram_mib: 1024,
+            cpu_list: vec![2, 3],
+        };
         let p = properties(&l, Class::Batch).join(" ");
-        assert!(p.contains("CPUQuota=400%") && p.contains("MemoryMax=1024M"), "{p}");
+        assert!(
+            p.contains("CPUQuota=400%") && p.contains("MemoryMax=1024M"),
+            "{p}"
+        );
         assert_eq!(pinned(&l, &["x".into()])[..3], ["taskset", "-c", "2,3"]);
     }
 

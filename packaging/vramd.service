@@ -1,0 +1,11 @@
+# ~/.config/systemd/user/vramd.service
+[Unit]
+Description=vramd GPU scheduler
+
+[Service]
+ExecStart=%h/.local/bin/vramd daemon
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

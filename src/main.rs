@@ -197,7 +197,11 @@ async fn follow(socket: &std::path::Path, id: u64, follow: bool) -> Result<()> {
     let mut position = 0;
     loop {
         let status: Status = client::json(socket, "GET", "/v1/status", Vec::new()).await?;
-        let job = status.jobs.iter().find(|j| j.id == id).context("no such job")?;
+        let job = status
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .context("no such job")?;
         let path = job.log.as_ref().context("only submitted jobs have logs")?;
         let ended = matches!(job.state.as_str(), "done" | "failed");
         if let Ok(mut file) = std::fs::File::open(path) {
@@ -236,7 +240,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let reply: serde_json::Value = client::json(&socket, "POST", "/v1/jobs", body).await?;
             println!("{}", reply["id"]);
         }
-        Cmd::Hold { gpu, cpus, ram, cmd } => {
+        Cmd::Hold {
+            gpu,
+            cpus,
+            ram,
+            cmd,
+        } => {
             if gpu.is_empty() {
                 bail!("say which card: --gpu 1");
             }

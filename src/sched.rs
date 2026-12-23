@@ -62,8 +62,8 @@ pub struct Waiter {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub grants: Vec<(u64, Vec<u32>)>,
-    /// Holders to ask to leave.
-    pub preempt: Vec<u64>,
+    /// Holders to ask to leave, each with the waiter it makes room for.
+    pub preempt: Vec<(u64, u64)>,
     /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
 }
@@ -101,7 +101,7 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
                 for h in held.iter_mut().filter(|h| ids.contains(&h.id)) {
                     if !h.leaving {
                         h.leaving = true;
-                        out.preempt.push(h.id);
+                        out.preempt.push((h.id, w.id));
                     }
                 }
                 ("waiting for others to make room".to_string(), gpus)
@@ -408,7 +408,7 @@ mod tests {
             Class::Batch,
             req(GpuSelect::Pinned(vec![0]), 8_000),
         )];
-        assert_eq!(run(&with_llm(), &[llm(true)], &w).preempt, vec![100]);
+        assert_eq!(run(&with_llm(), &[llm(true)], &w).preempt, vec![(100, 1)]);
         let busy = run(&with_llm(), &[llm(false)], &w);
         assert!(busy.preempt.is_empty() && busy.grants.is_empty());
     }
@@ -422,7 +422,7 @@ mod tests {
             &[llm(false)],
             &[waiter(1, Class::Interactive, r)],
         );
-        assert_eq!(d.preempt, vec![100]);
+        assert_eq!(d.preempt, vec![(100, 1)]);
         assert!(d.grants.is_empty(), "not granted until the server has left");
     }
 

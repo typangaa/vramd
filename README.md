@@ -1,0 +1,100 @@
+# vramd
+
+A small GPU, CPU and RAM scheduler for one Linux machine. Its main trick: your
+LLM server **gets out of the way** of renders and training, and comes back
+afterwards, without its clients seeing more than a delay.
+
+- One binary, no database. Rust, MIT, under 8,000 lines (CI checks).
+- Admission by VRAM, CPU threads and RAM; limits enforced with cgroup v2.
+- An HTTP gate in front of each LLM server: in-flight requests finish first,
+  new ones are held while the server is away.
+- Priorities: a person at the keyboard, then servers, then batch jobs.
+- Read-only web dashboard and Prometheus metrics.
+
+## Requirements
+
+Linux with a systemd user manager, and `nvidia-smi` for GPUs. NVIDIA only.
+
+## Install
+
+```sh
+cargo install --git https://github.com/typangaa/vramd --locked
+# optional: run it as a service
+cp packaging/vramd.service ~/.config/systemd/user/
+systemctl --user enable --now vramd
+```
+
+## Use
+
+```sh
+vramd daemon                                        # or the service above
+vramd run --vram 8G -- blender -b scene.blend -a    # wait, then run here
+vramd submit --vram 20G --requeue -- python train.py
+vramd hold --gpu 1 -- UnrealEditor                  # this card is mine
+vramd status
+vramd logs 12 -f
+vramd cancel 12
+```
+
+| Flag | Meaning | Default |
+|---|---|---|
+| `--vram 8G` | VRAM per card | whole card, alone |
+| `--gpu 0,1` / `--gpus 2` / `--no-gpu` | which or how many cards | one card |
+| `--cpus 8`, `--ram 32G` | reserved and enforced | from `[defaults]` |
+| `--class batch\|interactive` | priority class | `batch` |
+| `--priority N` | order within a class | 0 |
+| `--preemptible` | may be stopped for a more important request | off |
+| `--requeue` | `submit`: queue again after preemption | off |
+
+Jobs get `CUDA_VISIBLE_DEVICES`, `VRAMD_GPUS` and `VRAMD_JOB_ID`.
+
+## LLM servers
+
+Run the server on one port, tell vramd, and point clients at vramd's port. See
+[`examples/vramd.toml`](examples/vramd.toml).
+
+Who gets a card:
+
+| Holder | Gives way to interactive | Gives way to batch |
+|---|---|---|
+| `hold` | never | never |
+| LLM server | after in-flight requests finish | only when idle for `idle_yield_s` |
+| batch job | only if `--preemptible` | never |
+
+While the server is away, requests wait up to `max_hold_s`, then get `503` with
+`Retry-After`. A `resident` server returns when no job is waiting for a card;
+others start on the first request.
+
+## Dashboard
+
+`http://127.0.0.1:8787`, metrics on `/metrics`. It is read-only and has no
+authentication; keep it on loopback. Anything that changes state goes through a
+unix socket only your user can open.
+
+## Limits
+
+Please read before relying on it.
+
+- One machine, one user. No accounts, quotas or fair share. For a cluster or
+  several users, use Slurm.
+- VRAM cannot be hard-limited. It is reserved and watched; a job that takes more
+  than it declared can still starve others.
+- CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.
+- `CUDA_VISIBLE_DEVICES` is advice. Vulkan programs ignore it.
+- `run` and `hold` leases are lost if the daemon restarts; the programs keep
+  running. Submitted jobs are picked up again.
+- Stopping a server loses its KV cache.
+
+## Development
+
+```sh
+cargo test                # no GPU needed
+scripts/line-budget.sh
+```
+
+Environment overrides: `VRAMD_CONFIG`, `VRAMD_STATE_DIR`, `VRAMD_SOCKET`,
+`VRAMD_NO_SYSTEMD=1` (plain processes, no limits), `VRAMD_FAKE_PROBE=file.json`.
+
+## License
+
+MIT

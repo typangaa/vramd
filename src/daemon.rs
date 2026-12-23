@@ -99,6 +99,8 @@ struct Server {
     drain_since: Option<Instant>,
     retry_at: Option<Instant>,
     detail: String,
+    /// The job it last made room for. It must not jump back ahead of it.
+    yielded_to: Option<u64>,
 }
 
 impl Server {
@@ -158,7 +160,15 @@ impl Daemon {
             .map(|rec| {
                 let spawned = rec.state.holds();
                 let stop_since = (rec.state == JobState::Stopping).then(Instant::now);
-                (rec.id, Job { rec, events: None, stop_since, spawned })
+                (
+                    rec.id,
+                    Job {
+                        rec,
+                        events: None,
+                        stop_since,
+                        spawned,
+                    },
+                )
             })
             .collect();
         let servers = config
@@ -172,6 +182,7 @@ impl Daemon {
                 drain_since: None,
                 retry_at: None,
                 detail: String::new(),
+                yielded_to: None,
             })
             .collect();
         Ok(Arc::new(Self {
@@ -240,7 +251,12 @@ impl Daemon {
             created: now(),
             cancelled: false,
         };
-        let job = Job { rec, events, stop_since: None, spawned: false };
+        let job = Job {
+            rec,
+            events,
+            stop_since: None,
+            spawned: false,
+        };
         job.send(Event::Queued { id });
         inner.jobs.insert(id, job);
         self.save(&inner);
@@ -254,8 +270,10 @@ impl Daemon {
         let mut inner = self.lock();
         if let Some(job) = inner.jobs.get_mut(&id) {
             job.events = None;
-            job.rec.state = JobState::Done;
-            job.rec.detail = "released".into();
+            if !matches!(job.rec.state, JobState::Done | JobState::Failed) {
+                job.rec.state = JobState::Done;
+                job.rec.detail = "released".into();
+            }
         }
         drop(inner);
         self.kick.notify_one();
@@ -533,7 +551,8 @@ impl Daemon {
                 gpus: job.rec.gpus.clone(),
                 vram_used: vram_of(&unit),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
-                yields_to_higher: job.rec.ask.preemptible && job.rec.ask.class != Class::Interactive,
+                yields_to_higher: job.rec.ask.preemptible
+                    && job.rec.ask.class != Class::Interactive,
                 yields_to_lower: false,
                 leaving: job.rec.state == JobState::Stopping,
             });
@@ -585,6 +604,10 @@ impl Daemon {
             if s.active || s.retry_at.is_some_and(|t| t > Instant::now()) {
                 continue;
             }
+            let owes = s.yielded_to.and_then(|id| inner.jobs.get(&id));
+            if owes.is_some_and(|j| j.rec.state == JobState::Queued) {
+                continue;
+            }
             // A resident server comes back once no job is waiting for a card.
             let job_waiting = inner.jobs.values().any(|j| {
                 j.rec.state == JobState::Queued
@@ -614,7 +637,11 @@ impl Daemon {
             gpus: snap
                 .gpus
                 .iter()
-                .map(|g| Gpu { index: g.index, total_mib: g.total_mib, free_mib: g.free_mib })
+                .map(|g| Gpu {
+                    index: g.index,
+                    total_mib: g.total_mib,
+                    free_mib: g.free_mib,
+                })
                 .collect(),
             ram_total_mib: snap.ram_total_mib,
             ram_available_mib: snap.ram_available_mib,
@@ -631,11 +658,12 @@ impl Daemon {
         };
         let mut changed = false;
 
-        for id in &decision.preempt {
+        for (id, waiter) in &decision.preempt {
             if let Some(i) = server_of(*id) {
                 let s = &mut inner.servers[i];
                 if s.handle.state() == Svc::Running {
                     s.drain_since = Some(Instant::now());
+                    s.yielded_to = Some(*waiter);
                     s.handle.set_state(Svc::Draining);
                 }
             } else if let Some(job) = inner.jobs.get_mut(id) {
@@ -643,7 +671,9 @@ impl Daemon {
                 job.rec.state = JobState::Stopping;
                 job.rec.detail = "preempted".into();
                 job.stop_since = Some(Instant::now());
-                job.send(Event::Revoke { grace_s: self.config.daemon.grace_s });
+                job.send(Event::Revoke {
+                    grace_s: self.config.daemon.grace_s,
+                });
                 if job.rec.ask.kind == Kind::Submit {
                     let (runner, unit) = (self.runner.clone(), job.unit());
                     tokio::spawn(async move { runner.stop(&unit, false).await });
@@ -668,7 +698,9 @@ impl Daemon {
         for (id, reason) in decision.blocked {
             if let Some(job) = inner.jobs.get_mut(&id) {
                 if job.rec.detail != reason {
-                    job.send(Event::Waiting { reason: reason.clone() });
+                    job.send(Event::Waiting {
+                        reason: reason.clone(),
+                    });
                     job.rec.detail = reason;
                     changed = true;
                 }
@@ -707,7 +739,11 @@ impl Daemon {
             } else {
                 Vec::new()
             };
-            Limits { cpus: ask.request.cpus, ram_mib: ask.request.ram_mib, cpu_list }
+            Limits {
+                cpus: ask.request.cpus,
+                ram_mib: ask.request.ram_mib,
+                cpu_list,
+            }
         };
         let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let mut env = vec![
@@ -720,7 +756,12 @@ impl Daemon {
         job.rec.detail.clear();
         job.rec.gpus = gpus.clone();
         job.rec.limits = limits.clone();
-        job.send(Event::Granted { unit: job.unit(), gpus, env: env.clone(), limits });
+        job.send(Event::Granted {
+            unit: job.unit(),
+            gpus,
+            env: env.clone(),
+            limits,
+        });
         if job.rec.ask.kind == Kind::Submit {
             tokio::spawn(self.clone().spawn_job(id, env));
         }
@@ -813,7 +854,13 @@ impl Daemon {
             .values()
             .filter(|j| j.rec.state.holds())
             .map(|j| j.rec.ask.request.cpus)
-            .chain(inner.servers.iter().filter(|s| s.active).map(|s| s.cfg.cpus))
+            .chain(
+                inner
+                    .servers
+                    .iter()
+                    .filter(|s| s.active)
+                    .map(|s| s.cfg.cpus),
+            )
             .sum();
         Status {
             version: env!("CARGO_PKG_VERSION").into(),

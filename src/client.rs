@@ -22,7 +22,10 @@ pub async fn call(
     body: Vec<u8>,
 ) -> Result<hyper::Response<Incoming>> {
     let stream = UnixStream::connect(socket).await.with_context(|| {
-        format!("cannot reach the daemon at {} (is `vramd daemon` running?)", socket.display())
+        format!(
+            "cannot reach the daemon at {} (is `vramd daemon` running?)",
+            socket.display()
+        )
     })?;
     let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
     tokio::spawn(conn);
@@ -52,7 +55,9 @@ pub async fn json<T: serde::de::DeserializeOwned>(
     body: Vec<u8>,
 ) -> Result<T> {
     let res = call(socket, method, path, body).await?;
-    Ok(serde_json::from_slice(&res.into_body().collect().await?.to_bytes())?)
+    Ok(serde_json::from_slice(
+        &res.into_body().collect().await?.to_bytes(),
+    )?)
 }
 
 /// Splits the lease stream into events.
@@ -92,8 +97,18 @@ async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
         match event {
             Event::Queued { id } => eprintln!("vramd: job {id} queued"),
             Event::Waiting { reason } => eprintln!("vramd: {reason}"),
-            Event::Granted { unit, gpus, env, limits } => {
-                return Ok(Grant { unit, gpus, env, limits })
+            Event::Granted {
+                unit,
+                gpus,
+                env,
+                limits,
+            } => {
+                return Ok(Grant {
+                    unit,
+                    gpus,
+                    env,
+                    limits,
+                })
             }
             Event::Revoke { .. } => bail!("cancelled"),
             Event::Ping => {}
@@ -107,7 +122,10 @@ async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
 pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let body = serde_json::to_vec(&ask)?;
     let res = call(socket, "POST", "/v1/lease", body).await?;
-    let mut events = Events { body: res.into_body(), buffer: Vec::new() };
+    let mut events = Events {
+        body: res.into_body(),
+        buffer: Vec::new(),
+    };
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let grant = tokio::select! {
@@ -146,7 +164,9 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         c.args(&argv[1..]);
         c
     };
-    command.envs(grant.env.iter().cloned()).stdin(Stdio::inherit());
+    command
+        .envs(grant.env.iter().cloned())
+        .stdin(Stdio::inherit());
     let score = runner::oom_score(ask.class).to_string();
     // SAFETY: only a file write between fork and exec.
     unsafe {

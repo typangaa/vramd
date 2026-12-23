@@ -1,1 +1,159 @@
-//! Reverse proxy in front of a service. See `service::Handle`.
+//! Reverse proxy in front of a server that may be stopped. See `service::Handle`.
+
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use axum::body::{Body, Bytes, HttpBody};
+use axum::extract::{Request, State as AxumState};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
+use hyper_util::client::legacy::{connect::HttpConnector, Client};
+use hyper_util::rt::TokioExecutor;
+use tokio::net::TcpListener;
+
+use crate::service::{Handle, InFlight, State};
+
+struct Gate {
+    backend: String,
+    handle: Arc<Handle>,
+    health_path: String,
+    max_hold: Duration,
+    client: Client<HttpConnector, Body>,
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    backend: String,
+    handle: Arc<Handle>,
+    health_path: String,
+    max_hold: Duration,
+) -> std::io::Result<()> {
+    // No idle connections are kept: the server comes and goes.
+    let client = Client::builder(TokioExecutor::new())
+        .pool_max_idle_per_host(0)
+        .build_http();
+    let gate = Arc::new(Gate {
+        backend,
+        handle,
+        health_path,
+        max_hold,
+        client,
+    });
+    axum::serve(listener, Router::new().fallback(proxy).with_state(gate)).await
+}
+
+fn error(status: StatusCode, message: &str) -> Response {
+    let body = serde_json::json!({ "error": { "message": message, "type": "vramd" } });
+    (status, axum::Json(body)).into_response()
+}
+
+async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
+    if request.headers().contains_key(header::UPGRADE) || request.method() == Method::CONNECT {
+        return error(
+            StatusCode::NOT_IMPLEMENTED,
+            "protocol upgrades are not supported",
+        );
+    }
+    let health = matches!(*request.method(), Method::GET | Method::HEAD)
+        && request.uri().path() == gate.health_path;
+    // A health check must not wake the server.
+    let guard = if health {
+        if gate.handle.state() != State::Running {
+            return axum::Json(serde_json::json!({ "status": "stopped" })).into_response();
+        }
+        None
+    } else {
+        match gate.handle.enter(gate.max_hold).await {
+            Ok(guard) => Some(guard),
+            Err(busy) => {
+                let mut r = error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the server is busy elsewhere",
+                );
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, busy.retry_after_s.into());
+                return r;
+            }
+        }
+    };
+    forward(&gate, request, guard).await
+}
+
+async fn forward(gate: &Gate, mut request: Request, guard: Option<InFlight>) -> Response {
+    let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
+    let Ok(uri) = format!("http://{}{path}", gate.backend).parse() else {
+        return error(StatusCode::BAD_GATEWAY, "bad backend address");
+    };
+    *request.uri_mut() = uri;
+    *request.version_mut() = Version::HTTP_11;
+    strip_hop_by_hop(request.headers_mut());
+    if let Ok(host) = HeaderValue::from_str(&gate.backend) {
+        request.headers_mut().insert(header::HOST, host);
+    }
+    match gate.client.request(request).await {
+        Ok(response) => {
+            let (mut parts, body) = response.into_parts();
+            strip_hop_by_hop(&mut parts.headers);
+            let body = Counted {
+                body: Body::new(body),
+                _guard: guard,
+            };
+            Response::from_parts(parts, Body::new(body))
+        }
+        Err(e) => error(StatusCode::BAD_GATEWAY, &format!("server unreachable: {e}")),
+    }
+}
+
+fn strip_hop_by_hop(headers: &mut HeaderMap) {
+    let named: Vec<HeaderName> = headers
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|n| n.trim().parse().ok())
+        .collect();
+    for name in named {
+        headers.remove(name);
+    }
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        headers.remove(name);
+    }
+}
+
+/// Keeps the request counted until its response has been sent or abandoned.
+struct Counted {
+    body: Body,
+    _guard: Option<InFlight>,
+}
+
+impl HttpBody for Counted {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
+        Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}

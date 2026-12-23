@@ -62,9 +62,8 @@ async fn lease(State(d): App, Json(mut ask): Json<Ask>) -> Response {
     };
     // Release when the client goes away, noticed through the pings.
     let lease = Lease(d, id);
-    let pings = tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(
-        Duration::from_secs(2),
-    ));
+    let pings =
+        tokio_stream::wrappers::IntervalStream::new(tokio::time::interval(Duration::from_secs(2)));
     let lines = UnboundedReceiverStream::new(rx)
         .merge(pings.map(|_| Event::Ping))
         .map(move |event| {
@@ -139,7 +138,9 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
 
     let addr = daemon.config.daemon.dashboard.clone();
     if !addr.is_empty() {
-        let tcp = TcpListener::bind(&addr).await.with_context(|| addr.clone())?;
+        let tcp = TcpListener::bind(&addr)
+            .await
+            .with_context(|| addr.clone())?;
         let loopback = tcp.local_addr()?.ip().is_loopback();
         let app = dashboard(daemon.clone(), loopback);
         tokio::spawn(async move { axum::serve(tcp, app).await });

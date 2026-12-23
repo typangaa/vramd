@@ -1,0 +1,29 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: |
+          name="vramd-${GITHUB_REF_NAME}-x86_64-linux"
+          mkdir "$name"
+          cp target/x86_64-unknown-linux-musl/release/vramd README.md LICENSE "$name/"
+          cp -r examples packaging "$name/"
+          tar czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" "$name.tar.gz" SHA256SUMS --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
