@@ -35,6 +35,10 @@ queued and running (`detail` says why a job waits or how it ended).
   hard limits: going over `--ram` gets the job killed.
 - `--gpus 2` for two cards, `--no-gpu` for CPU-only work, `--gpu 1` only if it
   must be that card.
+- `--after ok:ID` (submit) waits for a job of yours; `--array 0-9%2` runs tasks
+  (`$VRAMD_ARRAY_INDEX`) two at a time.
+- `--time 2h` sets a time limit; the job is stopped when it ends (state
+  `timeout`). A user's limits may refuse a request: read the message.
 - `--requeue` (submit) for work that can restart from a checkpoint.
 - Do not set `CUDA_VISIBLE_DEVICES` yourself; the job receives it. Do not pass
   `--class interactive` for your own jobs; that class is for a person waiting.
@@ -54,6 +58,8 @@ vramd status --json | jq ".jobs[] | select(.id == $id) | {state, detail}"
 `failed`) before reporting success. `status` keeps the last 100 ended jobs; for
 older ones use `vramd history --json` (`--state`, `--before ID` for the next
 page), where a cancelled job is `cancelled` rather than `failed`.
+
+`vramd why "$id"` says why a job waits (fair share, limits, expected start).
 
 ```sh
 vramd cancel "$id"

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::Score;
 use crate::probe::GpuInfo;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,6 +36,14 @@ pub struct Job {
     pub detail: String,
     pub age_s: u64,
     pub log: Option<String>,
+}
+
+/// `GET /v1/jobs/{id}/why`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Why {
+    pub state: String,
+    pub detail: String,
+    pub score: Option<Score>,
 }
 
 /// One line of `GET /v1/history`.

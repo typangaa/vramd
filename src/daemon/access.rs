@@ -52,6 +52,12 @@ pub(super) fn user_name(uid: u32) -> String {
     name
 }
 
+pub(super) fn groups(user: &str) -> Vec<String> {
+    let out = Command::new("id").args(["-Gn", "--", user]).output();
+    let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
+    text.split_whitespace().map(str::to_string).collect()
+}
+
 /// An unknown group is an error: a typo must not go unnoticed.
 pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
     if name.is_empty() {
