@@ -1,0 +1,284 @@
+//! `vramd doctor`: read-only checks, in plain words. It changes nothing.
+
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use tokio::process::Command;
+
+use crate::config::Config;
+use crate::{helper, paths, probe};
+
+#[derive(Default)]
+struct Report {
+    failed: bool,
+}
+
+impl Report {
+    fn ok(&self, text: impl AsRef<str>) {
+        println!("ok    {}", text.as_ref());
+    }
+    fn warn(&self, text: impl AsRef<str>) {
+        println!("warn  {}", text.as_ref());
+    }
+    fn fail(&mut self, text: impl AsRef<str>) {
+        self.failed = true;
+        println!("FAIL  {}", text.as_ref());
+    }
+}
+
+/// Exit status 1 if anything is wrong; warnings alone give 0.
+pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
+    let mut r = Report::default();
+    let system = ["/run/vramd-helper", "/run/vramd/vramd.sock"]
+        .iter()
+        .any(|p| Path::new(p).exists());
+    r.ok(if system {
+        "system mode (root helper, several users)"
+    } else {
+        "single-user mode: limits guard against accidents, not against other users"
+    });
+    let default = || match system {
+        true => "/etc/vramd/config.toml".into(),
+        false => paths::config(),
+    };
+    let path = config.unwrap_or_else(default);
+    let config = Config::load(&path).unwrap_or_else(|e| {
+        r.fail(format!("configuration {}: {e:#}", path.display()));
+        Config::default()
+    });
+    let enforced = system && helper_checks(&mut r).await;
+    node_checks(&mut r, dev, system, enforced);
+    cgroup_checks(&mut r, system, config.daemon.pin_cpus);
+    if system {
+        user_checks(&mut r).await;
+    }
+    backend_checks(&mut r, &config, system);
+    match probe::snapshot().await {
+        Err(e) => r.fail(format!("cannot read the machine: {e:#}")),
+        Ok(s) => match s.error {
+            Some(e) => r.fail(format!("GPU driver: {e}")),
+            None if s.gpus.is_empty() => r.warn("no GPU found: only CPU and RAM are scheduled"),
+            None => r.ok(format!("GPU driver answers: {} card(s)", s.gpus.len())),
+        },
+    }
+    database_check(&mut r, system);
+    Ok(i32::from(r.failed))
+}
+
+/// Returns whether the helper was told to enforce device access.
+async fn helper_checks(r: &mut Report) -> bool {
+    let socket = Path::new(helper::RUN_DIR).join("sock");
+    // Any answer will do: it serves only the vramd user.
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(_) => r.ok("the helper is reachable"),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            r.warn("cannot check the helper as this user; run doctor as root")
+        }
+        Err(e) => r.fail(format!(
+            "the helper does not answer ({e}): systemctl status vramd-helper"
+        )),
+    }
+    let shown = Command::new("systemctl")
+        .args(["show", "-p", "ExecStart", "--value", "vramd-helper.service"])
+        .output()
+        .await;
+    shown.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enforce-devices"))
+}
+
+fn node_checks(r: &mut Report, dev: &Path, system: bool, enforced: bool) {
+    let nodes = helper::nvidia_nodes(dev).unwrap_or_default();
+    if nodes.is_empty() {
+        return r.warn(format!("no NVIDIA device nodes in {}", dev.display()));
+    }
+    let (mut open, mut closed) = (Vec::new(), Vec::new());
+    for (name, _) in &nodes {
+        let path = dev.join(name);
+        let mode = std::fs::metadata(&path).map_or(0, |m| m.permissions().mode());
+        if mode & 0o006 != 0 {
+            open.push(name.as_str());
+        }
+        let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap_or_default();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        if unsafe { libc::access(c.as_ptr(), libc::R_OK | libc::W_OK) } != 0 {
+            closed.push(name.as_str());
+        }
+    }
+    let all = open.join(" ");
+    if enforced {
+        // `nvidia-modprobe` sets the uvm nodes back to 0666 whatever the driver says.
+        let (uvm, cards): (Vec<&str>, Vec<&str>) =
+            open.iter().partition(|n| n.starts_with("nvidia-uvm"));
+        if !cards.is_empty() {
+            let cards = cards.join(" ");
+            r.fail(format!(
+                "enforcement is on, but every user can open: {cards}"
+            ));
+        }
+        if !uvm.is_empty() {
+            r.warn(format!(
+                "open to all: {} (the card nodes still gate)",
+                uvm.join(" ")
+            ));
+        }
+        let params = std::fs::read_to_string("/proc/driver/nvidia/params").unwrap_or_default();
+        let param = |key: &str| params.lines().find_map(|l| l.strip_prefix(key));
+        let modifies = param("ModifyDeviceFiles: ") != Some("0");
+        if modifies && param("DeviceFileMode: ").is_some_and(|m| m != "432") {
+            r.fail("the driver's NVreg_DeviceFileMode is not 0660: nvidia-modprobe will reopen the nodes (see packaging/system/vramd-modprobe.conf)");
+        }
+    } else if system && !open.is_empty() {
+        r.warn(format!(
+            "any user can use these without a lease, e.g. from ssh or cron: {all} (enable --enforce-devices)"
+        ));
+    } else if !closed.is_empty() {
+        let closed = closed.join(" ");
+        let text = format!("you cannot open {closed}, and nothing here grants access");
+        match system {
+            true => r.warn(text),
+            false => r.fail(text),
+        }
+    } else {
+        r.ok(format!("{} NVIDIA device node(s) usable", nodes.len()));
+    }
+}
+
+fn cgroup_checks(r: &mut Report, system: bool, pin_cpus: bool) {
+    // SAFETY: getuid() takes no arguments and cannot fail.
+    let uid = unsafe { libc::getuid() };
+    // A user manager can only limit what was delegated to it.
+    let at = match system {
+        true => "/sys/fs/cgroup/cgroup.controllers".into(),
+        false => format!(
+            "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/cgroup.controllers"
+        ),
+    };
+    let Ok(have) = std::fs::read_to_string(&at) else {
+        return r.fail(format!(
+            "cannot read {at}: cgroup v2 and a systemd user session are needed"
+        ));
+    };
+    let mut need = vec!["cpu", "memory", "pids"];
+    if system || pin_cpus {
+        need.push("cpuset");
+    }
+    need.retain(|n| !have.split_whitespace().any(|h| h == *n));
+    match need.is_empty() {
+        true => r.ok("cgroup v2 with the needed controllers"),
+        false => r.fail(format!(
+            "cgroup controllers missing, so limits are not enforced: {}",
+            need.join(" ")
+        )),
+    }
+}
+
+/// What matters only when users do not trust each other.
+async fn user_checks(r: &mut Report) {
+    let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let hidden = mounts.lines().any(|l| {
+        let mut f = l.split(' ').skip(1);
+        f.next() == Some("/proc")
+            && f.nth(1).is_some_and(|o| {
+                o.split(',').any(|o| {
+                    o.strip_prefix("hidepid=")
+                        .is_some_and(|v| v != "0" && v != "off")
+                })
+            })
+    });
+    if hidden {
+        r.warn("/proc is mounted with hidepid: the vramd user needs its gid= group to tell whose GPU process is whose");
+    }
+    for group in ["docker", "lxd", "incus-admin", "disk"] {
+        let found = Command::new("getent").args(["group", group]).output().await;
+        let line = found.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        let line = line.unwrap_or_default();
+        let members = line.trim().rsplit(':').next().unwrap_or_default();
+        if !members.is_empty() {
+            r.warn(format!(
+                "group {group} ({members}) can become root, past every limit"
+            ));
+        }
+    }
+}
+
+fn backend_checks(r: &mut Report, config: &Config, system: bool) {
+    if config.services.is_empty() {
+        return r.ok("no LLM services configured, so no ports to check");
+    }
+    let tcp = ["/proc/net/tcp", "/proc/net/tcp6"]
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .concat();
+    for s in &config.services {
+        let port = s.backend.rsplit(':').next().and_then(|p| p.parse().ok());
+        if port.is_some_and(|p| exposed(&tcp, p)) {
+            let text = format!(
+                "the backend of service {:?} ({}) listens beyond loopback: it bypasses the gate",
+                s.name, s.backend
+            );
+            match system {
+                true => r.fail(text),
+                false => r.warn(text),
+            }
+        } else {
+            r.ok(format!("backend of {:?} is not exposed", s.name));
+        }
+    }
+}
+
+/// Whether something in `/proc/net/tcp{,6}` listens on `port` off loopback.
+fn exposed(tcp: &str, port: u16) -> bool {
+    tcp.lines().any(|line| {
+        let mut f = line.split_whitespace().skip(1);
+        let (local, state) = (f.next(), f.nth(1));
+        let Some((address, at)) = local.and_then(|l| l.split_once(':')) else {
+            return false;
+        };
+        // Addresses are printed as native-endian words: 127.x ends in 7F.
+        let loopback = match address.len() {
+            8 => address.ends_with("7F"),
+            _ => {
+                address == "00000000000000000000000001000000"
+                    || (address.starts_with("0000000000000000FFFF0000") && address.ends_with("7F"))
+            }
+        };
+        state == Some("0A") && u16::from_str_radix(at, 16) == Ok(port) && !loopback
+    })
+}
+
+fn database_check(r: &mut Report, system: bool) {
+    let dir = match system {
+        true => "/var/lib/vramd".into(),
+        false => paths::state_dir(),
+    };
+    let db = dir.join("vramd.db");
+    // Opening for writing changes nothing.
+    match std::fs::OpenOptions::new().append(true).open(&db) {
+        Ok(_) => r.ok(format!("database {} is writable", db.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            r.ok(format!("no database yet at {}", db.display()))
+        }
+        Err(e) if system && e.kind() == std::io::ErrorKind::PermissionDenied => {
+            r.warn("cannot check the database as this user; run doctor as root")
+        }
+        Err(e) => r.fail(format!("database {} is not writable: {e}", db.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_exposed_listeners() {
+        let head = "  sl  local_address rem_address   st\n";
+        let line = |a: &str, st: &str| format!("{head}   0: {a}:1F90 0:0 {st} x\n");
+        assert!(exposed(&line("00000000", "0A"), 8080));
+        assert!(exposed(&line(&"0".repeat(32), "0A"), 8080));
+        assert!(!exposed(&line("0100007F", "0A"), 8080));
+        assert!(!exposed(&line("00000000", "01"), 8080));
+        assert!(!exposed(&line("00000000", "0A"), 80));
+        let v6 = "00000000000000000000000001000000";
+        assert!(!exposed(&line(v6, "0A"), 8080));
+    }
+}
