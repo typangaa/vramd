@@ -43,9 +43,10 @@ pub fn measure(snap: &Snapshot, unit: &str, gpu: u32) -> Option<Measured> {
     })
 }
 
-/// Bigger than it was asked to be.
+/// Grown well past what it was asked to be, as after a restart. A server that
+/// landed a step high grows a little more while it decodes: that is not it.
 pub fn over(server_mib: u64, target_mib: u64) -> bool {
-    server_mib > target_mib.saturating_add(RESIZE_MARGIN_MIB)
+    server_mib > target_mib.saturating_add(2 * RESIZE_MARGIN_MIB)
 }
 
 /// Make the server use `target`, or with `None` run a `restore` hook. Returns
@@ -248,7 +249,10 @@ mod tests {
                     free_mib: CARD - server_mib,
                 })
             });
-            assert!(got.await.unwrap() <= fits);
+            let landed = got.await.unwrap();
+            assert!(landed <= fits);
+            // Its buffers while decoding do not start another resize.
+            assert!(!over(landed + 100, fits - RESIZE_MARGIN_MIB));
         }
     }
 
