@@ -17,8 +17,9 @@ use crate::model::{Class, GpuSelect, Request};
 use crate::policy::{self, Quota, Tally};
 
 /// A shrink asks for this much less than is needed, so that a server that
-/// stops a little above what it was asked for still makes room.
-pub const RESIZE_MARGIN_MIB: u64 = 256;
+/// stops a little above what it was asked for still makes room. Strata moves
+/// its cache in 512 MiB steps (326 MiB over measured on an RTX 4090).
+pub const RESIZE_MARGIN_MIB: u64 = 512;
 
 /// Reservations per pass. Past this, nothing further back is considered.
 const MAX_RESERVATIONS: usize = 64;
@@ -907,10 +908,11 @@ mod tests {
         };
         let d = run(&llm(true), &job(8_000), elastic(None));
         // 1000 free and 8000 asked: 7000 off 23000, and the margin.
-        assert_eq!(resizes(&d), vec![(100, 16_000 - 256, Some(1))]);
+        let ask = 16_000 - RESIZE_MARGIN_MIB;
+        assert_eq!(resizes(&d), vec![(100, ask, Some(1))]);
         assert!(d.preempt.is_empty() && d.grants.is_empty());
         // Under way: not asked again, and not stopped either.
-        let d = run(&llm(true), &job(8_000), elastic(Some(16_000 - 256)));
+        let d = run(&llm(true), &job(8_000), elastic(Some(ask)));
         assert!(d.resize.is_empty() && d.preempt.is_empty() && d.grants.is_empty());
         assert_eq!(d.blocked[0].1, "waiting for others to make room");
         // Needs the floor and a bit less: asks for the floor, accepts no more.

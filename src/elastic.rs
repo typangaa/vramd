@@ -148,6 +148,8 @@ mod tests {
         Hangs,
         /// Says yes and does nothing.
         Lies,
+        /// Stops at the next 512 MiB step above what it was asked for.
+        Coarse,
     }
 
     /// Like Strata: told how much to leave free, never below its floor.
@@ -161,10 +163,13 @@ mod tests {
                     Mood::Refuses => return (StatusCode::BAD_REQUEST, "batch slots are decoding"),
                     Mood::Hangs => std::future::pending().await,
                     Mood::Lies => {}
-                    Mood::Works => {
-                        let next = body["reserve_mib"]
+                    Mood::Works | Mood::Coarse => {
+                        let mut next = body["reserve_mib"]
                             .as_u64()
                             .map_or(FULL, |free| CARD.saturating_sub(free).clamp(FLOOR, FULL));
+                        if mood == Mood::Coarse {
+                            next = next.next_multiple_of(512);
+                        }
                         state.store(next, SeqCst);
                     }
                 }
@@ -227,6 +232,24 @@ mod tests {
             })
         });
         assert_eq!(back.await.unwrap(), FULL);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_moves_in_steps_still_makes_room() {
+        let (backend, size) = server(Mood::Coarse).await;
+        // The scheduler asks `RESIZE_MARGIN_MIB` below what must be free.
+        for fits in [10_241, 10_500, 10_752] {
+            let hook = hook("{\"reserve_mib\":{free_mib}}");
+            let target = Some(fits - RESIZE_MARGIN_MIB);
+            let got = resize(&backend, &hook, target, fits, SECOND, || async {
+                let server_mib = size.load(SeqCst);
+                Ok(Measured {
+                    server_mib,
+                    free_mib: CARD - server_mib,
+                })
+            });
+            assert!(got.await.unwrap() <= fits);
+        }
     }
 
     #[tokio::test]
