@@ -1091,6 +1091,7 @@ fn every_route_answers_only_for_your_own_jobs() {
         ("POST", "/v1/jobs/{}/exit", r#"{"code":0}"#),
         ("GET", "/v1/jobs/{}/log", ""),
         ("GET", "/v1/jobs/{}/log?follow=true", ""),
+        ("GET", "/v1/jobs/{}/why", ""),
         ("POST", "/v1/lease/{}", r#"{"waiting":false}"#),
     ] {
         let none = request(&d, BOB, method, &path.replace("{}", "999"), body);
@@ -1437,4 +1438,25 @@ fn a_job_is_stopped_at_its_time_limit_also_over_a_restart() {
         pause(200);
     }
     assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn why_and_usage_are_for_your_own_jobs() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":2"));
+    d.job_state(1, "running");
+    let why = request(&d, ALICE, "GET", "/v1/jobs/2/why", "");
+    assert!(
+        why.starts_with("HTTP/1.1 200") && why.contains("\"score\":{"),
+        "{why}"
+    );
+    assert!(request(&d, 0, "GET", "/v1/jobs/2/why", "").contains("\"score\":{"));
+    assert!(d.output(&["why", "2"]).1.contains("job 2: queued"));
+    let rows = |uid| request(&d, uid, "GET", "/v1/usage?since=0", "");
+    assert!(rows(BOB).ends_with("[]"), "{}", rows(BOB));
+    for uid in [ALICE, 0] {
+        assert!(rows(uid).contains("\"uid\":2001"), "{}", rows(uid));
+    }
 }

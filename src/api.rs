@@ -199,6 +199,25 @@ async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Respon
     }
 }
 
+async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    match d.why(&who, id) {
+        Ok(why) => Json(why).into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Since {
+    since: u64,
+}
+
+async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
+    match d.usage(&who, q.since) {
+        Ok(rows) => Json(rows).into_response(),
+        Err(e) => refuse(e),
+    }
+}
+
 #[derive(serde::Deserialize)]
 struct Backup {
     path: std::path::PathBuf,
@@ -347,6 +366,8 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
+        .route("/v1/jobs/{id}/why", get(why))
+        .route("/v1/usage", get(usage))
         .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))

@@ -21,6 +21,9 @@
   running and queued jobs, time limits, card-hours). `--time` and `--nice` for
   `run`, `submit` and (`--time`) `hold`; a job past its limit is stopped and ends
   as `timeout`. At most 1000 unfinished jobs per user.
+- Fair share: waiting jobs of users who used less recently go first.
+  `vramd why ID` and `vramd usage` (`GET /v1/jobs/{id}/why`, `GET /v1/usage`),
+  both limited to your own jobs unless you are an admin.
 
 ### Changed
 

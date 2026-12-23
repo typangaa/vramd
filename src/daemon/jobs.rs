@@ -12,6 +12,8 @@ pub(super) struct Job {
     pub stop_since: Option<Instant>,
     /// When it was granted, for its time limit.
     pub run_since: Option<Instant>,
+    /// When the scheduler expects to start it, in seconds.
+    pub starts_in: Option<u64>,
     /// The unit has been started (submit only).
     pub spawned: bool,
     /// What the command returned, when known.
@@ -45,6 +47,7 @@ impl Job {
             events,
             stop_since,
             run_since,
+            starts_in: None,
             spawned: rec.state.holds(),
             saved: (rec.state, rec.cancelled),
             exit: None,

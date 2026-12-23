@@ -76,6 +76,9 @@ struct Inner {
     reaping: BTreeSet<u64>,
     /// Limits per uid, see [`Daemon::limits_of`].
     limits: BTreeMap<u32, policy::Limits>,
+    /// Per uid: decayed usage and card-hours in the window; see `prepare`.
+    charged: BTreeMap<u32, (f64, f64)>,
+    charged_at: Option<Instant>,
 }
 
 pub struct Daemon {
@@ -179,6 +182,8 @@ impl Daemon {
             error: None,
             reaping: BTreeSet::new(),
             limits: BTreeMap::new(),
+            charged: BTreeMap::new(),
+            charged_at: None,
         };
         inner.sync();
         Ok(Arc::new(Self {
@@ -498,6 +503,7 @@ impl Daemon {
             })
         };
         let grace = self.config.daemon.grace_s;
+        let score = limits::scorer(inner);
         let mut waiters: Vec<Waiter> = queued()
             .map(|j| Waiter {
                 id: j.rec.id,
@@ -508,7 +514,11 @@ impl Daemon {
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
                 nice: j.rec.ask.priority.saturating_neg().max(0),
-                score: 0.0,
+                score: score(
+                    j.rec.uid,
+                    now().saturating_sub(j.rec.eligible.unwrap_or(j.rec.created)),
+                )
+                .total,
                 time_s: j.rec.time_limit_s.map(|t| t.saturating_add(grace)),
                 user: j.rec.uid,
                 quota: inner
@@ -517,7 +527,7 @@ impl Daemon {
                     .map(|l| l.quota.clone())
                     .unwrap_or_default(),
                 array: None,
-                held: None,
+                held: limits::hours_block(inner, j.rec.uid),
             })
             .collect();
         for (i, s) in inner.servers.iter().enumerate() {
@@ -564,14 +574,7 @@ impl Daemon {
 
     fn schedule(self: &Arc<Self>, inner: &mut Inner, usage: &HashMap<String, Usage>) {
         self.reapply(inner);
-        let who: Vec<(u32, String)> = inner
-            .jobs
-            .values()
-            .map(|j| (j.rec.uid, j.rec.user.clone()))
-            .collect();
-        for (uid, user) in who {
-            self.limits_of(inner, uid, &user);
-        }
+        self.prepare(inner);
         let snap = &inner.snapshot;
         let cards = inner.cards.iter().map(|(&index, &total_mib)| {
             let now = snap.gpus.iter().find(|g| g.index == index);
@@ -603,6 +606,14 @@ impl Daemon {
             (index < servers).then_some(index)
         };
         let snap_failed = inner.snapshot.error.is_some();
+        for job in inner.jobs.values_mut() {
+            job.starts_in = None;
+        }
+        for (id, secs) in &decision.starts_in {
+            if let Some(job) = inner.jobs.get_mut(id) {
+                job.starts_in = Some(*secs);
+            }
+        }
 
         for (id, waiter) in &decision.preempt {
             if let Some(i) = server_of(*id) {

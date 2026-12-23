@@ -65,7 +65,12 @@ group in file order). Keys: `max_gpus`, `max_cpus`, `max_ram`, `max_running`
 `max_hold`, `gpu_hours` per `window_days` (default 30), `interactive`, `share`.
 A request above a limit it could never meet, a time limit above `max_time` or
 too many queued jobs is refused. Nobody may have more than 1000 unfinished jobs.
-Groups are read once per user until the daemon restarts. `history_days` must
+Waiting jobs are ordered by class and priority, then by fair share: users who
+used less lately (usage decays with a 7-day half-life, weighted by `share`) go
+first, and long waits count a little. `vramd why ID` shows the score and what a
+job waits for; `vramd usage [--days 30] [--user NAME] [--json]` shows GPU-hours
+and CPU-hours per user (others' only for admins). `gpu_hours` counts whole cards
+inside the window and holds back a user who has used them up. Groups are read once per user until the daemon restarts. `history_days` must
 exceed `window_days` when `gpu_hours` is used. Admins are limited too.
 
 ## Multi-user (preview)

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::Score;
 use crate::probe::GpuInfo;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,6 +36,21 @@ pub struct Job {
     pub detail: String,
     pub age_s: u64,
     pub log: Option<String>,
+}
+
+/// `GET /v1/jobs/{id}/why`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Why {
+    pub id: u64,
+    pub state: String,
+    pub detail: String,
+    /// While it is queued.
+    pub score: Option<Score>,
+    /// Seconds until a reserved start.
+    pub starts_in_s: Option<u64>,
+    pub time_limit_s: Option<u64>,
+    /// Used in the quota window, and the limit (0: none).
+    pub card_hours: (f64, f64),
 }
 
 /// One line of `GET /v1/history`.

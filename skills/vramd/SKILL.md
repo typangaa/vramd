@@ -57,6 +57,8 @@ vramd status --json | jq ".jobs[] | select(.id == $id) | {state, detail}"
 older ones use `vramd history --json` (`--state`, `--before ID` for the next
 page), where a cancelled job is `cancelled` rather than `failed`.
 
+`vramd why "$id"` says why a job waits (fair share, limits, expected start).
+
 ```sh
 vramd cancel "$id"
 ```

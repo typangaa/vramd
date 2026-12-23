@@ -1,6 +1,8 @@
 //! Pure per-user policy: limits, admission, dependencies, fair-share and
 //! charging. No I/O, no clock: times are seconds handed in by the caller.
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Class, GpuSelect, Request};
 
 const DAY: u64 = 86_400;
@@ -255,7 +257,7 @@ pub fn card_hours(cards: f64, start: u64, end: Option<u64>, now: u64, window_day
 }
 
 /// The terms of a job's score, as shown by `why`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Score {
     /// The user's part of all shares in play.
     pub share: f64,

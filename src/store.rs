@@ -208,7 +208,7 @@ pub struct Filter {
 }
 
 /// What one user reserved on one UTC day.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayUsage {
     /// `YYYY-MM-DD`.
     pub date: String,
@@ -218,7 +218,10 @@ pub struct DayUsage {
     pub cpu_s: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A run: uid, start, end, cards and charge rate.
+pub type RunRow = (u32, u64, Option<u64>, u32, f64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
     pub gpu_uuid: String,
     pub reason: String,
@@ -514,6 +517,18 @@ impl Store {
                 gpu_s: r.get(3)?,
                 cpu_s: r.get(4)?,
             })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Runs still open or ended after `since`.
+    pub fn runs(&self, since: u64) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job.uid, run.started, run.ended, run.cards, run.cost_rate FROM run \
+             JOIN job ON job.id = run.job_id WHERE run.ended IS NULL OR run.ended > ?1",
+        )?;
+        let rows = stmt.query_map([since], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }

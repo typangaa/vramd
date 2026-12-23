@@ -7,7 +7,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use vramd::config::{parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::proto::{Ask, Kind};
-use vramd::status::{Past, Status};
+use vramd::status::{Past, Status, Why};
+use vramd::store::DayUsage;
 use vramd::{api, client, daemon::Daemon, doctor, helper, job_exec, paths};
 
 #[derive(Parser)]
@@ -79,6 +80,22 @@ enum Cmd {
         before: Option<u64>,
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Why a job waits, or how it ended.
+    Why {
+        id: u64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// What users reserved: GPU-hours and CPU-hours (admins see everyone).
+    Usage {
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+        /// Only this user.
+        #[arg(long)]
+        user: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -359,6 +376,54 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                         j.id, j.state, j.kind, j.class, j.name, j.detail
                     );
                 }
+            }
+        }
+        Cmd::Why { id, json } => {
+            let path = format!("/v1/jobs/{id}/why");
+            let w: Why = client::json(&socket, "GET", &path, Vec::new()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&w)?);
+                return Ok(0);
+            }
+            println!("job {id}: {}, {}", w.state, w.detail);
+            if let Some(s) = w.score {
+                println!(
+                    "score {:.2}: fair share {:.2} (you used {:.0}% of what is used, share {:.0}%), age {:.2}",
+                    s.total, s.fair, s.usage * 100.0, s.share * 100.0, s.age
+                );
+            }
+            if let Some(t) = w.starts_in_s {
+                println!("expected to start in {t} s");
+            }
+            if let Some(t) = w.time_limit_s {
+                println!("time limit {t} s");
+            }
+            if w.card_hours.1 > 0.0 {
+                println!("card-hours {:.1} of {}", w.card_hours.0, w.card_hours.1);
+            }
+        }
+        Cmd::Usage { days, user, json } => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let since = now.as_secs().saturating_sub(days.saturating_mul(86_400));
+            let path = format!("/v1/usage?since={since}");
+            let mut rows: Vec<DayUsage> = client::json(&socket, "GET", &path, Vec::new()).await?;
+            rows.retain(|r| user.as_ref().is_none_or(|u| *u == r.user));
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(0);
+            }
+            let mut sums = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+            for r in &rows {
+                let sum = sums.entry(&r.user).or_default();
+                *sum = (sum.0 + r.gpu_s, sum.1 + r.cpu_s);
+            }
+            for (user, (gpu, cpu)) in sums {
+                let hours = |s: u64| s as f64 / 3600.0;
+                println!(
+                    "{user:<16} {:>9.1} GPU-h {:>9.1} CPU-h",
+                    hours(gpu),
+                    hours(cpu)
+                );
             }
         }
         Cmd::Admin(Admin::Backup { file }) => {
