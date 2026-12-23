@@ -94,6 +94,17 @@ install -d /etc/vramd    # optional config.toml
 systemctl daemon-reload && systemctl enable --now vramd-helper vramd
 ```
 
+On Debian and Ubuntu, build a package from a release binary instead, and
+install it (it does all of the above, enables and starts both services, and
+keeps `/etc/vramd/config.toml` and `/var/lib/vramd` across upgrades; `purge`
+deletes them and the `vramd` user):
+
+```sh
+cargo build --release --locked
+scripts/build-deb.sh                  # target/vramd_<version>_<arch>.deb
+sudo apt install ./target/vramd_*.deb
+```
+
 The one switch is `vramd daemon --system` (set in `vramd.service`); without it
 nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
 (`--socket` or `VRAMD_SOCKET` picks another).

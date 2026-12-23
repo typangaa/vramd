@@ -1,0 +1,15 @@
+#!/bin/sh
+# Stop and disable both units on removal; an upgrade is restarted by postinst.
+set -e
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # The daemon first: it would report the helper as missing.
+    systemctl stop vramd.service vramd-helper.service || true
+fi
+if [ "$1" = remove ]; then
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper disable vramd.service vramd-helper.service >/dev/null || true
+    elif [ -d /run/systemd/system ]; then
+        systemctl disable vramd.service vramd-helper.service || true
+    fi
+fi
+exit 0

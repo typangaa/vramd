@@ -4,6 +4,10 @@
 
 ### Added
 
+- Debian package: `scripts/build-deb.sh` builds `vramd_<version>_<arch>.deb` with
+  `dpkg-deb` (system-mode units, `vramd` user, `/etc/vramd/config.toml`).
+  Upgrades keep the job store; `purge` deletes data, config and the user. VM
+  tests in `tests/vm/deb/`.
 - Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
   acknowledged only once it is on disk. If the database cannot be written (full
   disk), new jobs are refused and nothing is started, running jobs are still

@@ -42,6 +42,12 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
+# Two packages for deb/*.sh: the current version and a newer one to upgrade to.
+mkdir "$run/deb"
+VRAMD_DEB_OUT=$run/deb "$repo/scripts/build-deb.sh" "$bin" >/dev/null
+version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
+VRAMD_DEB_VERSION=$version+vmtest2 VRAMD_DEB_OUT=$run/deb "$repo/scripts/build-deb.sh" "$bin" >/dev/null
+
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 http_port=$(free_port)
 ssh_port=$(free_port)
@@ -88,7 +94,7 @@ echo "vm: booting"
 wait_boot
 scp -q "${opts[@]}" -P "$ssh_port" -r "$here/lib.sh" "$here/setup.sh" "$here/before" "$here/after" \
     "$repo/packaging/vramd.service" \
-    "$repo/packaging/system" "$bin" root@127.0.0.1:/root/
+    "$repo/packaging/system" "$run/deb" "$bin" root@127.0.0.1:/root/
 vm "mv /root/$(basename "$bin") /root/vramd.bin && bash /root/setup.sh" || die "guest setup failed"
 
 passed=0 failed=0
@@ -112,6 +118,7 @@ old=$(boot_id)
 vm systemctl reboot || true
 wait_boot "$old"
 phase after
+phase deb
 
 echo "vm: $passed passed, $failed failed in ${SECONDS}s"
 if [ "$failed" -ne 0 ]; then
