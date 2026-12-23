@@ -218,8 +218,8 @@ async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
     reply(d.usage(&who, q.since))
 }
 
-async fn drains(State(d): App) -> Response {
-    reply(d.drains())
+async fn drains(State(d): App, who: Caller) -> Response {
+    reply(d.drains(&who))
 }
 
 /// `[card, reason]`.

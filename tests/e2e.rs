@@ -1969,3 +1969,15 @@ fn one_users_unfinished_specs_are_capped() {
     assert!(no.contains("at most 64 MiB"), "{no}");
     assert!(ask_as(&d, BOB, 900).contains("200 OK"));
 }
+
+#[test]
+fn only_admins_see_who_drained_a_card() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let drained = request(&d, 0, "POST", "/v1/drains", r#"["0","fan"]"#);
+    assert!(drained.contains("200 OK"), "{drained}");
+    let admin = request(&d, 0, "GET", "/v1/drains", "");
+    assert!(admin.contains("by_uid") && admin.contains("fan"), "{admin}");
+    let user = request(&d, ALICE, "GET", "/v1/drains", "");
+    assert!(!user.contains("by_uid") && user.contains("fan"), "{user}");
+}

@@ -163,7 +163,7 @@ async fn status(State(d): App, who: Who) -> Out {
     };
     let all = d.records(c, f)?;
     let users: BTreeMap<_, _> = all.into_iter().map(|j| (j.id, j.user)).collect();
-    let drains = d.drains()?;
+    let drains = d.drains(c)?;
     let gpus: Vec<Value> = s.gpus.iter().map(|g| {
         let held = |j: &&crate::status::Job| {
             matches!(j.state.as_str(), "running" | "stopping") && j.gpus.contains(&g.index)
@@ -174,7 +174,7 @@ async fn status(State(d): App, who: Who) -> Out {
             None => json!({ "job_id": null, "user": null, "label": null, "vram_mib": j.vram_mib }),
         }).collect();
         let drained = drains.iter().find(|x| x.gpu_uuid == g.uuid);
-        let drained = drained.map(|x| json!({ "reason": x.reason, "by": user_name(x.by_uid), "at": x.since }));
+        let drained = drained.map(|x| json!({ "reason": x.reason, "by": x.by_uid.map_or("an admin".into(), user_name), "at": x.since }));
         json!({ "index": g.index, "name": g.name, "total_mib": g.total_mib, "free_mib": g.free_mib,
                 "util_pct": g.util_pct, "drained": drained, "allocations": allocations })
     }).collect();
