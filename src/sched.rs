@@ -1,7 +1,7 @@
 //! Pure scheduling: no I/O, no clock. Given the host, the current holders and
 //! the queue, decide who starts and who must make room.
 //!
-//! Waiters are served by class, priority, nice, score, then arrival. A waiter
+//! Waiters are served by class, priority, score, then arrival. A waiter
 //! that cannot start makes a claim that everything behind it must respect, so
 //! large or multi-card requests are not starved. All cards of a request are
 //! granted together or not at all.
@@ -84,7 +84,6 @@ pub struct Waiter {
     pub req: Request,
     /// May ask holders to leave. A server nobody is asking for may not.
     pub may_preempt: bool,
-    pub nice: i32,
     /// Fair-share and age; higher goes first.
     pub score: f64,
     /// Time limit plus grace. `None`: unlimited.
@@ -129,8 +128,6 @@ pub struct Decision {
     /// The blocked waiters that could not start even on an idle machine: they
     /// claim nothing of it.
     pub refused: BTreeSet<u64>,
-    /// Latest expected start of the waiters that hold a reservation.
-    pub starts_in: Vec<(u64, u64)>,
 }
 
 /// The strict claims of blocked waiters ahead in the queue.
@@ -193,7 +190,7 @@ pub fn schedule_elastic(
 
     let mut queue: Vec<&Waiter> = waiters.iter().collect();
     queue.sort_by(|a, b| {
-        let key = |w: &Waiter| (w.class, std::cmp::Reverse(w.priority), w.nice);
+        let key = |w: &Waiter| (w.class, std::cmp::Reverse(w.priority));
         key(a)
             .cmp(&key(b))
             .then(b.score.total_cmp(&a.score))
@@ -273,7 +270,6 @@ pub fn schedule_elastic(
                 out.blocked.push((w.id, reason));
                 let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
                 plan.booked.push((at, granted(w, &gpus, ends)));
-                out.starts_in.push((w.id, at));
                 continue;
             }
             (reason, likely_cards(host, room, &now, &w.req))
@@ -794,7 +790,6 @@ mod tests {
             seq: id,
             req,
             may_preempt: true,
-            nice: 0,
             score: 0.0,
             time_s: None,
             user: 0,

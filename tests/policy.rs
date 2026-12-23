@@ -58,7 +58,6 @@ fn waiter(id: u64, gpus: GpuSelect, vram_mib: u64, time_s: Option<u64>) -> Waite
             exclusive: false,
         },
         may_preempt: true,
-        nice: 0,
         score: 0.0,
         time_s,
         user: 0,
@@ -98,7 +97,7 @@ fn random_waiter(rng: &mut Rng, id: u64, cards: u32) -> Waiter {
     w.req.exclusive = w.req.gpus != GpuSelect::None && rng.below(6) == 0;
     w.req.ram_mib = 1_000 + rng.below(8) * 8_000;
     w.req.cpus = 1 + rng.below(6) as u32 * 4;
-    w.nice = rng.below(3) as i32;
+    w.priority = -(rng.below(3) as i32);
     w.score = rng.below(4) as f64;
     w
 }
@@ -106,8 +105,8 @@ fn random_waiter(rng: &mut Rng, id: u64, cards: u32) -> Waiter {
 /// The scheduler's order.
 fn rank(queue: &mut [Waiter]) {
     queue.sort_by(|a, b| {
-        (a.class, -a.priority, a.nice)
-            .cmp(&(b.class, -b.priority, b.nice))
+        (a.class, -a.priority)
+            .cmp(&(b.class, -b.priority))
             .then(b.score.total_cmp(&a.score))
             .then((a.seq, a.id).cmp(&(b.seq, b.id)))
     });
@@ -326,11 +325,10 @@ fn a_short_job_fills_the_gap_before_a_two_card_job() {
     let queue = [two.clone(), one(2, Some(101)), one(3, Some(100))];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
     assert_eq!(d.grants, vec![(3, vec![1])]);
-    assert_eq!(d.starts_in[0], (1, 100));
     // With an unknown end, as in v1, nothing may pass.
     let unknown = [holder(&one(9, None), vec![0], None)];
     let d = schedule(&host(2), &Headroom::default(), &unknown, &queue);
-    assert!(d.grants.is_empty() && d.starts_in.is_empty(), "{d:?}");
+    assert!(d.grants.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -349,7 +347,6 @@ fn a_reservation_counts_the_reservations_ahead_of_it() {
     ];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
     assert!(d.grants.is_empty(), "{d:?}");
-    assert_eq!(d.starts_in, vec![(1, 10), (2, 50), (3, 60)]);
 }
 
 #[test]
@@ -400,7 +397,7 @@ fn extreme_times_do_not_overflow() {
     let running = [holder(&max(9), vec![0], Some(u64::MAX - 1))];
     let queue = [max(1), max(2), max(3)];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
-    assert_eq!(d.starts_in[0], (1, u64::MAX - 1));
+    assert!(d.grants.is_empty(), "{d:?}");
 }
 
 #[derive(Clone)]

@@ -530,12 +530,10 @@ impl Daemon {
             .map(|j| Waiter {
                 id: j.rec.id,
                 class: j.rec.ask.class,
-                // Below 0 means going after the others: `nice`.
-                priority: j.rec.ask.priority.max(0),
+                priority: j.rec.ask.priority,
                 seq: j.rec.id,
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
-                nice: j.rec.ask.priority.saturating_neg().max(0),
                 score: score(&j.rec).total,
                 time_s: j.rec.time_limit_s.map(|t| t.saturating_add(grace)),
                 user: j.rec.uid,
@@ -577,7 +575,6 @@ impl Daemon {
                     seq: i as u64,
                     req: s.cfg.request(),
                     may_preempt: s.handle.waiting() > 0,
-                    nice: 0,
                     score: 0.0,
                     time_s: None,
                     user: u32::MAX,
