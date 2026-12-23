@@ -29,7 +29,8 @@ async fn main() -> Result<()> {
         "restore" => ("{\"reserve_mib\":null}", None),
         mib => ("{\"reserve_mib\":{free_mib}}", Some(mib.parse()?)),
     };
-    let size = elastic::resize(backend, &hook(body), target, limit, measure).await;
+    let max = target.map_or(0, |t| t + vramd::sched::RESIZE_MARGIN_MIB);
+    let size = elastic::resize(backend, &hook(body), target, max, limit, measure).await;
     println!("result: {size:?}");
     println!("after: {:?}", measure().await?);
     size.map(|_| ())

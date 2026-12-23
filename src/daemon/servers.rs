@@ -1,6 +1,7 @@
 //! The configured LLM servers: starting, draining, stopping and watching them.
 
 use super::*;
+use crate::sched::RESIZE_MARGIN_MIB;
 
 pub(super) struct Server {
     pub cfg: Service,
@@ -26,6 +27,8 @@ pub(super) struct Server {
     pub resizing: Option<u64>,
     /// A shrink failed: stop it instead until it has been restarted.
     pub rigid: bool,
+    /// Resizes that failed or found it busy, in a row.
+    pub fails: u32,
 }
 
 impl Server {
@@ -129,11 +132,16 @@ impl Daemon {
 
     fn server_stopped(&self, s: &mut Server) {
         let _ = std::fs::remove_file(self.dir.join(marker(&s.cfg.name)));
-        let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&s.cfg.name)));
-        (s.shrunk, s.rigid) = (None, false);
+        self.forget_shrink(s);
         s.active = false;
         s.stopped_by_us = true;
         s.handle.set_state(Svc::Stopped);
+    }
+
+    /// Its size is no longer known to be small, nor its resizing in doubt.
+    fn forget_shrink(&self, s: &mut Server) {
+        let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&s.cfg.name)));
+        (s.shrunk, s.rigid, s.fails) = (None, false, 0);
     }
 
     async fn stop_server(self: Arc<Self>, index: usize) {
@@ -164,9 +172,12 @@ impl Daemon {
         index: usize,
         s: &mut Server,
         target: u64,
+        limit: u64,
         waiter: Option<u64>,
     ) {
-        if s.busy || s.handle.state() != Svc::Running {
+        // Growing back is not worth holding up a request.
+        let streaming = waiter.is_none() && s.handle.in_flight() > 0;
+        if s.busy || s.handle.state() != Svc::Running || streaming {
             return;
         }
         if target < s.cfg.vram {
@@ -180,20 +191,30 @@ impl Daemon {
             s.shrunk = Some(target);
         }
         (s.busy, s.resizing) = (true, Some(target));
-        s.handle.set_state(Svc::Draining);
-        tokio::spawn(self.clone().resize_server(index, target, waiter));
+        s.handle.set_state(Svc::Resizing);
+        tokio::spawn(self.clone().resize_server(index, target, limit, waiter));
     }
 
-    async fn resize_server(self: Arc<Self>, index: usize, target: u64, waiter: Option<u64>) {
+    async fn resize_server(
+        self: Arc<Self>,
+        index: usize,
+        target: u64,
+        limit: u64,
+        waiter: Option<u64>,
+    ) {
         let (cfg, handle) = {
             let s = &self.lock().servers[index];
             (s.cfg.clone(), s.handle.clone())
         };
-        // Strata refuses while it decodes. Past the timeout, let it say so.
-        let deadline = Instant::now() + Duration::from_secs(cfg.drain_timeout_s);
+        // Strata refuses while it decodes. Held requests get a 503 after
+        // `max_hold_s`: leave the resize its time within that.
+        let wait = cfg.drain_timeout_s.min(cfg.max_hold_s);
+        let wait = wait.saturating_sub(RESIZE_TIMEOUT.as_secs() + 5);
+        let deadline = Instant::now() + Duration::from_secs(wait);
         while handle.in_flight() > 0 && Instant::now() < deadline {
             tokio::time::sleep(DRAIN_POLL).await;
         }
+        let streaming = handle.in_flight() > 0;
         let full = target >= cfg.vram;
         let hook = if full { &cfg.restore } else { &cfg.resize };
         let measure = || async {
@@ -202,9 +223,11 @@ impl Daemon {
             s.measure(&snap).context("cannot measure the server")
         };
         let done = match hook {
+            _ if streaming => Err(anyhow::anyhow!("requests still in flight")),
             Some(hook) => {
                 let target = (!full).then_some(target);
-                elastic::resize(&cfg.backend, hook, target, RESIZE_TIMEOUT, measure).await
+                let timeout = RESIZE_TIMEOUT;
+                elastic::resize(&cfg.backend, hook, target, limit, timeout, measure).await
             }
             None => Err(anyhow::anyhow!("not elastic")),
         };
@@ -213,22 +236,33 @@ impl Daemon {
         (s.busy, s.resizing) = (false, None);
         match done {
             Ok(_) if full => {
-                let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&cfg.name)));
-                s.shrunk = None;
+                self.forget_shrink(s);
                 s.handle.resume();
             }
             Ok(_) => s.handle.resume(),
             Err(e) => {
                 s.detail = format!("resize failed: {e:#}");
                 eprintln!("vramd: {}: {}", cfg.name, s.detail);
-                if full {
-                    s.retry_at = Some(Instant::now() + BACKOFF);
-                }
-                s.rigid |= !full;
+                // Busy or failing to come back: try later, and less often.
+                let later = full || streaming;
+                s.rigid |= !later;
                 match waiter {
                     // Stop it instead: it stays drained.
-                    Some(w) => (s.drain_since, s.yielded_to) = (Some(Instant::now()), Some(w)),
-                    None => s.handle.resume(),
+                    Some(w) => {
+                        (s.drain_since, s.yielded_to) = (Some(Instant::now()), Some(w));
+                        s.handle.set_state(Svc::Draining);
+                    }
+                    None if later => {
+                        s.fails += 1;
+                        s.retry_at = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
+                        s.handle.resume();
+                    }
+                    // Back at full size beside a job: stop it, as it would be anyway.
+                    None => {
+                        s.busy = true;
+                        s.handle.set_state(Svc::Stopping);
+                        tokio::spawn(self.clone().stop_server(index));
+                    }
                 }
             }
         }
@@ -240,17 +274,22 @@ impl Daemon {
     /// still beside it.
     pub(super) fn reapply(self: &Arc<Self>, inner: &mut Inner) {
         for (i, s) in inner.servers.iter_mut().enumerate() {
-            let Some(target) = s.shrunk.filter(|_| s.elastic().is_some() && !s.rigid) else {
+            let ready = s.elastic().is_some() && !s.rigid && !s.busy;
+            let Some(target) = s.shrunk.filter(|_| ready) else {
                 continue;
             };
             let over = s
                 .measure(&inner.snapshot)
                 .is_some_and(|m| elastic::over(m.server_mib, target));
             let mut jobs = inner.jobs.values().filter(|j| j.rec.state.holds());
-            if over && jobs.any(|j| j.rec.gpus.iter().any(|g| s.cfg.gpus.contains(g))) {
-                self.begin_resize(i, s, target, None);
-                // No more often than this, should it not stay.
-                s.retry_at = Some(Instant::now() + BACKOFF);
+            if !over {
+                continue;
+            } else if jobs.any(|j| j.rec.gpus.iter().any(|g| s.cfg.gpus.contains(g))) {
+                let limit = target + RESIZE_MARGIN_MIB;
+                self.begin_resize(i, s, target, limit, None);
+            } else {
+                // Restarted at full size with nothing beside it.
+                self.forget_shrink(s);
             }
         }
     }
@@ -359,6 +398,10 @@ impl Daemon {
         match failed {
             None => {
                 s.detail.clear();
+                if launch {
+                    // Started afresh, whatever it was told before.
+                    self.forget_shrink(s);
+                }
                 s.handle.set_state(Svc::Running);
             }
             Some(why) => {

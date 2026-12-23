@@ -50,7 +50,7 @@ fn some_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
 /// How to tell a running server to change its VRAM. `{target_mib}` is what it
 /// should use; `{free_mib}` what it must leave free on its card (Strata).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Hook {
     /// Sent to `backend`; any status but 2xx is a refusal.
     Http {
@@ -76,6 +76,14 @@ pub fn fill(template: &str, target_mib: u64, free_mib: u64) -> String {
 }
 
 impl Hook {
+    /// The start of the path of an HTTP hook, which clients must not reach.
+    pub fn path_prefix(&self) -> Option<String> {
+        match self {
+            Hook::Http { path, .. } => path.split(['?', '{']).next().map(str::to_string),
+            Hook::Command(_) => None,
+        }
+    }
+
     /// `sized` for `resize`, which must say how far; `restore` cannot.
     fn check(&self, sized: bool) -> Result<()> {
         let text = match self {
@@ -592,6 +600,8 @@ mod tests {
             format!("{base}{resize}{restore}"),
             format!("{base}min_vram='20G'\n{resize}{restore}"),
             format!("{base}min_vram='7G'\nresize={{command=['x']}}\n{restore}"),
+            // A typo in a hook.
+            format!("{base}min_vram='7G'\nresize={{http={{path='/v',methd='PUT',body='{{free_mib}}'}}}}\n{restore}"),
             format!("{base}min_vram='7G'\n{resize}restore={{command=['{{free_mib}}']}}\n"),
             ok.replace("/v1/vram", "v1/vram"),
             ok.replace("{free_mib}}", "{free_mib}"),

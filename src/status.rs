@@ -54,7 +54,7 @@ pub struct Past {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub name: String,
-    /// "stopped", "starting", "running", "draining" or "stopping".
+    /// "stopped", "starting", "running", "draining", "resizing" or "stopping".
     pub state: String,
     pub gpus: Vec<u32>,
     pub vram_mib: u64,

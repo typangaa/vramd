@@ -22,6 +22,8 @@ struct Gate {
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
+    /// Control routes of the server, which only the daemon may call.
+    reserved: Vec<String>,
     max_hold: Duration,
     /// Longest wait for the server to begin its answer.
     response_timeout: Duration,
@@ -35,6 +37,7 @@ pub async fn serve(
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
+    reserved: Vec<String>,
     max_hold: Duration,
     response_timeout: Duration,
 ) -> std::io::Result<()> {
@@ -50,6 +53,7 @@ pub async fn serve(
         backend,
         handle,
         health_path,
+        reserved,
         max_hold,
         response_timeout,
         client,
@@ -72,12 +76,22 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             "protocol upgrades are not supported",
         );
     }
+    let path = request.uri().path();
+    if gate.reserved.iter().any(|r| path.starts_with(r.as_str())) {
+        return error(StatusCode::FORBIDDEN, "reserved for vramd");
+    }
     let health = matches!(*request.method(), Method::GET | Method::HEAD)
         && request.uri().path() == gate.health_path;
     // A health check must not wake the server.
     let guard = if health {
-        if gate.handle.state() != State::Running {
-            return axum::Json(serde_json::json!({ "status": "stopped" })).into_response();
+        let state = gate.handle.state();
+        if state != State::Running {
+            let status = if state == State::Resizing {
+                "resizing"
+            } else {
+                "stopped"
+            };
+            return axum::Json(serde_json::json!({ "status": status })).into_response();
         }
         None
     } else {

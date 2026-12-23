@@ -16,6 +16,8 @@ pub enum State {
     Running,
     /// New requests are held while the in-flight ones finish.
     Draining,
+    /// Held while its VRAM changes; the server is up.
+    Resizing,
     Stopping,
 }
 

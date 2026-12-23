@@ -1200,6 +1200,8 @@ struct Llm {
     /// Where the fake probe is, once known.
     dir: Arc<Mutex<PathBuf>>,
     resizes: Arc<AtomicUsize>,
+    /// Non-zero: refuses to resize, whatever its mood.
+    refusing: Arc<AtomicUsize>,
 }
 
 fn holding(size: u64) -> String {
@@ -1220,6 +1222,9 @@ impl Llm {
     fn serve(&self, mood: Mood, request: &str) -> &'static str {
         if request.starts_with("POST /v1/vram") {
             self.resizes.fetch_add(1, SeqCst);
+            if self.refusing.load(SeqCst) > 0 {
+                return "400 Bad Request";
+            }
             match mood {
                 Mood::Refuses => return "400 Bad Request",
                 Mood::Lies => {}
@@ -1243,6 +1248,7 @@ fn elastic(mood: Mood) -> (Daemon, Llm, String) {
     let llm = Llm {
         dir: Arc::default(),
         resizes: Arc::default(),
+        refusing: Arc::default(),
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (backend, listen) = (listener.local_addr().unwrap().to_string(), free_port());
@@ -1265,7 +1271,7 @@ fn elastic(mood: Mood) -> (Daemon, Llm, String) {
     });
     let config = format!(
         "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '{FULL}M'\nlisten = '{listen}'\n\
-         backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 30\n\
+         backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
          control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
          resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
          restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n"
@@ -1317,7 +1323,12 @@ fn a_job_fits_by_shrinking_and_the_server_grows_back() {
     let flying = through(&listen, "/slow");
     d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
     let id = job_beside(&d, 3);
-    d.until("draining", |s| s["services"][0]["state"] == "draining");
+    d.until("resizing", |s| s["services"][0]["state"] == "resizing");
+    // Up, though held; and its control routes are not for clients.
+    let health = through(&listen, "/health").join().unwrap();
+    assert!(health.contains("resizing"), "{health}");
+    let reserved = through(&listen, "/v1/vram").join().unwrap();
+    assert!(reserved.starts_with("HTTP/1.1 403"), "{reserved}");
     let held = through(&listen, "/v1/x");
     d.until("held", |s| s["services"][0]["waiting"] == 1);
     for answer in [flying.join().unwrap(), held.join().unwrap()] {
@@ -1339,7 +1350,7 @@ fn a_server_that_will_not_shrink_is_stopped_instead() {
         let flying = through(&listen, "/slow");
         d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
         let id = job_beside(&d, 2);
-        d.until("draining", |s| s["services"][0]["state"] == "draining");
+        d.until("resizing", |s| s["services"][0]["state"] == "resizing");
         let held = through(&listen, "/v1/x");
         for answer in [flying.join().unwrap(), held.join().unwrap()] {
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
@@ -1374,4 +1385,39 @@ fn a_shrunk_server_is_known_after_restarts() {
         pause(500);
     }
     assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn growing_back_waits_for_requests_to_finish() {
+    let (d, llm, listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 1);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    let flying = through(&listen, "/slow");
+    d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+    let s = d.job_state(id, "done");
+    assert_eq!(
+        (s["services"][0]["state"].as_str(), llm.resizes.load(SeqCst)),
+        (Some("running"), 1)
+    );
+    assert!(size(&s) < FULL, "{s}");
+    assert!(flying.join().unwrap().starts_with("HTTP/1.1 200"));
+    d.until("grown back", |s| size(s) == FULL);
+}
+
+#[test]
+fn a_server_that_cannot_be_shrunk_again_beside_a_job_is_stopped() {
+    let (d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 20);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    // It restarts at full size and now refuses.
+    llm.refusing.store(1, SeqCst);
+    llm.report(FULL);
+    d.until("stopped", |s| {
+        control_log(&d).starts_with("stop") && s["services"][0]["state"] != "running"
+    });
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
 }

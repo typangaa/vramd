@@ -49,12 +49,13 @@ pub fn over(server_mib: u64, target_mib: u64) -> bool {
 }
 
 /// Make the server use `target`, or with `None` run a `restore` hook. Returns
-/// its real size, which is an error if above the target: a server may say yes
+/// its real size, which is an error if above `limit`: a server may say yes
 /// without getting there.
 pub async fn resize<F, Fut>(
     backend: &str,
     hook: &Hook,
     target: Option<u64>,
+    limit: u64,
     timeout: Duration,
     probe: F,
 ) -> Result<u64>
@@ -72,13 +73,13 @@ where
             return Ok(size);
         };
         for _ in 1..SETTLE_TRIES {
-            if !over(size, target) {
+            if size <= limit {
                 return Ok(size);
             }
             tokio::time::sleep(SETTLE).await;
             size = probe().await?.server_mib;
         }
-        bail!("still {size} MiB after asking for {target} MiB")
+        bail!("still {size} MiB after asking for {target} MiB (at most {limit})")
     };
     tokio::time::timeout(timeout, work)
         .await
@@ -186,13 +187,20 @@ mod tests {
 
     async fn shrink(backend: &str, size: &AtomicU64, target: u64, limit: Duration) -> Result<u64> {
         let hook = hook("{\"reserve_mib\":{free_mib}}");
-        resize(backend, &hook, Some(target), limit, || async {
-            let server_mib = size.load(SeqCst);
-            Ok(Measured {
-                server_mib,
-                free_mib: CARD - server_mib,
-            })
-        })
+        resize(
+            backend,
+            &hook,
+            Some(target),
+            target + RESIZE_MARGIN_MIB,
+            limit,
+            || async {
+                let server_mib = size.load(SeqCst);
+                Ok(Measured {
+                    server_mib,
+                    free_mib: CARD - server_mib,
+                })
+            },
+        )
         .await
     }
 
@@ -211,7 +219,7 @@ mod tests {
             10_000
         );
         let undo = hook("{\"reserve_mib\":null}");
-        let back = resize(&backend, &undo, None, SECOND, || async {
+        let back = resize(&backend, &undo, None, 0, SECOND, || async {
             let server_mib = size.load(SeqCst);
             Ok(Measured {
                 server_mib,

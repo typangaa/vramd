@@ -110,6 +110,8 @@ pub struct Elastic {
 pub struct Resize {
     pub holder: u64,
     pub vram_mib: u64,
+    /// The most it may really use afterwards, or the resize failed.
+    pub limit_mib: u64,
     /// The waiter it makes room for. `None`: grow back to full size.
     pub waiter: Option<u64>,
 }
@@ -234,7 +236,7 @@ pub fn schedule_elastic(
         let shrunk = plan.shrink(room, w);
         let now: Vec<&Holder> = plan.held.iter().collect();
         let (reason, gpus) = if let Some((sizes, gpus)) = shrunk {
-            for (holder, vram_mib) in sizes {
+            for (holder, vram_mib, limit_mib) in sizes {
                 if let Some(e) = plan.elastic.get_mut(&holder) {
                     e.pending = Some(vram_mib);
                 }
@@ -242,6 +244,7 @@ pub fn schedule_elastic(
                 out.resize.push(Resize {
                     holder,
                     vram_mib,
+                    limit_mib,
                     waiter: Some(w.id),
                 });
             }
@@ -565,7 +568,7 @@ impl Plan<'_> {
     /// New sizes for elastic holders, no smaller than needed, that let `w`
     /// start, and its cards. No sizes: resizes under way will do.
     #[allow(clippy::type_complexity)]
-    fn shrink(&self, room: &Headroom, w: &Waiter) -> Option<(Vec<(u64, u64)>, Vec<u32>)> {
+    fn shrink(&self, room: &Headroom, w: &Waiter) -> Option<(Vec<(u64, u64, u64)>, Vec<u32>)> {
         if !w.may_preempt || self.elastic.is_empty() {
             return None;
         }
@@ -605,7 +608,7 @@ impl Plan<'_> {
             sizes.insert(h.id, fits);
             if fits < size {
                 let ask = fits.saturating_sub(RESIZE_MARGIN_MIB).max(min);
-                changes.push((h.id, ask));
+                changes.push((h.id, ask, fits));
             }
         }
         Some((changes, gpus))
@@ -634,6 +637,7 @@ impl Plan<'_> {
                 out.resize.push(Resize {
                     holder: id,
                     vram_mib: full,
+                    limit_mib: full,
                     waiter: None,
                 });
                 // Spoken for, so that a second one does not count it too.
@@ -909,6 +913,9 @@ mod tests {
         let d = run(&llm(true), &job(8_000), elastic(Some(16_000 - 256)));
         assert!(d.resize.is_empty() && d.preempt.is_empty() && d.grants.is_empty());
         assert_eq!(d.blocked[0].1, "waiting for others to make room");
+        // Needs the floor and a bit less: asks for the floor, accepts no more.
+        let d = run(&llm(true), &job(17_900), elastic(None));
+        assert_eq!((resizes(&d)[0].1, d.resize[0].limit_mib), (6_000, 6_100));
         // Too big even at the smallest size: stop.
         let d = run(&llm(true), &job(20_000), elastic(None));
         assert_eq!((d.resize.len(), d.preempt), (0, vec![(100, 1)]));

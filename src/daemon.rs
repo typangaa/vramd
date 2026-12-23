@@ -160,6 +160,7 @@ impl Daemon {
                     .and_then(|t| t.parse().ok()),
                 resizing: None,
                 rigid: false,
+                fails: 0,
             })
             .collect();
         let mut inner = Inner {
@@ -462,7 +463,7 @@ impl Daemon {
                 yields_to_lower: !kept
                     && state == Svc::Running
                     && s.handle.idle_for() >= Duration::from_secs(s.cfg.idle_yield_s),
-                leaving: matches!(state, Svc::Draining | Svc::Stopping) && s.resizing.is_none(),
+                leaving: matches!(state, Svc::Draining | Svc::Stopping),
                 user: u32::MAX,
                 array: None,
                 ends_s: None,
@@ -598,7 +599,7 @@ impl Daemon {
 
         for r in &decision.resize {
             if let Some(i) = server_of(r.holder) {
-                self.begin_resize(i, &mut inner.servers[i], r.vram_mib, r.waiter);
+                self.begin_resize(i, &mut inner.servers[i], r.vram_mib, r.limit_mib, r.waiter);
             }
         }
 

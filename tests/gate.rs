@@ -45,6 +45,7 @@ async fn gate(backend: String, state: State, max_hold: Duration) -> (String, Arc
         backend,
         h,
         "/health".into(),
+        vec!["/v1/vram".into()],
         max_hold,
         Duration::from_secs(1),
     ));

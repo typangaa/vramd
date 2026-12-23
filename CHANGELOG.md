@@ -53,6 +53,13 @@
 - A reboot no longer marks `--requeue` jobs as failed, and jobs still queued are
   not started (and failed) while the machine goes down.
 - History keeps the jobs that ended last, not those with the highest ids.
+- Elastic servers: a shrink that lands above what the job needs stops the
+  server instead of looping; a resize waits for requests to finish within
+  `max_hold_s` (growing back only when none are in flight); `status` and the
+  health check say `resizing`; a server that restarts at full size beside a job
+  and cannot be shrunk again is stopped; a restart not caused by vramd forgets
+  the shrink; failing restores back off; the gate refuses the hook paths;
+  unknown keys in a hook are an error.
 
 ## 1.0.0
 

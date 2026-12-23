@@ -429,6 +429,11 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             cfg.backend,
             handle,
             cfg.health_path,
+            [&cfg.resize, &cfg.restore]
+                .into_iter()
+                .flatten()
+                .filter_map(|h| h.path_prefix())
+                .collect(),
             Duration::from_secs(cfg.max_hold_s),
             Duration::from_secs(cfg.response_timeout_s),
         ));
