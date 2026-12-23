@@ -18,7 +18,7 @@ Linux with a systemd user manager, and `nvidia-smi` for GPUs. NVIDIA only.
 ## Install
 
 ```sh
-cargo install --git https://github.com/typangaa/vramd --locked
+cargo install --git https://github.com/typangaa/vramd --locked --root ~/.local
 # optional: run it as a service
 cp packaging/vramd.service ~/.config/systemd/user/
 systemctl --user enable --now vramd
@@ -47,6 +47,19 @@ vramd cancel 12
 | `--requeue` | `submit`: queue again after preemption | off |
 
 Jobs get `CUDA_VISIBLE_DEVICES`, `VRAMD_GPUS` and `VRAMD_JOB_ID`.
+
+## For agents
+
+[`skills/vramd/SKILL.md`](skills/vramd/SKILL.md) tells a coding agent when to
+go through vramd, which command to use and how to check the result. For Claude
+Code, from a clone of this repository:
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r skills/vramd ~/.claude/skills/
+```
+
+Other agents: point them at that file from `AGENTS.md`.
 
 ## LLM servers
 
