@@ -1171,7 +1171,7 @@ echo $! > "$dir/$unit.pid"
 const SYSTEMCTL: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
 case $2 in
-  start) rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
+  start) [ -e "$dir/stopped" ] || exit 0; rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
   stop) touch "$dir/stopped"; echo stop >> "$dir/control.log"; cp "$dir/../down.json" "$dir/../probe.json" ;;
   show)
     [ -e "$dir/broken" ] && exit 1
@@ -1236,6 +1236,9 @@ impl Llm {
                     self.report(free.map_or(FULL, |f| (24000 - f).min(FULL)));
                 }
             }
+        }
+        if request.starts_with("GET /health") && self.dir.lock().unwrap().join("sick").exists() {
+            return "503 Service Unavailable";
         }
         if request.starts_with("GET /slow") {
             std::thread::sleep(Duration::from_secs(3));
@@ -1970,4 +1973,22 @@ fn an_old_snapshot_does_not_repeat_a_resize() {
         });
         pause(300);
     }
+}
+
+#[test]
+fn a_shrunk_server_sick_at_a_daemon_restart_still_grows_back() {
+    let (mut d, _llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 4);
+    d.job_state(id, "running");
+    std::fs::write(d.path("sick"), "").unwrap();
+    d.restart("-KILL");
+    d.until("waiting for health", |s| {
+        s["services"][0]["state"] == "starting"
+    });
+    std::fs::remove_file(d.path("sick")).unwrap();
+    d.job_state(id, "done");
+    d.until("grown", |_| {
+        let real = std::fs::read_to_string(d.path("probe.json")).unwrap();
+        real.contains(&format!("\"used_mib\":{FULL},"))
+    });
 }
