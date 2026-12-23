@@ -13,8 +13,13 @@ units="vramd-helper.service vramd.service"
 if command -v deb-systemd-helper >/dev/null 2>&1; then
     for unit in $units; do
         deb-systemd-helper unmask "$unit" >/dev/null || true
-        # Only on the first install, so a unit the admin disabled stays so.
-        deb-systemd-helper --quiet was-enabled "$unit" || deb-systemd-helper enable "$unit" >/dev/null || true
+        # debhelper's rule: enabled on the first install; a unit the admin
+        # disabled stays so.
+        if deb-systemd-helper --quiet was-enabled "$unit"; then
+            deb-systemd-helper enable "$unit" >/dev/null || true
+        else
+            deb-systemd-helper update-state "$unit" >/dev/null || true
+        fi
     done
 elif [ -d /run/systemd/system ] && [ -z "$2" ]; then
     systemctl enable $units || true
