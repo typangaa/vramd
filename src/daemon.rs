@@ -172,6 +172,7 @@ impl Daemon {
                         .ok()
                         .and_then(|t| t.parse().ok()),
                     resizing: None,
+                    resized_at: None,
                     rigid: false,
                     fails: 0,
                 }
@@ -321,6 +322,7 @@ impl Daemon {
     }
 
     pub async fn tick(self: &Arc<Self>) {
+        let probed_at = Instant::now();
         let probed = probe::snapshot().await;
         let units: Vec<String> = {
             let inner = self.lock();
@@ -381,8 +383,12 @@ impl Daemon {
         self.reap(&mut inner, &usage, rebooting);
         self.refuse_impossible(&mut inner);
         self.drain(&mut inner);
+        // A server resized since the probe is not as measured: the kick it sent
+        // brings a tick that knows.
+        let stale = |s: &Server| s.resized_at.is_some_and(|t| t >= probed_at);
+        let stale = inner.servers.iter().any(stale);
         // Nothing starts unless what has happened so far is on disk.
-        if inner.sync() && self.note_boot(&mut inner) && !degraded {
+        if inner.sync() && self.note_boot(&mut inner) && !degraded && !stale {
             self.release_ready(&mut inner);
             self.schedule(&mut inner, &usage);
             inner.sync();

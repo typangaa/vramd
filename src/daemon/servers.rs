@@ -25,6 +25,8 @@ pub(super) struct Server {
     pub shrunk: Option<u64>,
     /// The size a resize under way is heading for; `vram` restores.
     pub resizing: Option<u64>,
+    /// When the last resize ended: an older snapshot no longer holds.
+    pub resized_at: Option<Instant>,
     /// A shrink failed: stop it instead until it has been restarted.
     pub rigid: bool,
     /// Resizes that failed or found it busy, in a row.
@@ -234,6 +236,7 @@ impl Daemon {
         let mut inner = self.lock();
         let s = &mut inner.servers[index];
         (s.busy, s.resizing) = (false, None);
+        s.resized_at = Some(Instant::now());
         match done {
             Ok(_) if full => {
                 self.forget_shrink(s);

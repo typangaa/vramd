@@ -1951,3 +1951,23 @@ async fn system_mode_does_not_call_an_unlisted_service_dead() {
     let usage = runner.usage(&["llm.service".into()]).await.unwrap();
     assert!(!usage.contains_key("llm.service"));
 }
+
+#[test]
+fn an_old_snapshot_does_not_repeat_a_resize() {
+    let (d, llm, _listen) = elastic(Mood::Works);
+    // A slow `show`, so that resizes end between a tick's probe and its lock.
+    let ctl = SYSTEMCTL.replace("  show)\n", "  show)\n    sleep 0.4\n");
+    std::fs::write(d.path("bin/systemctl"), ctl).unwrap();
+    for _ in 0..3 {
+        let before = llm.resizes.load(SeqCst);
+        let id = job_beside(&d, 1);
+        d.until("running", |s| job(s, id)["state"] != "queued");
+        assert_eq!(llm.resizes.load(SeqCst) - before, 1);
+        d.until("grown", |s| {
+            job(s, id)["state"] == "done"
+                && size(s) == FULL
+                && s["services"][0]["state"] == "running"
+        });
+        pause(300);
+    }
+}
