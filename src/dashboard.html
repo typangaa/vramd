@@ -1,0 +1,36 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>vramd dashboard</title><link rel="icon" href="data:,">
+<style>
+:root{--bg:#fff;--fg:#111;--card:#f4f4f5;--bar:#d4d4d8;--fill:#2563eb;--warn:#b91c1c;--muted:#666}
+@media(prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--card:#1e1e22;--bar:#333;--fill:#3b82f6;--warn:#ef4444;--muted:#999}}
+body{background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,sans-serif;margin:1rem}
+h2{margin:.5rem 0}.card{background:var(--card);border-radius:8px;padding:.6rem .8rem;margin-bottom:.6rem}
+.bar{background:var(--bar);border-radius:4px;height:1.1em;overflow:hidden;margin:.3em 0}.fill{background:var(--fill);height:100%}
+.muted{color:var(--muted);font-size:.85em}strong+span{margin-left:.6rem}table{border-collapse:collapse;width:100%}td,th{padding:.2rem .5rem;border-bottom:1px solid var(--bar);text-align:left;font-size:.9em}
+#err{display:none;background:var(--warn);color:#fff;padding:.6rem;border-radius:8px;margin-bottom:.6rem;white-space:pre-wrap}
+</style></head><body>
+<div id="err"></div><h1>vramd</h1><div id="root">loading…</div>
+<script>
+"use strict";
+const $=(t,p)=>{const e=document.createElement(t);if(p)for(const k in p)e[k]=p[k];return e};
+function bar(frac){const o=$("div",{className:"bar"}),f=$("div",{className:"fill"});f.style.width=Math.min(100,Math.max(0,frac*100))+"%";o.append(f);return o}
+function table(cols,rows){const t=$("table"),h=$("tr");cols.forEach(c=>h.append($("th").appendChild(document.createTextNode(c)).parentNode));t.append(h);
+ rows.forEach(r=>{const tr=$("tr");r.forEach(v=>tr.append($("td").appendChild(document.createTextNode(String(v))).parentNode));t.append(tr)});return t}
+function render(s){const root=document.getElementById("root"),err=document.getElementById("err");
+ err.textContent=s.error||"";err.style.display=s.error?"block":"none";root.replaceChildren();
+ for(const g of s.gpus){const c=$("div",{className:"card"}),used=g.total_mib?1-g.free_mib/g.total_mib:0;
+  c.append($("strong").appendChild(document.createTextNode(`GPU ${g.index} — ${g.name||g.uuid}`)).parentNode,
+   $("span",{className:"muted",textContent:`${(g.total_mib-g.free_mib)}/${g.total_mib} MiB · ${g.util_pct}% util`}),bar(used));
+  const items=s.jobs.filter(j=>j.gpus.includes(g.index)&&["queued","running"].includes(j.state))
+   .map(j=>"job "+j.id+" "+j.name).concat(s.services.filter(v=>v.gpus.includes(g.index)).map(v=>"svc "+v.name));
+  if(items.length)c.append($("div",{className:"muted",textContent:items.join(", ")}));root.append(c)}
+ const ram=$("div",{className:"card"}),ru=s.ram_total_mib?1-s.ram_available_mib/s.ram_total_mib:0;
+ ram.append($("strong").appendChild(document.createTextNode(`RAM ${s.ram_available_mib}/${s.ram_total_mib} MiB`)).parentNode,bar(ru));
+ const cpu=$("div",{className:"card"});cpu.append($("strong").appendChild(document.createTextNode(`CPUs reserved ${s.cpus_reserved}/${s.cpus}`)).parentNode,bar(s.cpus?s.cpus_reserved/s.cpus:0));root.append(ram,cpu);
+ root.append(Object.assign($("h2"),{textContent:"Services"}),table(["name","state","gpus","vram MiB","in-flight","waiting","listen"],s.services.map(v=>[v.name,v.state,v.gpus.join(","),v.vram_mib,v.in_flight,v.waiting,v.listen])));
+ root.append(Object.assign($("h2"),{textContent:"Jobs"}),table(["id","name","kind","class","state","gpus","resources","detail","age"],s.jobs.map(j=>[j.id,j.name,j.kind,j.class,j.state,j.gpus.join(","),`${j.vram_mib} MiB, ${j.ram_mib} MiB, ${j.cpus} CPU`,j.detail,j.age_s+"s"])));
+ if(!root.childNodes.length)root.append($("span",{className:"muted",textContent:"no data"}))}
+async function tick(){try{const r=await fetch("/v1/status");render(await r.json())}catch(e){const b=document.getElementById("err");b.textContent="fetch failed: "+e.message;b.style.display="block"}}
+tick();setInterval(tick,2000);
+</script></body></html>

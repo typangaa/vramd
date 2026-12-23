@@ -1,1 +1,305 @@
-fn main() {}
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use vramd::config::{parse_mib, Config};
+use vramd::model::{Class, GpuSelect, Request};
+use vramd::proto::{Ask, Kind};
+use vramd::status::Status;
+use vramd::{api, client, daemon::Daemon, paths};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Control socket.
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the scheduler.
+    Daemon {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Wait for resources, then run a command here.
+    Run {
+        #[command(flatten)]
+        job: JobArgs,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Queue a command for the daemon to run.
+    Submit {
+        #[command(flatten)]
+        job: JobArgs,
+        /// Queue it again if it is preempted.
+        #[arg(long)]
+        requeue: bool,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Keep cards to yourself, while a command runs or until Ctrl-C.
+    Hold {
+        /// Card indices, e.g. 1 or 0,1.
+        #[arg(long, value_delimiter = ',')]
+        gpu: Vec<u32>,
+        #[arg(long)]
+        cpus: Option<u32>,
+        #[arg(long)]
+        ram: Option<String>,
+        #[arg(last = true)]
+        cmd: Vec<String>,
+    },
+    /// What is running and what is waiting.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop a job.
+    Cancel { id: u64 },
+    /// Print the output of a submitted job.
+    Logs {
+        id: u64,
+        #[arg(short, long)]
+        follow: bool,
+    },
+    /// Check the configuration file.
+    CheckConfig {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ClassArg {
+    Interactive,
+    Batch,
+}
+
+#[derive(Args)]
+struct JobArgs {
+    /// VRAM per card, e.g. 8G. Without it the job gets whole cards.
+    #[arg(long)]
+    vram: Option<String>,
+    /// Use exactly these cards.
+    #[arg(long, value_delimiter = ',', conflicts_with_all = ["gpus", "no_gpu"])]
+    gpu: Vec<u32>,
+    /// Use this many cards.
+    #[arg(long, conflicts_with = "no_gpu")]
+    gpus: Option<u32>,
+    /// CPU and RAM only.
+    #[arg(long)]
+    no_gpu: bool,
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// RAM limit, e.g. 32G.
+    #[arg(long)]
+    ram: Option<String>,
+    #[arg(long, default_value = "batch")]
+    class: ClassArg,
+    /// Higher goes first within a class.
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    priority: i32,
+    #[arg(long)]
+    name: Option<String>,
+    /// May be stopped when a more important request needs the room.
+    #[arg(long)]
+    preemptible: bool,
+}
+
+impl JobArgs {
+    fn ask(self, kind: Kind, cmd: Vec<String>, requeue: bool) -> Result<Ask> {
+        let defaults = Config::load(&paths::config())?.defaults;
+        let gpus = if self.no_gpu {
+            GpuSelect::None
+        } else if !self.gpu.is_empty() {
+            GpuSelect::Pinned(self.gpu)
+        } else {
+            GpuSelect::Any(self.gpus.unwrap_or(1))
+        };
+        let name = self.name.unwrap_or_else(|| {
+            let first = cmd.first().map(String::as_str).unwrap_or("job");
+            first.rsplit('/').next().unwrap_or(first).to_string()
+        });
+        let vram_mib = self.vram.as_deref().map(parse_mib).transpose()?;
+        let ram_mib = self.ram.as_deref().map(parse_mib).transpose()?;
+        Ok(Ask {
+            kind,
+            name,
+            class: match self.class {
+                ClassArg::Interactive => Class::Interactive,
+                ClassArg::Batch => Class::Batch,
+            },
+            priority: self.priority,
+            request: Request {
+                exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
+                gpus,
+                vram_mib: vram_mib.unwrap_or(0),
+                ram_mib: ram_mib.unwrap_or(defaults.ram),
+                cpus: self.cpus.unwrap_or(defaults.cpus),
+            },
+            preemptible: self.preemptible || requeue,
+            requeue,
+            cmd,
+            cwd: String::new(),
+            env: Vec::new(),
+        })
+    }
+}
+
+fn gib(mib: u64) -> String {
+    format!("{:.1}G", mib as f64 / 1024.0)
+}
+
+fn print_status(s: &Status) {
+    if let Some(e) = &s.error {
+        println!("ERROR: {e}");
+    }
+    for g in &s.gpus {
+        println!(
+            "gpu{}  {} free of {}  {}%  {}",
+            g.index,
+            gib(g.free_mib),
+            gib(g.total_mib),
+            g.util_pct,
+            g.name
+        );
+    }
+    println!(
+        "ram   {} free of {}   cpus {} reserved of {}",
+        gib(s.ram_available_mib),
+        gib(s.ram_total_mib),
+        s.cpus_reserved,
+        s.cpus
+    );
+    for v in &s.services {
+        println!(
+            "service {}  {}  cards {:?}  {} in flight, {} waiting  {}",
+            v.name, v.state, v.gpus, v.in_flight, v.waiting, v.detail
+        );
+    }
+    for j in &s.jobs {
+        println!(
+            "{:>4}  {:<8} {:<6} {:<11} cards {:?}  {}  {}",
+            j.id, j.state, j.kind, j.class, j.gpus, j.name, j.detail
+        );
+    }
+}
+
+async fn follow(socket: &std::path::Path, id: u64, follow: bool) -> Result<()> {
+    use std::io::{Read, Seek, Write};
+    let mut position = 0;
+    loop {
+        let status: Status = client::json(socket, "GET", "/v1/status", Vec::new()).await?;
+        let job = status
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .context("no such job")?;
+        let path = job.log.as_ref().context("only submitted jobs have logs")?;
+        let ended = matches!(job.state.as_str(), "done" | "failed");
+        if let Ok(mut file) = std::fs::File::open(path) {
+            file.seek(std::io::SeekFrom::Start(position))?;
+            let mut chunk = Vec::new();
+            position += file.read_to_end(&mut chunk)? as u64;
+            std::io::stdout().write_all(&chunk)?;
+            std::io::stdout().flush()?;
+        }
+        if !follow || ended {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+}
+
+async fn dispatch(cli: Cli) -> Result<i32> {
+    let socket = cli.socket.unwrap_or_else(paths::socket);
+    match cli.command {
+        Cmd::Daemon { config } => {
+            let config = Config::load(&config.unwrap_or_else(paths::config))?;
+            let daemon = Daemon::new(config, paths::state_dir())?;
+            api::serve(daemon, &socket).await?;
+        }
+        Cmd::Run { job, cmd } => {
+            return client::lease(&socket, job.ask(Kind::Run, cmd, false)?).await;
+        }
+        Cmd::Submit { job, requeue, cmd } => {
+            let mut ask = job.ask(Kind::Submit, cmd, requeue)?;
+            ask.cwd = std::env::current_dir()?.display().to_string();
+            ask.env = std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                .filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .collect();
+            let body = serde_json::to_vec(&ask)?;
+            let reply: serde_json::Value = client::json(&socket, "POST", "/v1/jobs", body).await?;
+            println!("{}", reply["id"]);
+        }
+        Cmd::Hold {
+            gpu,
+            cpus,
+            ram,
+            cmd,
+        } => {
+            if gpu.is_empty() {
+                bail!("say which card: --gpu 1");
+            }
+            let ask = Ask {
+                kind: Kind::Hold,
+                name: cmd.first().map_or_else(
+                    || "hold".into(),
+                    |c| c.rsplit('/').next().unwrap_or(c).to_string(),
+                ),
+                class: Class::Interactive,
+                priority: 0,
+                request: Request {
+                    gpus: GpuSelect::Pinned(gpu),
+                    vram_mib: 0,
+                    ram_mib: ram.as_deref().map(parse_mib).transpose()?.unwrap_or(0),
+                    cpus: cpus.unwrap_or(0),
+                    exclusive: true,
+                },
+                preemptible: false,
+                requeue: false,
+                cmd,
+                cwd: String::new(),
+                env: Vec::new(),
+            };
+            return client::lease(&socket, ask).await;
+        }
+        Cmd::Status { json } => {
+            let s: Status = client::json(&socket, "GET", "/v1/status", Vec::new()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&s)?);
+            } else {
+                print_status(&s);
+            }
+        }
+        Cmd::Cancel { id } => {
+            client::call(&socket, "DELETE", &format!("/v1/jobs/{id}"), Vec::new()).await?;
+        }
+        Cmd::Logs { id, follow: f } => follow(&socket, id, f).await?,
+        Cmd::CheckConfig { config } => {
+            let path = config.unwrap_or_else(paths::config);
+            let c = Config::load(&path)?;
+            println!("{}: ok, {} service(s)", path.display(), c.services.len());
+        }
+    }
+    Ok(0)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match dispatch(Cli::parse()).await {
+        Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+        Err(e) => {
+            eprintln!("vramd: {e:#}");
+            ExitCode::from(2)
+        }
+    }
+}

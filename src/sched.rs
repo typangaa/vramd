@@ -31,6 +31,9 @@ pub struct Headroom {
     pub vram_mib: u64,
     pub ram_mib: u64,
     pub cpus: u32,
+    /// Memory a card may already use and still count as free for a whole-card
+    /// request (desktop, compositor).
+    pub idle_mib: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -57,13 +60,15 @@ pub struct Waiter {
     pub priority: i32,
     pub seq: u64,
     pub req: Request,
+    /// May ask holders to leave. A server nobody is asking for may not.
+    pub may_preempt: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub grants: Vec<(u64, Vec<u32>)>,
-    /// Holders to ask to leave.
-    pub preempt: Vec<u64>,
+    /// Holders to ask to leave, each with the waiter it makes room for.
+    pub preempt: Vec<(u64, u64)>,
     /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
 }
@@ -90,7 +95,7 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
             continue;
         }
         // Holders that are leaving still occupy their resources.
-        if let Some(gpus) = place(host, room, &held, &claims, &w.req) {
+        if let Some(gpus) = place(host, room, &held, &claims, w) {
             held.push(granted(w, &gpus));
             out.grants.push((w.id, gpus));
             continue;
@@ -101,7 +106,7 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
                 for h in held.iter_mut().filter(|h| ids.contains(&h.id)) {
                     if !h.leaving {
                         h.leaving = true;
-                        out.preempt.push(h.id);
+                        out.preempt.push((h.id, w.id));
                     }
                 }
                 ("waiting for others to make room".to_string(), gpus)
@@ -179,10 +184,14 @@ fn cpus_available(host: &Host, room: &Headroom, held: &[Holder]) -> u32 {
     host.cpus.saturating_sub(room.cpus + used)
 }
 
-fn card_usable(gpu: &Gpu, room: &Headroom, held: &[Holder], req: &Request) -> bool {
+fn card_usable(gpu: &Gpu, room: &Headroom, held: &[Holder], w: &Waiter) -> bool {
+    let req = &w.req;
     let mut on_card = held.iter().filter(|h| h.gpus.contains(&gpu.index));
     if req.exclusive {
-        return on_card.next().is_none();
+        // A person may claim a card their own programs are already on. Anyone
+        // else needs it to be really empty, whoever is using it.
+        let empty = gpu.total_mib.saturating_sub(gpu.free_mib) <= room.idle_mib;
+        return on_card.next().is_none() && (w.class == Class::Interactive || empty);
     }
     !on_card.any(|h| h.req.exclusive) && vram_available(gpu, room, held) >= req.vram_mib
 }
@@ -193,8 +202,9 @@ fn place(
     room: &Headroom,
     held: &[Holder],
     claims: &Claims,
-    req: &Request,
+    w: &Waiter,
 ) -> Option<Vec<u32>> {
+    let req = &w.req;
     // A request for nothing must not be refused because the host is already over.
     if req.ram_mib > 0 && req.ram_mib + claims.ram_mib > ram_available(host, room, held) {
         return None;
@@ -202,7 +212,7 @@ fn place(
     if req.cpus > 0 && req.cpus + claims.cpus > cpus_available(host, room, held) {
         return None;
     }
-    let usable = |g: &&Gpu| !claims.gpus.contains(&g.index) && card_usable(g, room, held, req);
+    let usable = |g: &&Gpu| !claims.gpus.contains(&g.index) && card_usable(g, room, held, w);
     match &req.gpus {
         GpuSelect::None => Some(Vec::new()),
         GpuSelect::Pinned(ids) => ids
@@ -211,7 +221,11 @@ fn place(
             .then(|| ids.clone()),
         GpuSelect::Any(n) => {
             let mut fit: Vec<&Gpu> = host.gpus.iter().filter(usable).collect();
-            fit.sort_by_key(|g| (vram_available(g, room, held), g.index));
+            if req.exclusive {
+                fit.sort_by_key(|g| (std::cmp::Reverse(g.free_mib), g.index));
+            } else {
+                fit.sort_by_key(|g| (vram_available(g, room, held), g.index));
+            }
             (fit.len() >= *n as usize).then(|| {
                 let mut ids: Vec<u32> = fit.iter().take(*n as usize).map(|g| g.index).collect();
                 ids.sort_unstable();
@@ -222,7 +236,12 @@ fn place(
 }
 
 fn may_evict(h: &Holder, w: &Waiter) -> bool {
-    if w.class < h.class {
+    if !w.may_preempt {
+        false
+    } else if w.class == Class::Service {
+        // Servers only take over from idle servers, never from jobs.
+        h.class == Class::Service && h.yields_to_lower
+    } else if w.class < h.class {
         h.yields_to_higher
     } else if w.class > h.class {
         h.yields_to_lower
@@ -266,7 +285,7 @@ fn victims(
 
     let try_without = |gone: &BTreeSet<u64>| {
         let (host, rest) = without(host, held, gone);
-        place(&host, room, &rest, claims, &w.req)
+        place(&host, room, &rest, claims, w)
     };
     let mut gone = BTreeSet::new();
     let mut found = None;
@@ -363,6 +382,7 @@ mod tests {
             priority: 0,
             seq: id,
             req,
+            may_preempt: true,
         }
     }
 
@@ -408,7 +428,7 @@ mod tests {
             Class::Batch,
             req(GpuSelect::Pinned(vec![0]), 8_000),
         )];
-        assert_eq!(run(&with_llm(), &[llm(true)], &w).preempt, vec![100]);
+        assert_eq!(run(&with_llm(), &[llm(true)], &w).preempt, vec![(100, 1)]);
         let busy = run(&with_llm(), &[llm(false)], &w);
         assert!(busy.preempt.is_empty() && busy.grants.is_empty());
     }
@@ -422,7 +442,7 @@ mod tests {
             &[llm(false)],
             &[waiter(1, Class::Interactive, r)],
         );
-        assert_eq!(d.preempt, vec![100]);
+        assert_eq!(d.preempt, vec![(100, 1)]);
         assert!(d.grants.is_empty(), "not granted until the server has left");
     }
 
@@ -493,6 +513,49 @@ mod tests {
             ],
         );
         assert_eq!(d.grants.len(), 1);
+    }
+
+    #[test]
+    fn whole_card_requests_avoid_cards_others_are_using() {
+        let mut h = host();
+        h.gpus[0].free_mib = 500;
+        let mut r = req(GpuSelect::Any(1), 0);
+        r.exclusive = true;
+        let d = run(&h, &[], &[waiter(1, Class::Batch, r.clone())]);
+        assert_eq!(d.grants, vec![(1, vec![1])]);
+        r.gpus = GpuSelect::Pinned(vec![0]);
+        assert!(run(&h, &[], &[waiter(1, Class::Batch, r.clone())])
+            .grants
+            .is_empty());
+        assert_eq!(
+            run(&h, &[], &[waiter(1, Class::Interactive, r)])
+                .grants
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_server_never_evicts_a_job_but_takes_over_from_an_idle_server() {
+        let mut job = llm(true);
+        job.class = Class::Batch;
+        job.yields_to_lower = false;
+        let want = req(GpuSelect::Pinned(vec![0]), 20_000);
+        let w = waiter(1, Class::Service, want.clone());
+        assert!(run(&with_llm(), &[job], std::slice::from_ref(&w))
+            .preempt
+            .is_empty());
+        assert_eq!(
+            run(&with_llm(), &[llm(true)], std::slice::from_ref(&w)).preempt,
+            vec![(100, 1)]
+        );
+        let unwanted = Waiter {
+            may_preempt: false,
+            ..w
+        };
+        assert!(run(&with_llm(), &[llm(true)], &[unwanted])
+            .preempt
+            .is_empty());
     }
 
     #[test]

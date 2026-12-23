@@ -1,0 +1,338 @@
+//! Running jobs and servers. With systemd (the default) every job is a transient
+//! user unit with cgroup limits and survives a daemon restart. `Direct` uses
+//! plain process groups without limits, for machines without a user manager.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use crate::config::Control;
+use crate::model::Class;
+
+/// Runs the command and records its exit status where a restarted daemon finds it.
+const WRAPPER: &str =
+    r#"trap : TERM INT; out=$1; shift; "$@"; code=$?; echo $code > "$out"; exit $code"#;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Limits {
+    pub cpus: u32,
+    pub ram_mib: u64,
+    /// Cores to pin to; empty means any.
+    pub cpu_list: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Usage {
+    pub alive: bool,
+    pub ram_mib: u64,
+}
+
+pub fn oom_score(class: Class) -> i32 {
+    match class {
+        Class::Interactive => 0,
+        Class::Service => 200,
+        Class::Batch => 500,
+    }
+}
+
+fn cpu_weight(class: Class) -> u32 {
+    match class {
+        Class::Interactive => 1000,
+        Class::Service => 500,
+        Class::Batch => 100,
+    }
+}
+
+/// `-p` arguments that enforce the limits on a unit or scope.
+pub fn properties(limits: &Limits, class: Class) -> Vec<String> {
+    let mut p = vec![format!("CPUWeight={}", cpu_weight(class))];
+    if limits.cpus > 0 {
+        p.push(format!("CPUQuota={}%", limits.cpus * 100));
+    }
+    if limits.ram_mib > 0 {
+        p.push(format!("MemoryMax={}M", limits.ram_mib));
+        p.push("MemorySwapMax=0".into());
+    }
+    p.into_iter().flat_map(|v| ["-p".to_string(), v]).collect()
+}
+
+/// The command, pinned to its cores if it has any.
+pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
+    if limits.cpu_list.is_empty() {
+        return cmd.to_vec();
+    }
+    let list: Vec<String> = limits.cpu_list.iter().map(u32::to_string).collect();
+    let mut out = vec!["taskset".into(), "-c".into(), list.join(","), "--".into()];
+    out.extend_from_slice(cmd);
+    out
+}
+
+pub struct JobSpec<'a> {
+    pub unit: &'a str,
+    pub cmd: &'a [String],
+    pub cwd: &'a str,
+    pub env: &'a [(String, String)],
+    pub log: &'a Path,
+    pub exit_file: &'a Path,
+    pub limits: &'a Limits,
+    pub class: Class,
+    pub grace: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub enum Runner {
+    Systemd,
+    /// Holds the directory for pid files.
+    Direct(PathBuf),
+}
+
+impl Runner {
+    pub fn detect(state_dir: &Path) -> Self {
+        if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() {
+            Runner::Direct(state_dir.to_path_buf())
+        } else {
+            Runner::Systemd
+        }
+    }
+
+    pub async fn spawn(&self, job: &JobSpec<'_>) -> Result<()> {
+        let _ = std::fs::remove_file(job.exit_file);
+        let mut argv: Vec<String> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            WRAPPER.into(),
+            "vramd".into(),
+            job.exit_file.display().to_string(),
+        ];
+        argv.extend(pinned(job.limits, job.cmd));
+        match self {
+            Runner::Systemd => {
+                let log = job.log.display();
+                let mut c = Command::new("systemd-run");
+                c.args(["--user", "--quiet", "--collect"])
+                    .arg(format!("--unit={}", job.unit))
+                    .arg(format!("--working-directory={}", job.cwd))
+                    .args(["-p", &format!("StandardOutput=append:{log}")])
+                    .args(["-p", &format!("StandardError=append:{log}")])
+                    .args(["-p", &format!("TimeoutStopSec={}", job.grace.as_secs())])
+                    .args(["-p", &format!("OOMScoreAdjust={}", oom_score(job.class))])
+                    .args(properties(job.limits, job.class));
+                for (k, v) in job.env {
+                    // Passing only the name keeps values out of the process list.
+                    c.arg(format!("--setenv={k}")).env(k, v);
+                }
+                c.arg("--").args(argv.iter().map(|a| a.replace('$', "$$")));
+                run(c).await
+            }
+            Runner::Direct(dir) => {
+                let log = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(job.log)?;
+                let mut child = Command::new(&argv[0])
+                    .args(&argv[1..])
+                    .current_dir(job.cwd)
+                    .envs(job.env.iter().cloned())
+                    .stdin(Stdio::null())
+                    .stdout(log.try_clone()?)
+                    .stderr(log)
+                    .process_group(0)
+                    .spawn()
+                    .context("start job")?;
+                let pid = child.id().context("job already gone")?;
+                std::fs::write(dir.join(format!("{}.pid", job.unit)), pid.to_string())?;
+                tokio::spawn(async move { child.wait().await });
+                Ok(())
+            }
+        }
+    }
+
+    /// State and memory use of several units at once.
+    pub async fn usage(&self, units: &[String]) -> Result<HashMap<String, Usage>> {
+        if units.is_empty() {
+            return Ok(HashMap::new());
+        }
+        match self {
+            Runner::Systemd => {
+                let mut c = Command::new("systemctl");
+                c.args([
+                    "--user",
+                    "show",
+                    "-p",
+                    "Id",
+                    "-p",
+                    "ActiveState",
+                    "-p",
+                    "ControlGroup",
+                ])
+                .args(units);
+                let out = c.output().await.context("systemctl show")?;
+                if !out.status.success() {
+                    bail!("systemctl: {}", String::from_utf8_lossy(&out.stderr).trim());
+                }
+                Ok(parse_show(&String::from_utf8_lossy(&out.stdout)))
+            }
+            Runner::Direct(dir) => Ok(units
+                .iter()
+                .map(|u| {
+                    let alive = pid_of(dir, u).is_some_and(|p| signal_group(p, 0));
+                    (u.clone(), Usage { alive, ram_mib: 0 })
+                })
+                .collect()),
+        }
+    }
+
+    /// SIGTERM, or SIGKILL when `force`.
+    pub async fn stop(&self, unit: &str, force: bool) -> Result<()> {
+        match self {
+            Runner::Systemd => {
+                let mut c = Command::new("systemctl");
+                let signal = if force { "SIGKILL" } else { "SIGTERM" };
+                c.args(["--user", "kill", "-s", signal, unit]);
+                run(c).await
+            }
+            Runner::Direct(dir) => {
+                if let Some(pid) = pid_of(dir, unit) {
+                    signal_group(pid, if force { libc::SIGKILL } else { libc::SIGTERM });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn service(&self, control: &Control, start: bool) -> Result<()> {
+        let c = match control {
+            Control::Systemd(unit) => {
+                let mut c = Command::new("systemctl");
+                c.args(["--user", if start { "start" } else { "stop" }, unit]);
+                c
+            }
+            Control::Command {
+                start: up,
+                stop: down,
+            } => {
+                let argv = if start { up } else { down };
+                let mut c = Command::new(&argv[0]);
+                c.args(&argv[1..]);
+                c
+            }
+        };
+        run_detached(c).await
+    }
+}
+
+fn pid_of(dir: &Path, unit: &str) -> Option<i32> {
+    let text = std::fs::read_to_string(dir.join(format!("{unit}.pid"))).ok()?;
+    text.trim().parse().ok().filter(|p| *p > 1)
+}
+
+fn signal_group(pid: i32, signal: i32) -> bool {
+    // SAFETY: kill() has no memory effects; pid > 1 is checked by the caller.
+    unsafe { libc::kill(-pid, signal) == 0 }
+}
+
+fn parse_show(text: &str) -> HashMap<String, Usage> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key));
+            let state = get("ActiveState=")?;
+            let usage = Usage {
+                alive: matches!(
+                    state,
+                    "active" | "activating" | "deactivating" | "reloading"
+                ),
+                ram_mib: get("ControlGroup=")
+                    .filter(|g| !g.is_empty())
+                    .and_then(|g| {
+                        std::fs::read_to_string(format!("/sys/fs/cgroup{g}/memory.stat")).ok()
+                    })
+                    .map_or(0, |t| resident_mib(&t)),
+            };
+            Some((get("Id=")?.to_string(), usage))
+        })
+        .collect()
+}
+
+/// Memory that `MemAvailable` no longer counts. Page cache is left out: the
+/// kernel can take it back, so counting it would hand the same RAM out twice.
+fn resident_mib(memory_stat: &str) -> u64 {
+    memory_stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| matches!(*k, "anon" | "shmem"))
+        .filter_map(|(_, v)| v.parse::<u64>().ok())
+        .sum::<u64>()
+        >> 20
+}
+
+/// For start and stop commands: no pipes, or a server left in the background
+/// would keep us waiting for as long as it lives.
+async fn run_detached(mut c: Command) -> Result<()> {
+    let status = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
+    if !status.success() {
+        bail!("{:?} failed: {status}", c.as_std().get_program());
+    }
+    Ok(())
+}
+
+async fn run(mut c: Command) -> Result<()> {
+    let out = c
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
+    if !out.status.success() {
+        bail!(
+            "{:?} failed: {}",
+            c.as_std().get_program(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_become_properties() {
+        let l = Limits {
+            cpus: 4,
+            ram_mib: 1024,
+            cpu_list: vec![2, 3],
+        };
+        let p = properties(&l, Class::Batch).join(" ");
+        assert!(
+            p.contains("CPUQuota=400%") && p.contains("MemoryMax=1024M"),
+            "{p}"
+        );
+        assert_eq!(pinned(&l, &["x".into()])[..3], ["taskset", "-c", "2,3"]);
+    }
+
+    #[test]
+    fn parses_systemctl_show() {
+        let m = parse_show(
+            "Id=a.service\nActiveState=active\nControlGroup=\n\nId=b.service\nActiveState=inactive\n",
+        );
+        assert!(m["a.service"].alive);
+        assert_eq!(
+            resident_mib("anon 2097152\nfile 9999999999\nshmem 1048576\n"),
+            3
+        );
+        assert!(!m["b.service"].alive);
+    }
+}
