@@ -1,14 +1,17 @@
 //! HTTP on two sockets: full control on a private unix socket, and a read-only
 //! dashboard on TCP.
 
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::{ConnectInfo, Connected};
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
@@ -17,22 +20,136 @@ use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
-use crate::daemon::Daemon;
+use crate::daemon::{Caller, Daemon, CHUNK};
+use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Event, Kind};
 use crate::store::Filter;
+
+/// Connections one user may have open at once, in system mode. An attached
+/// job holds one for as long as it lasts.
+const PER_USER: usize = 128;
 
 type App = State<Arc<Daemon>>;
 
 /// The process at the other end of the control socket.
-#[derive(Clone, Copy)]
-struct Client(Option<i32>);
+#[derive(Debug, Clone)]
+struct Client {
+    uid: u32,
+    gid: u32,
+    pid: Option<i32>,
+    groups: Vec<u32>,
+    /// Given back when the connection is over.
+    _slot: Arc<Slot>,
+}
 
-impl Connected<IncomingStream<'_, UnixListener>> for Client {
-    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
-        Client(stream.io().peer_cred().ok().and_then(|c| c.pid()))
+impl Connected<IncomingStream<'_, Capped>> for Client {
+    fn connect_info(stream: IncomingStream<'_, Capped>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+type Open = Arc<Mutex<HashMap<u32, usize>>>;
+
+#[derive(Debug)]
+struct Slot(Open, u32);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut open = self.0.lock().expect("connection counts");
+        if let Some(n) = open.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// The control socket, dropping what one user opens beyond `max`.
+struct Capped {
+    socket: UnixListener,
+    max: usize,
+    open: Open,
+}
+
+impl axum::serve::Listener for Capped {
+    type Io = UnixStream;
+    type Addr = Client;
+
+    async fn accept(&mut self) -> (UnixStream, Client) {
+        loop {
+            let stream = match self.socket.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    eprintln!("vramd: accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            // Kernel-supplied, so it cannot be claimed.
+            let Ok(cred) = stream.peer_cred() else {
+                continue;
+            };
+            let uid = cred.uid();
+            {
+                let mut open = self.open.lock().expect("connection counts");
+                let n = open.entry(uid).or_insert(0);
+                if *n >= self.max {
+                    continue;
+                }
+                *n += 1;
+            }
+            let client = Client {
+                uid,
+                gid: cred.gid(),
+                pid: cred.pid(),
+                groups: peer_groups(&stream),
+                _slot: Arc::new(Slot(self.open.clone(), uid)),
+            };
+            return (stream, client);
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Client> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Supplementary groups of the peer, as they were when it connected.
+fn peer_groups(stream: &UnixStream) -> Vec<u32> {
+    let mut groups = vec![0u32; 1024];
+    let mut len = std::mem::size_of_val(&groups[..]) as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes into the buffer.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERGROUPS,
+            groups.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    groups.truncate(match result {
+        0 => len as usize / std::mem::size_of::<u32>(),
+        _ => 0,
+    });
+    groups
+}
+
+/// Every handler on the control socket learns who is asking this way.
+impl FromRequestParts<Arc<Daemon>> for Caller {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, d: &Arc<Daemon>) -> Result<Self, StatusCode> {
+        let client = parts.extensions.get::<ConnectInfo<Client>>();
+        let ConnectInfo(c) = client.ok_or(StatusCode::FORBIDDEN)?;
+        // For tests, see `Daemon::caller`.
+        let fake = parts.headers.get("x-vramd-uid");
+        let fake = fake.and_then(|v| v.to_str().ok()?.parse().ok());
+        Ok(d.caller(c.uid, c.gid, c.pid, &c.groups, fake))
     }
 }
 
@@ -41,22 +158,22 @@ fn refuse(e: anyhow::Error) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-async fn status(State(d): App) -> Response {
-    Json(d.status()).into_response()
+async fn status(State(d): App, who: Caller) -> Response {
+    Json(d.status_for(&who)).into_response()
 }
 
-async fn submit(State(d): App, Json(ask): Json<Ask>) -> Response {
+async fn submit(State(d): App, who: Caller, Json(ask): Json<Ask>) -> Response {
     if ask.kind != Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/lease for attached jobs"));
     }
-    match d.submit(ask, None, None) {
+    match d.submit(&who, ask, None) {
         Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
         Err(e) => refuse(e),
     }
 }
 
-async fn cancel(State(d): App, UrlPath(id): UrlPath<u64>) -> Response {
-    match d.cancel(id) {
+async fn cancel(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    match d.cancel(&who, id) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
@@ -69,14 +186,14 @@ struct Page {
     limit: u32,
 }
 
-async fn history(State(d): App, Query(page): Query<Page>) -> Response {
+async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Response {
     let filter = Filter {
         uid: None,
         state: page.state,
         before: page.before,
         limit: page.limit.min(1000),
     };
-    match d.history(&filter) {
+    match d.history(&who, filter) {
         Ok(jobs) => Json(jobs).into_response(),
         Err(e) => refuse(e),
     }
@@ -87,8 +204,8 @@ struct Backup {
     path: std::path::PathBuf,
 }
 
-async fn backup(State(d): App, Json(to): Json<Backup>) -> Response {
-    match d.backup(&to.path) {
+async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response {
+    match d.backup(&who, &to.path) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
@@ -99,25 +216,81 @@ struct Exit {
     code: i32,
 }
 
-async fn exit(State(d): App, UrlPath(id): UrlPath<u64>, Json(e): Json<Exit>) -> Response {
-    match d.exited(id, e.code) {
+async fn exit(
+    State(d): App,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Json(e): Json<Exit>,
+) -> Response {
+    match d.exited(&who, id, e.code) {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
 }
 
 /// A stream of events; dropping it gives the lease back.
-async fn lease(
+#[derive(serde::Deserialize)]
+struct Follow {
+    #[serde(default)]
+    follow: bool,
+}
+
+/// A submitted job's output so far; with `follow`, until it ends.
+async fn log(
     State(d): App,
-    ConnectInfo(client): ConnectInfo<Client>,
-    Json(mut ask): Json<Ask>,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Query(q): Query<Follow>,
 ) -> Response {
+    let mut next = match d.log(&who, id, 0).await {
+        Ok(first) => Ok(first),
+        Err(e) => return refuse(e),
+    };
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    tokio::spawn(async move {
+        let mut offset = 0;
+        loop {
+            match next {
+                Ok((data, after, ended)) => {
+                    offset = after;
+                    let full = data.len() == CHUNK as usize;
+                    let empty = data.is_empty();
+                    if !empty && tx.send(Ok(data.into())).await.is_err() {
+                        return;
+                    }
+                    if !full && !q.follow || empty && ended {
+                        return;
+                    }
+                    if full {
+                        next = d.log(&who, id, offset).await;
+                        continue;
+                    }
+                }
+                // Following rides out a restart of the helper.
+                Err(e) if !q.follow || !crate::runner::unreachable(&e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    return;
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                () = tx.closed() => return,
+            }
+            next = d.log(&who, id, offset).await;
+        }
+    });
+    let kind = [(header::CONTENT_TYPE, "application/octet-stream")];
+    (kind, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+async fn lease(State(d): App, who: Caller, Json(mut ask): Json<Ask>) -> Response {
     if ask.kind == Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/jobs to submit"));
     }
     ask.env.clear();
     let (tx, rx) = mpsc::unbounded_channel();
-    match d.submit(ask, Some(tx), client.0) {
+    match d.submit(&who, ask, Some(tx)) {
         Ok(id) => stream(d, id, rx),
         Err(e) => refuse(e),
     }
@@ -130,12 +303,12 @@ struct Again {
 
 async fn reattach(
     State(d): App,
-    ConnectInfo(client): ConnectInfo<Client>,
+    who: Caller,
     UrlPath(id): UrlPath<u64>,
     Json(again): Json<Again>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
-    match d.reattach(id, client.0, again.waiting, tx) {
+    match d.reattach(&who, id, again.waiting, tx) {
         Ok(()) => stream(d, id, rx),
         Err(e) => refuse(e),
     }
@@ -174,8 +347,11 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
+        .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
+        // A job must fit one request to the helper.
+        .layer(DefaultBodyLimit::max(MAX_SPEC as usize - 65536))
         .with_state(d)
 }
 
@@ -203,7 +379,10 @@ async fn local_only(req: Request, next: Next) -> Response {
 fn dashboard(d: Arc<Daemon>, loopback: bool) -> Router {
     let router = Router::new()
         .route("/", get(|| async { Html(crate::web::DASHBOARD) }))
-        .route("/v1/status", get(status))
+        .route(
+            "/v1/status",
+            get(|State(d): App| async move { Json(d.status_for(&d.visitor())) }),
+        )
         .route(
             "/metrics",
             get(|State(d): App| async move { crate::web::metrics(&d.status()) }),
@@ -225,7 +404,8 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     let unix = UnixListener::bind(socket).with_context(|| socket.display().to_string())?;
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let mode = if daemon.system() { 0o666 } else { 0o600 };
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))?;
     }
 
     let addr = daemon.config.daemon.dashboard.clone();
@@ -256,6 +436,15 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
 
     tokio::spawn(daemon.clone().run());
     let app = control(daemon.clone()).into_make_service_with_connect_info::<Client>();
+    let unix = Capped {
+        socket: unix,
+        max: if daemon.system() {
+            PER_USER
+        } else {
+            usize::MAX
+        },
+        open: Open::default(),
+    };
     tokio::spawn(async move { axum::serve(unix, app).await });
     eprintln!("vramd: control socket {}", socket.display());
 

@@ -1,0 +1,163 @@
+//! What system mode does differently: units run by the root helper are adopted
+//! into and reaped, and logs are read for their owner.
+
+use std::io::{Read, Seek};
+
+use super::*;
+use crate::helper::{Grant, UnitKind, LOG_DIR};
+use crate::runner::unreachable;
+
+/// One read of a log.
+pub const CHUNK: u32 = 1 << 16;
+
+/// Whether process `pid` has been moved into `unit`.
+pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .is_ok_and(|c| c.trim_end().ends_with(&format!("/{unit}")))
+}
+
+/// What a granted job is told about its cards. A CPU-only job must not see any.
+pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
+    Event::Granted {
+        unit,
+        gpus: rec.gpus.clone(),
+        env: grant_env(rec),
+        limits: rec.limits.clone(),
+        adopted,
+    }
+}
+
+pub(super) fn grant_env(rec: &store::Job) -> Vec<(String, String)> {
+    let list: Vec<String> = rec.gpus.iter().map(u32::to_string).collect();
+    vec![
+        ("VRAMD_JOB_ID".into(), rec.id.to_string()),
+        ("VRAMD_GPUS".into(), list.join(",")),
+        ("CUDA_VISIBLE_DEVICES".into(), rec.gpu_uuids.join(",")),
+    ]
+}
+
+impl Daemon {
+    pub(super) fn log_path(&self, id: u64, uid: u32) -> PathBuf {
+        match self.system {
+            true => Path::new(LOG_DIR).join(format!("{id}.{uid}.log")),
+            false => self.dir.join(format!("jobs/{id}.log")),
+        }
+    }
+
+    pub(super) fn log_bytes(&self, job: &Job, usage: Option<&Usage>) -> u64 {
+        if self.system {
+            return usage.map_or(0, |u| u.log_bytes);
+        }
+        let meta = std::fs::metadata(self.log_path(job.rec.id, job.rec.uid));
+        meta.map_or(0, |m| m.len())
+    }
+
+    /// Put a granted client into its scope, and only then tell it to go on.
+    pub(super) async fn adopt_job(self: Arc<Self>, id: u64) {
+        let Some((rec, unit)) = self.lock().jobs.get(&id).map(|j| (j.rec.clone(), j.unit())) else {
+            return;
+        };
+        let grant = Grant {
+            class: rec.ask.class,
+            gpus: rec.gpu_uuids.clone(),
+            limits: rec.limits.clone(),
+        };
+        let bare = rec.ask.kind == Kind::Hold && rec.ask.cmd.is_empty();
+        let pid = rec.client.map_or(0, |c| c.pid);
+        let result = self.runner.adopt(id, rec.uid, pid, grant, bare).await;
+        let mut inner = self.lock();
+        let Some(job) = inner.jobs.get_mut(&id) else {
+            return;
+        };
+        if job.rec.state != State::Running {
+            return;
+        }
+        match result {
+            Ok(()) => job.send(granted(&job.rec, unit, true)),
+            Err(e) if unreachable(&e) => {
+                job.rec.state = State::Queued;
+                job.rec.gpus.clear();
+                job.rec.detail = "waiting: the helper is down".into();
+            }
+            Err(e) => {
+                let reason = format!("could not confine the command: {e:#}");
+                job.rec.state = State::Failed;
+                job.rec.detail = reason.chars().take(500).collect();
+                job.send(Event::Waiting { reason });
+                job.send(Event::Revoke { grace_s: 0 });
+                job.events = None;
+            }
+        }
+        inner.sync();
+        drop(inner);
+        self.kick.notify_one();
+    }
+
+    /// Forget the units of jobs whose end is on disk, killing what is left in
+    /// them. A unit that is not gone yet is listed again and tried again.
+    pub(super) fn sweep(self: &Arc<Self>, inner: &mut Inner, units: &HashMap<String, Usage>) {
+        for unit in units.keys() {
+            let Some((id, kind)) = UnitKind::parse(unit) else {
+                continue;
+            };
+            let over = match inner.jobs.get(&id) {
+                // Queued again: the unit of its last run has to go first.
+                Some(j) => j.rec.state == State::Queued && j.saved.0 == State::Queued,
+                None => match inner.store.job(id) {
+                    Ok(Some(rec)) => rec.state.ended(),
+                    _ => {
+                        inner.error = Some(format!("{unit} belongs to no known job; left alone"));
+                        false
+                    }
+                },
+            };
+            // An absent unit is only listed for a job that was asked about.
+            if over && inner.reaping.insert(id) {
+                self.spawn_reap(id, kind, None);
+            }
+        }
+    }
+
+    pub(super) fn spawn_reap(self: &Arc<Self>, id: u64, kind: UnitKind, drop_log: Option<u32>) {
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            if let Err(e) = daemon.runner.reap(id, kind, drop_log).await {
+                eprintln!("vramd: cannot reap job {id} yet: {e:#}");
+            }
+            daemon.lock().reaping.remove(&id);
+        });
+    }
+
+    /// The next piece of a submitted job's log from `offset`, where the one
+    /// after starts, and whether the job had ended before this was read.
+    pub async fn log(&self, who: &Caller, id: u64, offset: u64) -> Result<(Vec<u8>, u64, bool)> {
+        let rec = {
+            let mut inner = self.lock();
+            match inner.own(who, id)?.map(|j| j.rec.clone()) {
+                Some(rec) => Some(rec),
+                None => inner.store.job(id)?,
+            }
+        };
+        let rec = rec.context(jobs::NO_SUCH_JOB)?;
+        if rec.ask.kind != Kind::Submit {
+            bail!("only submitted jobs have logs");
+        }
+        let ended = rec.state.ended();
+        let (start, data) = if self.system {
+            match self.runner.log(id, rec.uid, offset, CHUNK).await {
+                // Not started yet.
+                Err(e) if e.to_string().contains("No such file") => (offset, Vec::new()),
+                read => read?,
+            }
+        } else {
+            let mut data = Vec::new();
+            if let Ok(mut file) = std::fs::File::open(self.log_path(id, rec.uid)) {
+                file.seek(std::io::SeekFrom::Start(offset))?;
+                file.take(CHUNK.into()).read_to_end(&mut data)?;
+            }
+            (offset, data)
+        };
+        let next = start + data.len() as u64;
+        Ok((data, next, ended))
+    }
+}

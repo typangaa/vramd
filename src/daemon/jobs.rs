@@ -2,6 +2,7 @@
 //! that change one, and writing those changes to the store.
 
 use super::*;
+use crate::job_exec::Spec;
 
 pub(super) struct Job {
     pub rec: store::Job,
@@ -18,6 +19,10 @@ pub(super) struct Job {
 
 /// The detail of a job told to leave for someone else.
 pub(super) const PREEMPTED: &str = "preempted";
+/// The detail of a job stopped for its output.
+pub(super) const LOG_OVER: &str = "log larger than max_log";
+/// Also the answer about another user's job.
+pub(super) const NO_SUCH_JOB: &str = "no such job";
 
 impl Job {
     pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
@@ -48,6 +53,8 @@ impl Job {
             Some("cancelled")
         } else if self.preempted() {
             Some(PREEMPTED)
+        } else if self.rec.detail == LOG_OVER {
+            Some(LOG_OVER)
         } else {
             None
         };
@@ -126,13 +133,22 @@ impl Inner {
         Ok(())
     }
 
-    /// Why a job is not among the unfinished ones.
-    fn gone(&self, id: u64) -> anyhow::Error {
-        match self.store.job(id) {
-            Ok(Some(_)) => anyhow::anyhow!("job {id} has already ended"),
-            Ok(None) => anyhow::anyhow!("no such job"),
-            Err(e) => e,
+    /// The unfinished job `id` if `who` may act on it, `None` when it has ended.
+    /// Another user's job does not exist.
+    pub(super) fn own(&mut self, who: &Caller, id: u64) -> Result<Option<&mut Job>> {
+        let owner = match self.jobs.get(&id) {
+            Some(j) => Some(j.rec.uid),
+            None => self.store.job(id)?.map(|r| r.uid),
+        };
+        if !owner.is_some_and(|uid| who.may(uid)) {
+            bail!(NO_SUCH_JOB);
         }
+        Ok(self.jobs.get_mut(&id))
+    }
+
+    fn unfinished(&mut self, who: &Caller, id: u64) -> Result<&mut Job> {
+        let job = self.own(who, id)?;
+        job.with_context(|| format!("job {id} has already ended"))
     }
 }
 
@@ -140,9 +156,9 @@ impl Daemon {
     /// Put a request in the queue. `events` is set for attached clients.
     pub fn submit(
         &self,
-        ask: Ask,
+        who: &Caller,
+        mut ask: Ask,
         events: Option<mpsc::UnboundedSender<Event>>,
-        client: Option<i32>,
     ) -> Result<u64> {
         if ask.kind == Kind::Submit && (ask.cmd.is_empty() || ask.cwd.is_empty()) {
             bail!("submit needs a command and a working directory");
@@ -151,6 +167,39 @@ impl Daemon {
             bail!("the service class is for configured services");
         }
         ask.request.check()?;
+        if ask.priority > 0 && !who.admin {
+            bail!("a priority above 0 needs an admin");
+        }
+        if ask.name.len() > 128 || ask.name.chars().any(char::is_control) {
+            bail!("the name must be at most 128 bytes, without control characters");
+        }
+        let client = who.pid.and_then(Peer::of);
+        if self.system {
+            if !helper::ordinary(who.uid) {
+                bail!("jobs cannot run as root or a system account");
+            }
+            match ask.kind {
+                // Better refused now than when its turn comes.
+                Kind::Submit => Spec {
+                    argv: ask.cmd.clone(),
+                    cwd: ask.cwd.clone(),
+                    env: ask.env.clone(),
+                }
+                .check()?,
+                _ if client.is_none() => bail!("cannot tell which process you are"),
+                // A hold with a command is limited like any job.
+                Kind::Hold if !ask.cmd.is_empty() => {
+                    let d = &self.config.defaults;
+                    if ask.request.ram_mib == 0 {
+                        ask.request.ram_mib = d.ram;
+                    }
+                    if ask.request.cpus == 0 {
+                        ask.request.cpus = d.cpus;
+                    }
+                }
+                _ => {}
+            }
+        }
         // A hold has no limits, so it may leave RAM and CPUs out.
         if ask.kind != Kind::Hold && (ask.request.ram_mib == 0 || ask.request.cpus == 0) {
             bail!("--ram and --cpus must be above 0");
@@ -163,14 +212,13 @@ impl Daemon {
             let why = inner.fault.as_deref().unwrap_or_default();
             bail!("cannot record new jobs: {why}");
         }
-        let (uid, gid, user) = self.me.clone();
         let new = NewJob {
-            uid,
-            gid,
-            user,
+            uid: who.uid,
+            gid: who.gid,
+            user: access::user_name(who.uid),
             ask,
             limits: Limits::default(),
-            client: client.and_then(Peer::of),
+            client,
             time_limit_s: None,
             array: None,
             after: Vec::new(),
@@ -190,11 +238,9 @@ impl Daemon {
     }
 
     /// An attached client says what its command returned, before it leaves.
-    pub fn exited(&self, id: u64, code: i32) -> Result<()> {
+    pub fn exited(&self, who: &Caller, id: u64, code: i32) -> Result<()> {
         let mut inner = self.lock();
-        let Some(job) = inner.jobs.get_mut(&id) else {
-            return Err(inner.gone(id));
-        };
+        let job = inner.unfinished(who, id)?;
         if job.rec.ask.kind == Kind::Submit || !job.rec.state.holds() {
             bail!("job {id} is not an attached job that is running");
         }
@@ -206,23 +252,29 @@ impl Daemon {
     /// heard that it was granted.
     pub fn reattach(
         &self,
+        who: &Caller,
         id: u64,
-        client: Option<i32>,
         waiting: bool,
         events: mpsc::UnboundedSender<Event>,
     ) -> Result<()> {
         let mut inner = self.lock();
-        let Some(job) = inner.jobs.get_mut(&id) else {
-            return Err(inner.gone(id));
-        };
+        let job = inner.unfinished(who, id)?;
         if job.rec.ask.kind == Kind::Submit
             || job.events.is_some()
-            || job.rec.client.map(|c| c.pid) != client
+            || job.rec.client != who.pid.and_then(Peer::of)
         {
             bail!("job {id} is not yours to take up again");
         }
         match job.rec.state {
             s if s.ended() => bail!("job {id} has already ended"),
+            // Already in its scope: it only missed the news.
+            State::Running
+                if waiting
+                    && self.system
+                    && who.pid.is_some_and(|p| system::in_unit(p, &job.unit())) =>
+            {
+                let _ = events.send(system::granted(&job.rec, job.unit(), true));
+            }
             // Granted anew by the next tick.
             State::Running if waiting => {
                 job.rec.state = State::Queued;
@@ -261,13 +313,14 @@ impl Daemon {
                     job.rec.state = State::Failed;
                     job.rec.detail = "client went away before it started".into();
                 }
-                State::Running if !job.rec.ask.cmd.is_empty() => {
+                // In system mode the lease lasts as long as the scope.
+                State::Running if self.system || !job.rec.ask.cmd.is_empty() => {
                     job.rec.state = State::Stopping;
                     job.stop_since = Some(Instant::now());
                     let (runner, unit) = (self.runner.clone(), job.unit());
                     tokio::spawn(async move { runner.stop(&unit, false).await });
                 }
-                State::Running | State::Stopping if job.rec.ask.cmd.is_empty() => {
+                State::Running | State::Stopping if !self.system && job.rec.ask.cmd.is_empty() => {
                     job.settle();
                 }
                 _ => {}
@@ -278,12 +331,10 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    pub fn cancel(&self, id: u64) -> Result<()> {
+    pub fn cancel(&self, who: &Caller, id: u64) -> Result<()> {
         let mut inner = self.lock();
         let grace_s = self.config.daemon.grace_s;
-        let Some(job) = inner.jobs.get_mut(&id) else {
-            return Err(inner.gone(id));
-        };
+        let job = inner.unfinished(who, id)?;
         if job.rec.state.ended() {
             bail!("job {id} has already ended");
         }

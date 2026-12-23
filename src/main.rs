@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use vramd::config::{parse_mib, Config};
@@ -26,6 +26,10 @@ enum Cmd {
     Daemon {
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Multi-user mode (preview): serve every local user and run each one's
+        /// jobs as them through `vramd helper`.
+        #[arg(long)]
+        system: bool,
     },
     /// Wait for resources, then run a command here.
     Run {
@@ -160,7 +164,7 @@ impl JobArgs {
         };
         let name = self.name.unwrap_or_else(|| {
             let first = cmd.first().map(String::as_str).unwrap_or("job");
-            first.rsplit('/').next().unwrap_or(first).to_string()
+            short(first.rsplit('/').next().unwrap_or(first))
         });
         let vram_mib = self.vram.as_deref().map(size).transpose()?;
         let ram_mib = self.ram.as_deref().map(size).transpose()?;
@@ -186,6 +190,11 @@ impl JobArgs {
             env: Vec::new(),
         })
     }
+}
+
+/// A name taken from a command, cut to what the daemon accepts.
+fn short(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).take(32).collect()
 }
 
 /// A size given on the command line. Zero would reserve or limit nothing.
@@ -236,39 +245,13 @@ fn print_status(s: &Status) {
     }
 }
 
-async fn follow(socket: &std::path::Path, id: u64, follow: bool) -> Result<()> {
-    use std::io::{Read, Seek, Write};
-    let mut position = 0;
-    loop {
-        let status: Status = client::json(socket, "GET", "/v1/status", Vec::new()).await?;
-        let job = status
-            .jobs
-            .iter()
-            .find(|j| j.id == id)
-            .context("no such job")?;
-        let path = job.log.as_ref().context("only submitted jobs have logs")?;
-        let ended = matches!(job.state.as_str(), "done" | "failed");
-        if let Ok(mut file) = std::fs::File::open(path) {
-            file.seek(std::io::SeekFrom::Start(position))?;
-            let mut chunk = Vec::new();
-            position += file.read_to_end(&mut chunk)? as u64;
-            std::io::stdout().write_all(&chunk)?;
-            std::io::stdout().flush()?;
-        }
-        if !follow || ended {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-}
-
 async fn dispatch(cli: Cli) -> Result<i32> {
-    let socket = cli.socket.unwrap_or_else(paths::socket);
+    let socket = cli.socket.clone().unwrap_or_else(paths::client_socket);
     match cli.command {
-        Cmd::Daemon { config } => {
+        Cmd::Daemon { config, system } => {
             let config = Config::load(&config.unwrap_or_else(paths::config))?;
-            let daemon = Daemon::new(config, paths::state_dir())?;
-            api::serve(daemon, &socket).await?;
+            let daemon = Daemon::new(config, paths::state_dir(), system)?;
+            api::serve(daemon, &cli.socket.unwrap_or_else(paths::socket)).await?;
         }
         Cmd::Run { job, cmd } => {
             return client::lease(&socket, job.ask(Kind::Run, cmd, false)?).await;
@@ -279,6 +262,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             ask.env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                 .filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|(k, _)| !k.starts_with(|c: char| c.is_ascii_digit()))
                 .collect();
             let body = serde_json::to_vec(&ask)?;
             let reply: serde_json::Value = client::json(&socket, "POST", "/v1/jobs", body).await?;
@@ -297,7 +281,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 kind: Kind::Hold,
                 name: cmd.first().map_or_else(
                     || "hold".into(),
-                    |c| c.rsplit('/').next().unwrap_or(c).to_string(),
+                    |c| short(c.rsplit('/').next().unwrap_or(c)),
                 ),
                 class: Class::Interactive,
                 priority: 0,
@@ -357,7 +341,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
             client::call(&socket, "POST", "/v1/admin/backup", body).await?;
         }
-        Cmd::Logs { id, follow: f } => follow(&socket, id, f).await?,
+        Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
         Cmd::CheckConfig { config } => {
             let path = config.unwrap_or_else(paths::config);
             let c = Config::load(&path)?;

@@ -117,6 +117,7 @@ fn command(dir: &Path) -> Command {
         .env("VRAMD_STATE_DIR", dir.join("state"))
         .env("VRAMD_SOCKET", dir.join("sock"))
         .env("VRAMD_CONFIG", dir.join("config.toml"))
+        .env("VRAMD_FAKE_USERS", "1")
         .current_dir(dir);
     let bin = dir.join("bin");
     if bin.exists() {
@@ -1048,4 +1049,131 @@ fn version_1_state_is_set_aside_but_unfinished_jobs_are_not_dropped() {
     d.until("daemon up", |_| true);
     assert_eq!(d.submit(&["--no-gpu"], "true"), 42);
     assert!(state.join("jobs.json.v1").exists() && !state.join("jobs.json").exists());
+}
+
+/// One raw request as user `uid`; uid 0 is an admin. Only the status line and
+/// the body matter, so no two answers differ by their date.
+fn request(d: &Daemon, uid: u32, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(d.path("sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: vramd\r\nx-vramd-uid: {uid}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let _ = s.write_all(body.as_bytes());
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    format!("{}\n{body}", head.lines().next().unwrap_or(""))
+}
+
+const ALICE: u32 = 2001;
+const BOB: u32 = 2002;
+
+#[test]
+fn every_route_answers_only_for_your_own_jobs() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let submit = |uid, name: &str, script: &str, priority: i32| {
+        let body = format!(
+            r#"{{"kind":"submit","name":"{name}","class":"batch","priority":{priority},"cmd":["sh","-c","{script}"],"cwd":"/","env":[["SECRET","hunter2"]],"request":{{"gpus":{{"pinned":[0]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}}}"#
+        );
+        request(&d, uid, "POST", "/v1/jobs", &body)
+    };
+    assert!(submit(
+        ALICE,
+        "alices-secret-name",
+        "echo alices-output; sleep 30",
+        0
+    )
+    .contains("\"id\":1"));
+    assert!(submit(ALICE, "alices-waiting", "true", 0).contains("\"id\":2"));
+    d.until("started", |_| {
+        d.output(&["logs", "1"]).1.contains("alices-output")
+    });
+
+    // Bob learns that a card is taken, and nothing else.
+    let seen = request(&d, BOB, "GET", "/v1/status", "");
+    for secret in ["alice", "hunter2", "2001", "jobs/1.log", "submit"] {
+        assert!(!seen.contains(secret), "{secret}: {seen}");
+    }
+    let s: Value = serde_json::from_str(seen.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(jobs(&s), 1, "{s}");
+    let taken = &s["jobs"][0];
+    assert_eq!(
+        (&taken["id"], &taken["state"]),
+        (&0.into(), &"running".into())
+    );
+    assert!(request(&d, BOB, "GET", "/v1/history?limit=100", "").ends_with("[]"));
+
+    // Acting on her jobs, running or queued, answers as for one that never was.
+    for (method, path, body) in [
+        ("DELETE", "/v1/jobs/{}", ""),
+        ("POST", "/v1/jobs/{}/exit", r#"{"code":0}"#),
+        ("GET", "/v1/jobs/{}/log", ""),
+        ("GET", "/v1/jobs/{}/log?follow=true", ""),
+        ("POST", "/v1/lease/{}", r#"{"waiting":false}"#),
+    ] {
+        let none = request(&d, BOB, method, &path.replace("{}", "999"), body);
+        assert!(
+            none.starts_with("HTTP/1.1 400") && none.contains("no such job"),
+            "{none}"
+        );
+        for id in ["1", "2"] {
+            let hers = request(&d, BOB, method, &path.replace("{}", id), body);
+            assert_eq!(hers, none, "{method} {path} {id}");
+        }
+    }
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+
+    // Admin only.
+    let copy = format!(r#"{{"path":"{}"}}"#, d.path("copy.db").display());
+    assert!(request(&d, BOB, "POST", "/v1/admin/backup", &copy).contains("only an admin"));
+    assert!(!d.path("copy.db").exists());
+    assert!(submit(BOB, "x", "true", 1).contains("needs an admin"));
+    let lease = r#"{"kind":"run","name":"x","class":"batch","priority":1,"cmd":["true"],"request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
+    assert!(request(&d, BOB, "POST", "/v1/lease", lease).contains("needs an admin"));
+
+    // Hers to see and end.
+    assert!(request(&d, ALICE, "GET", "/v1/status", "").contains("alices-waiting"));
+    assert!(request(&d, ALICE, "GET", "/v1/jobs/1/log", "").contains("alices-output"));
+    assert!(request(&d, ALICE, "DELETE", "/v1/jobs/2", "").starts_with("HTTP/1.1 204"));
+    assert!(request(&d, ALICE, "GET", "/v1/history?limit=100", "").contains("alices-waiting"));
+    // And an admin's.
+    assert!(request(&d, 0, "GET", "/v1/status", "").contains("alices-secret-name"));
+    assert!(request(&d, 0, "POST", "/v1/admin/backup", &copy).starts_with("HTTP/1.1 204"));
+    assert!(request(&d, 0, "DELETE", "/v1/jobs/1", "").starts_with("HTTP/1.1 204"));
+    d.job_state(1, "failed");
+}
+
+#[test]
+fn oversized_requests_and_names_are_refused() {
+    let d = Daemon::start(PLAIN);
+    let cpu = r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}"#;
+    let huge = ask(cpu).replace("\"true\"", &format!("\"{}\"", "a".repeat(1 << 20)));
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &huge).starts_with("HTTP/1.1 413"));
+    for name in ["n".repeat(129), "a\\u001b[2J".into()] {
+        let body = ask(cpu).replace("\"name\":\"x\"", &format!("\"name\":\"{name}\""));
+        assert!(request(&d, BOB, "POST", "/v1/jobs", &body).contains("the name must"));
+    }
+    assert_eq!(jobs(&d.status().unwrap()), 0);
+}
+
+#[test]
+fn logs_follow_to_the_end_and_a_log_too_large_stops_the_job() {
+    let d = Daemon::start("[daemon]\ndashboard = ''\ngrace_s = 2\nmax_log = '1M'\n");
+    let id = d.submit(&["--no-gpu"], "echo one; sleep 1; echo two");
+    let (code, out) = d.output(&["logs", "-f", &id.to_string()]);
+    assert_eq!((code, out.as_str()), (0, "one\ntwo\n"));
+    let id = d.submit(&["--no-gpu"], "head -c 1500000 /dev/zero; sleep 30");
+    let s = d.job_state(id, "failed");
+    let detail = job(&s, id)["detail"].to_string();
+    assert!(detail.contains("log larger than max_log"), "{detail}");
+    // More than one read, all of it.
+    assert!(d.output(&["logs", &id.to_string()]).1.len() >= 1_500_000);
 }

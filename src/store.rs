@@ -551,20 +551,20 @@ impl Store {
     /// Delete jobs that ended before `ended_before`, their usage and their
     /// files in `logs`. Jobs that unfinished ones depend on stay. Works in
     /// batches: call again while it returns ids. Fsyncs, and unlinks files.
-    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<u64>> {
-        let old: Vec<(u64, i64)> = self
+    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<(u64, u32)>> {
+        let old: Vec<(u64, i64, u32)> = self
             .conn
             .prepare_cached(
-                "SELECT id, spec_id FROM job WHERE ended < ?1 AND id NOT IN \
+                "SELECT id, spec_id, uid FROM job WHERE ended < ?1 AND id NOT IN \
                  (SELECT on_id FROM dep JOIN job w ON w.id = dep.job_id WHERE w.ended IS NULL) \
                  ORDER BY ended LIMIT ?2",
             )?
             .query_map(params![ended_before, PRUNE_BATCH], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         // Files go first: after a crash the row is still there to retry from.
-        for (id, _) in &old {
+        for (id, ..) in &old {
             for ext in ["log", "exit", "pid"] {
                 let file = logs.join(format!("{id}.{ext}"));
                 match std::fs::remove_file(&file) {
@@ -576,7 +576,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
-        for (id, spec) in &old {
+        for (id, spec, _) in &old {
             tx.execute("DELETE FROM job WHERE id = ?1", [id])?;
             tx.execute(
                 "DELETE FROM spec WHERE id = ?1 AND NOT EXISTS \
@@ -585,7 +585,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(old.into_iter().map(|(id, _)| id).collect())
+        Ok(old.into_iter().map(|(id, _, uid)| (id, uid)).collect())
     }
 
     /// Write a consistent copy to `dest`, which must not exist. Fsyncs, and
@@ -949,7 +949,7 @@ mod tests {
         let log = dir.path().join(format!("{id}.log"));
         std::fs::write(&log, "x").unwrap();
         assert!(s.prune(30, dir.path()).unwrap().is_empty());
-        assert_eq!(s.prune(31, dir.path()).unwrap(), [id]);
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [(id, 1000)]);
         assert!(!log.exists() && s.job(id).unwrap().is_none());
         assert!(s.job(needed).unwrap().is_some());
 

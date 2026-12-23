@@ -227,6 +227,11 @@ pub struct Daemon {
     pub pin_cpus: bool,
     /// Days that ended jobs and their logs are kept; 0 keeps them for ever.
     pub history_days: u64,
+    /// A submitted job whose log grows larger is stopped; 0 means no limit.
+    #[serde(deserialize_with = "size")]
+    pub max_log: u64,
+    /// System mode: members of this group are admins, as root is.
+    pub admin_group: String,
 }
 
 impl Default for Daemon {
@@ -236,6 +241,8 @@ impl Default for Daemon {
             grace_s: 30,
             pin_cpus: false,
             history_days: 30,
+            max_log: 1024,
+            admin_group: String::new(),
         }
     }
 }

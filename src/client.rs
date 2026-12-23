@@ -101,6 +101,21 @@ struct Grant {
     gpus: Vec<u32>,
     env: Vec<(String, String)>,
     limits: Limits,
+    adopted: bool,
+}
+
+/// Print a submitted job's output, with `follow` until it ends.
+pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
+    use std::io::Write;
+    let path = format!("/v1/jobs/{id}/log?follow={follow}");
+    let mut body = call(socket, "GET", &path, Vec::new()).await?.into_body();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.context("the log was cut off")?.into_data() {
+            std::io::stdout().write_all(&data)?;
+            std::io::stdout().flush()?;
+        }
+    }
+    Ok(())
 }
 
 /// Take the lease up again, waiting for the daemon to come back. Fails when it
@@ -131,6 +146,7 @@ async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Gra
                 gpus,
                 env,
                 limits,
+                adopted,
             } => {
                 return Ok(Some(Grant {
                     id: *job,
@@ -138,6 +154,7 @@ async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Gra
                     gpus,
                     env,
                     limits,
+                    adopted,
                 }))
             }
             Event::Revoke { .. } => bail!("cancelled"),
@@ -201,7 +218,8 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
     }
 
-    let systemd = std::env::var_os("VRAMD_NO_SYSTEMD").is_none();
+    // An adopted client is limited already, and so is what it starts.
+    let systemd = !grant.adopted && std::env::var_os("VRAMD_NO_SYSTEMD").is_none();
     let argv = runner::pinned(&grant.limits, &ask.cmd);
     let mut command = if systemd {
         let mut c = Command::new("systemd-run");
@@ -240,11 +258,11 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
             status = child.wait() => break status?,
             // Ctrl-C reaches the child from the terminal by itself.
             _ = interrupt.recv() => {}
-            _ = terminate.recv() => send_signal(systemd, &grant.unit, pid, libc::SIGTERM).await,
+            _ = terminate.recv() => send_signal(systemd, &grant, pid, libc::SIGTERM).await,
             e = events.next(), if connected => match e {
                 Some(Event::Revoke { grace_s }) => {
                     eprintln!("vramd: told to make room; stopping in {grace_s}s");
-                    send_signal(systemd, &grant.unit, pid, libc::SIGTERM).await;
+                    send_signal(systemd, &grant, pid, libc::SIGTERM).await;
                     kill_at = Some(tokio::time::Instant::now() + Duration::from_secs(grace_s));
                 }
                 Some(_) => {}
@@ -266,7 +284,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
             () = tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)),
                 if kill_at.is_some() =>
             {
-                send_signal(systemd, &grant.unit, pid, libc::SIGKILL).await;
+                send_signal(systemd, &grant, pid, libc::SIGKILL).await;
                 kill_at = None;
             }
         }
@@ -292,14 +310,33 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     Ok(code)
 }
 
-async fn send_signal(systemd: bool, unit: &str, pid: i32, sig: i32) {
+/// Signal the command: its whole unit or scope where there is one.
+async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     if systemd {
         let _ = Command::new("systemctl")
-            .args(["--user", "kill", "-s", &sig.to_string(), unit])
+            .args(["--user", "kill", "-s", &sig.to_string(), &grant.unit])
             .output()
             .await;
-    } else if pid > 1 {
-        // SAFETY: kill() has no memory effects.
-        unsafe { libc::kill(pid, sig) };
+        return;
     }
+    let peers = grant.adopted.then(|| scope_peers(&grant.unit)).flatten();
+    for pid in peers.unwrap_or_else(|| vec![pid]) {
+        if pid > 1 {
+            // SAFETY: kill() has no memory effects.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+}
+
+/// The other processes in our scope, if we are in `unit`.
+fn scope_peers(unit: &str) -> Option<Vec<i32>> {
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = group.trim_end().strip_prefix("0::")?;
+    if !group.ends_with(&format!("/{unit}")) {
+        return None;
+    }
+    let procs = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs")).ok()?;
+    let me = std::process::id() as i32;
+    let others = procs.lines().filter_map(|l| l.parse().ok());
+    Some(others.filter(|&p| p != me).collect())
 }
