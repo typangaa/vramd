@@ -1992,3 +1992,16 @@ fn a_shrunk_server_sick_at_a_daemon_restart_still_grows_back() {
         real.contains(&format!("\"used_mib\":{FULL},"))
     });
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    // Listens, and never answers.
+    let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let runner = vramd::runner::Runner::Helper(sock);
+    let start = tokio::time::Instant::now();
+    assert!(runner.usage(&[]).await.is_err());
+    assert!(runner.devices(Default::default()).await.is_err());
+    assert!(start.elapsed() < Duration::from_secs(30));
+}

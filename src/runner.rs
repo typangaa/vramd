@@ -114,8 +114,12 @@ pub fn unreachable(e: &anyhow::Error) -> bool {
 }
 
 async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
-    // Longer than the helper gives systemd.
-    tokio::time::timeout(Duration::from_secs(150), helper::call(socket, request))
+    // Longer than the helper gives systemd, except for what the main loop waits on.
+    let limit = match request {
+        Request::Show {} | Request::Devices { .. } => 10,
+        _ => 150,
+    };
+    tokio::time::timeout(Duration::from_secs(limit), helper::call(socket, request))
         .await
         .context("the helper does not answer")?
 }
