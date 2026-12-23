@@ -830,6 +830,7 @@ impl Daemon {
                 let s = &mut inner.servers[index];
                 s.active = true;
                 s.busy = true;
+                s.detail.clear();
                 s.handle.set_state(Svc::Starting);
                 tokio::spawn(self.clone().start_server(index));
                 continue;
@@ -839,6 +840,15 @@ impl Daemon {
         }
 
         for (id, reason) in decision.blocked {
+            let index = (u64::MAX - id) as usize;
+            if let Some(s) = inner.servers.get_mut(index) {
+                // Say why, or clients just wait with nothing to go on.
+                if s.detail != reason {
+                    eprintln!("vramd: {} cannot start: {reason}", s.cfg.name);
+                    s.detail = reason;
+                }
+                continue;
+            }
             if let Some(job) = inner.jobs.get_mut(&id) {
                 if job.rec.detail != reason {
                     job.send(Event::Waiting {
