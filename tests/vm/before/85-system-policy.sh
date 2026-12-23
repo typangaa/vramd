@@ -83,7 +83,11 @@ eq "nothing drained" "$(sys carol drain)" '[]'
 sys carol drain 1 --reason fan-noise
 out=$(sys bob undrain 1 2>&1) && fail "bob undrained a card"
 grep -q 'only an admin' <<<"$out" || fail "undrain: $out"
-grep -q fan-noise <<<"$(sys bob drain)" || fail "bob cannot see why"
+shown=$(sys bob drain)
+grep -q fan-noise <<<"$shown" || fail "bob cannot see why"
+who="\"by_uid\": $(id -u carol)"
+grep -q "$who" <<<"$(sys carol drain)" || fail "the admin cannot see who: $(sys carol drain)"
+if grep -q "$who" <<<"$shown"; then fail "bob sees which admin drained: $shown"; fi
 drained=$(ssubmit bob --gpu 1 -- true)
 sleep 2
 eq "drained card" "$(sjob "$drained" state)" queued
