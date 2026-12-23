@@ -40,7 +40,7 @@ vramd cancel 12
 |---|---|---|
 | `--vram 8G` | VRAM per card | whole card, alone |
 | `--gpu 0,1` / `--gpus 2` / `--no-gpu` | which or how many cards | one card |
-| `--cpus 8`, `--ram 32G` | reserved and enforced | from `[defaults]` |
+| `--cpus 8`, `--ram 32G` | reserved, and enforced except for `hold` | from `[defaults]` |
 | `--class batch\|interactive` | priority class | `batch` |
 | `--priority N` | order within a class | 0 |
 | `--preemptible` | may be stopped for a more important request | off |
@@ -55,15 +55,22 @@ Run the server on one port, tell vramd, and point clients at vramd's port. See
 
 Who gets a card:
 
-| Holder | Gives way to interactive | Gives way to batch |
-|---|---|---|
-| `hold` | never | never |
-| LLM server | after in-flight requests finish | only when idle for `idle_yield_s` |
-| batch job | only if `--preemptible` | never |
+| Holder | Gives way to interactive | to batch | to another server |
+|---|---|---|---|
+| `hold` | never | never | never |
+| LLM server | after draining | when idle for `idle_yield_s` | when idle and that one has requests |
+| batch job | only if `--preemptible` | never | never |
+
+Draining lets in-flight requests finish, up to `drain_timeout_s`; after that
+they are cut off.
 
 While the server is away, requests wait up to `max_hold_s`, then get `503` with
 `Retry-After`. A `resident` server returns when no job is waiting for a card;
-others start on the first request.
+others start on the first request. A server that stops answering is stopped and
+started again.
+
+A job without `--vram` needs an empty card (at most `[headroom] idle` in use),
+whoever is using it. `hold` takes the card regardless.
 
 ## Dashboard
 
@@ -82,7 +89,11 @@ Please read before relying on it.
 - CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.
 - `CUDA_VISIBLE_DEVICES` is advice. Vulkan programs ignore it.
 - `run` and `hold` leases are lost if the daemon restarts; the programs keep
-  running. Submitted jobs are picked up again.
+  running. Submitted jobs are picked up again. After a reboot, jobs that were
+  running are queued again only with `--requeue`.
+- Memory used by graphics programs (Vulkan, OpenGL) is not attributed to their
+  job, so it is counted on top of the job's reservation: safe, but wasteful.
+- Start and stop commands must return; their output is discarded.
 - Stopping a server loses its KV cache.
 
 ## Development
@@ -93,7 +104,8 @@ scripts/line-budget.sh
 ```
 
 Environment overrides: `VRAMD_CONFIG`, `VRAMD_STATE_DIR`, `VRAMD_SOCKET`,
-`VRAMD_NO_SYSTEMD=1` (plain processes, no limits), `VRAMD_FAKE_PROBE=file.json`.
+`VRAMD_NO_SYSTEMD=1` (plain processes: no limits, and a
+killed `run` client leaves its command running; for tests), `VRAMD_FAKE_PROBE=file.json`.
 
 ## License
 

@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -93,15 +93,21 @@ fn control(d: Arc<Daemon>) -> Router {
         .with_state(d)
 }
 
-/// Refuse other host names, so that a web page cannot read us by DNS rebinding.
-async fn local_only(req: Request, next: Next) -> Response {
-    let host = req
-        .headers()
+pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
+    let host = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let name = host.rsplit_once(':').map_or(host, |(n, _)| n);
-    if matches!(name, "127.0.0.1" | "localhost" | "[::1]") {
+    let name = match host.rsplit_once(':') {
+        Some((n, port)) if port.parse::<u16>().is_ok() => n,
+        _ => host,
+    };
+    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Refuse other host names, so that a web page cannot read us by DNS rebinding.
+async fn local_only(req: Request, next: Next) -> Response {
+    if is_local_host(req.headers()) {
         next.run(req).await
     } else {
         StatusCode::FORBIDDEN.into_response()

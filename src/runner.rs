@@ -126,7 +126,7 @@ impl Runner {
                     // Passing only the name keeps values out of the process list.
                     c.arg(format!("--setenv={k}")).env(k, v);
                 }
-                c.arg("--").args(&argv);
+                c.arg("--").args(argv.iter().map(|a| a.replace('$', "$$")));
                 run(c).await
             }
             Runner::Direct(dir) => {
@@ -168,7 +168,7 @@ impl Runner {
                     "-p",
                     "ActiveState",
                     "-p",
-                    "MemoryCurrent",
+                    "ControlGroup",
                 ])
                 .args(units);
                 let out = c.output().await.context("systemctl show")?;
@@ -222,7 +222,7 @@ impl Runner {
                 c
             }
         };
-        run(c).await
+        run_detached(c).await
     }
 }
 
@@ -246,13 +246,45 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
                     state,
                     "active" | "activating" | "deactivating" | "reloading"
                 ),
-                ram_mib: get("MemoryCurrent=")
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .map_or(0, |b| b >> 20),
+                ram_mib: get("ControlGroup=")
+                    .filter(|g| !g.is_empty())
+                    .and_then(|g| {
+                        std::fs::read_to_string(format!("/sys/fs/cgroup{g}/memory.stat")).ok()
+                    })
+                    .map_or(0, |t| resident_mib(&t)),
             };
             Some((get("Id=")?.to_string(), usage))
         })
         .collect()
+}
+
+/// Memory that `MemAvailable` no longer counts. Page cache is left out: the
+/// kernel can take it back, so counting it would hand the same RAM out twice.
+fn resident_mib(memory_stat: &str) -> u64 {
+    memory_stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(k, _)| matches!(*k, "anon" | "shmem"))
+        .filter_map(|(_, v)| v.parse::<u64>().ok())
+        .sum::<u64>()
+        >> 20
+}
+
+/// For start and stop commands: no pipes, or a server left in the background
+/// would keep us waiting for as long as it lives.
+async fn run_detached(mut c: Command) -> Result<()> {
+    let status = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await
+        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
+    if !status.success() {
+        bail!("{:?} failed: {status}", c.as_std().get_program());
+    }
+    Ok(())
 }
 
 async fn run(mut c: Command) -> Result<()> {
@@ -294,9 +326,13 @@ mod tests {
     #[test]
     fn parses_systemctl_show() {
         let m = parse_show(
-            "Id=a.service\nActiveState=active\nMemoryCurrent=2097152\n\nId=b.service\nActiveState=inactive\nMemoryCurrent=[not set]\n",
+            "Id=a.service\nActiveState=active\nControlGroup=\n\nId=b.service\nActiveState=inactive\n",
         );
-        assert!(m["a.service"].alive && m["a.service"].ram_mib == 2);
+        assert!(m["a.service"].alive);
+        assert_eq!(
+            resident_mib("anon 2097152\nfile 9999999999\nshmem 1048576\n"),
+            3
+        );
         assert!(!m["b.service"].alive);
     }
 }

@@ -8,6 +8,7 @@ pin_cpus = false
 vram = "512M"
 ram = "4G"
 cpus = 2
+idle = "2G"                    # a card using more than this is not "empty"
 
 [defaults]                     # when `run`/`submit` do not say
 ram = "8G"

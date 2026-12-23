@@ -22,6 +22,8 @@ struct Gate {
     health_path: String,
     max_hold: Duration,
     client: Client<HttpConnector, Body>,
+    /// Listening on loopback: refuse other host names (DNS rebinding).
+    local_only: bool,
 }
 
 pub async fn serve(
@@ -35,7 +37,9 @@ pub async fn serve(
     let client = Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)
         .build_http();
+    let local_only = listener.local_addr()?.ip().is_loopback();
     let gate = Arc::new(Gate {
+        local_only,
         backend,
         handle,
         health_path,
@@ -51,6 +55,9 @@ fn error(status: StatusCode, message: &str) -> Response {
 }
 
 async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
+    if gate.local_only && !crate::api::is_local_host(request.headers()) {
+        return error(StatusCode::FORBIDDEN, "unexpected Host header");
+    }
     if request.headers().contains_key(header::UPGRADE) || request.method() == Method::CONNECT {
         return error(
             StatusCode::NOT_IMPLEMENTED,

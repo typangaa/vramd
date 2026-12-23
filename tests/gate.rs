@@ -52,7 +52,7 @@ async fn gate(backend: String, state: State, max_hold: Duration) -> (String, Arc
 
 async fn send(addr: &str, path: &str) -> TcpStream {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     s
 }

@@ -78,6 +78,9 @@ pub struct HeadroomConfig {
     #[serde(deserialize_with = "size")]
     pub ram: u64,
     pub cpus: u32,
+    /// Use a card may have and still be handed out whole.
+    #[serde(deserialize_with = "size")]
+    pub idle: u64,
 }
 
 impl Default for HeadroomConfig {
@@ -86,6 +89,7 @@ impl Default for HeadroomConfig {
             vram: 512,
             ram: 4096,
             cpus: 2,
+            idle: 2048,
         }
     }
 }
@@ -93,6 +97,7 @@ impl Default for HeadroomConfig {
 impl HeadroomConfig {
     pub fn headroom(&self) -> Headroom {
         Headroom {
+            idle_mib: self.idle,
             vram_mib: self.vram,
             ram_mib: self.ram,
             cpus: self.cpus,
