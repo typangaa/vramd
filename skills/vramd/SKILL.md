@@ -51,7 +51,9 @@ vramd status --json | jq ".jobs[] | select(.id == $id) | {state, detail}"
 ```
 
 `logs -f` exits 0 even when the job failed: always check `state` (`done` or
-`failed`) before reporting success.
+`failed`) before reporting success. `status` keeps the last 100 ended jobs; for
+older ones use `vramd history --json` (`--state`, `--before ID` for the next
+page), where a cancelled job is `cancelled` rather than `failed`.
 
 ```sh
 vramd cancel "$id"

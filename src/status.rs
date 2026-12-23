@@ -37,6 +37,20 @@ pub struct Job {
     pub log: Option<String>,
 }
 
+/// One line of `GET /v1/history`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Past {
+    /// Its `state` may also be "cancelled" or "timeout".
+    #[serde(flatten)]
+    pub job: Job,
+    pub uid: u32,
+    pub user: String,
+    /// Unix seconds.
+    pub created: u64,
+    pub started: Option<u64>,
+    pub ended: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub name: String,

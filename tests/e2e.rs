@@ -792,3 +792,260 @@ fn a_job_ended_by_a_reboot_is_queued_again() {
     d.job_state(id, "done");
     d.job_state(queued, "done");
 }
+
+fn kill9(d: &mut Daemon) {
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+}
+
+/// Every job in the history, by paging through it.
+fn history(d: &Daemon, flags: &[&str]) -> Vec<Value> {
+    let mut all: Vec<Value> = Vec::new();
+    loop {
+        let before = all
+            .last()
+            .map_or(u32::MAX.into(), |j| j["id"].as_u64().unwrap());
+        let before = before.to_string();
+        let mut args = vec!["history", "--json", "--limit", "7", "--before", &before];
+        args.extend_from_slice(flags);
+        let (code, out) = d.output(&args);
+        assert_eq!(code, 0, "history failed");
+        let page: Vec<Value> = serde_json::from_str(&out).unwrap();
+        if page.is_empty() {
+            return all;
+        }
+        all.extend(page);
+    }
+}
+
+fn busy(status: &Value) -> bool {
+    let jobs = status["jobs"].as_array().unwrap();
+    jobs.iter()
+        .any(|j| j["state"] != "done" && j["state"] != "failed")
+}
+
+/// `kill -9` the daemon at random moments while jobs are submitted, run and
+/// cancelled: none that was acknowledged is lost, and none runs twice.
+fn crash(rounds: u32) {
+    let mut d = Daemon::start(PLAIN);
+    let mut random = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos() as u64 | 1;
+    println!("seed {random}");
+    let mut below = move |n: u64| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random % n
+    };
+    // (id, name) of acknowledged submissions, and ids of acknowledged cancels.
+    let (mut acked, mut cancelled) = (Vec::new(), Vec::new());
+    for round in 0..rounds {
+        let dir = d.dir.path().to_path_buf();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let delay = Duration::from_millis(below(250));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for n in 0..1000 {
+                    if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let name = format!("j{round}-{n}");
+                    let script = format!("echo x >> ran.{name}");
+                    let card: &[&str] = match n % 3 {
+                        0 => &["--gpu", "0"],
+                        _ => &["--no-gpu"],
+                    };
+                    let out = command(&dir)
+                        .args(["submit", "--name", &name, "--ram", "100M", "--cpus", "1"])
+                        .args(card)
+                        .args(["--", "sh", "-c", &script])
+                        .stderr(Stdio::null())
+                        .output()
+                        .unwrap();
+                    let Ok(id) = String::from_utf8_lossy(&out.stdout).trim().parse::<u64>() else {
+                        continue;
+                    };
+                    acked.push((id, name));
+                    if n % 4 == 3 {
+                        let cancel = command(&dir)
+                            .args(["cancel", &id.to_string()])
+                            .stderr(Stdio::null())
+                            .status();
+                        if cancel.unwrap().success() {
+                            cancelled.push(id);
+                        }
+                    }
+                }
+            });
+            std::thread::sleep(delay);
+            kill9(&mut d);
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        d.child = spawn(d.dir.path());
+        d.until("daemon back", |_| true);
+    }
+    d.until("all over", |s| !busy(s));
+    let past = history(&d, &[]);
+    let ran = |name: &str| {
+        let text = std::fs::read_to_string(d.path(&format!("ran.{name}")));
+        text.map_or(0, |t| t.lines().count())
+    };
+    for job in &past {
+        assert!(ran(job["name"].as_str().unwrap()) <= 1, "ran twice: {job}");
+    }
+    for (id, name) in &acked {
+        let job = past.iter().find(|j| j["id"] == *id);
+        let job = job.unwrap_or_else(|| panic!("job {id} {name} was lost"));
+        assert_eq!(job["name"], name.as_str());
+        match job["state"].as_str().unwrap() {
+            "done" => assert_eq!(ran(name), 1, "{job}"),
+            "cancelled" => {}
+            // Killed between recording the start and having started.
+            _ => assert_eq!(job["detail"], "killed", "{job}"),
+        }
+        if cancelled.contains(id) {
+            assert_eq!(job["state"], "cancelled", "{job}");
+        }
+    }
+    let killed = past.iter().filter(|j| j["detail"] == "killed").count();
+    println!(
+        "{rounds} kills, {} acknowledged, {} cancels, {killed} killed at their start",
+        acked.len(),
+        cancelled.len()
+    );
+    assert!(acked.len() > rounds as usize, "hardly any load");
+    assert!(killed <= rounds as usize);
+}
+
+#[test]
+fn kill_9_loses_no_job_and_runs_none_twice() {
+    crash(20);
+}
+
+/// `cargo test --test e2e kill_9 -- --ignored --nocapture`
+#[test]
+#[ignore = "takes a minute or two"]
+fn kill_9_at_200_points() {
+    crash(200);
+}
+
+/// The most a file of the daemon may grow to; 0 is as good as a full disk.
+fn file_limit(d: &Daemon, bytes: libc::rlim_t) {
+    let limit = libc::rlimit {
+        rlim_cur: bytes,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    let pid = d.child.id() as libc::pid_t;
+    // SAFETY: the limit outlives the call, and no old one is asked for.
+    let r = unsafe { libc::prlimit(pid, libc::RLIMIT_FSIZE, &limit, std::ptr::null_mut()) };
+    assert_eq!(r, 0, "prlimit");
+}
+
+#[test]
+fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
+    let mut d = Daemon::start(PLAIN);
+    kill9(&mut d);
+    // Ignored, so that a write past the limit fails instead of killing.
+    let inner = command(d.dir.path());
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", r#"trap "" XFSZ; exec "$0" daemon"#, BIN])
+        .current_dir(d.dir.path())
+        .stderr(Stdio::null());
+    for (name, value) in inner.get_envs() {
+        if let Some(value) = value {
+            shell.env(name, value);
+        }
+    }
+    d.child = shell.spawn().unwrap();
+    d.until("daemon up", |_| true);
+    let running = d.submit(&["--gpu", "0"], "echo up; exec sleep 30");
+    let queued = d.submit(&["--gpu", "0"], "true");
+    d.job_state(running, "running");
+    d.until("started", |_| {
+        d.output(&["logs", &running.to_string()]).1.contains("up")
+    });
+
+    file_limit(&d, 0);
+    let refused = d
+        .command()
+        .args(["submit", "--no-gpu", "--", "true"])
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(2));
+    // Cancelled and killed all the same, though that cannot be recorded.
+    assert_eq!(d.output(&["cancel", &running.to_string()]).0, 2);
+    let s = d.until("killed", |s| job(s, running)["state"] == "failed");
+    let error = s["error"].as_str().unwrap_or_default();
+    assert!(error.contains("cannot write the database"), "{s}");
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, queued)["state"], "queued", "{s}");
+    assert!(!d.path(&format!("state/jobs/{queued}.log")).exists());
+    assert_eq!(jobs(&s), 2, "{s}");
+
+    file_limit(&d, libc::RLIM_INFINITY);
+    d.job_state(queued, "done");
+    let s = d.status().unwrap();
+    assert!(s["error"].is_null(), "{s}");
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    d.restart("-KILL");
+    let past = history(&d, &["--state", "cancelled"]);
+    assert_eq!(past.len(), 1);
+    assert_eq!(past[0]["id"], running);
+}
+
+#[test]
+fn old_jobs_are_pruned_with_their_logs_and_the_database_can_be_backed_up() {
+    let mut d = Daemon::start(PLAIN);
+    let old = d.submit(&["--no-gpu"], "echo old");
+    d.job_state(old, "done");
+    let new = d.submit(&["--no-gpu"], "echo new");
+    d.job_state(new, "done");
+    let log = |id: u64| d.dir.path().join(format!("state/jobs/{id}.log"));
+    let (old_log, new_log) = (log(old), log(new));
+
+    let past = history(&d, &[]);
+    assert_eq!(past.len(), 2);
+    assert_eq!(past[0]["id"], new);
+    assert!(past[0]["user"].is_string() && past[0]["ended"].is_u64());
+    assert_eq!(d.output(&["admin", "backup", "copy.db"]).0, 0);
+    assert_eq!(d.output(&["admin", "backup", "copy.db"]).0, 2);
+    let copy = vramd::store::Store::open(&d.path("copy.db")).unwrap();
+    assert!(copy.job(old).unwrap().is_some());
+
+    kill9(&mut d);
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    let age = "UPDATE job SET ended = ended - 31 * 86400 WHERE id = ?1";
+    db.execute(age, [old]).unwrap();
+    drop(db);
+    d.child = spawn(d.dir.path());
+    d.until("pruned", |s| job(s, old).is_null());
+    assert!(!old_log.exists() && new_log.exists());
+    assert_eq!(history(&d, &[]).len(), 1);
+}
+
+#[test]
+fn version_1_state_is_set_aside_but_unfinished_jobs_are_not_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(dir.path().join("probe.json"), probe([24000, 24000])).unwrap();
+    std::fs::write(dir.path().join("config.toml"), PLAIN).unwrap();
+    let v1 = r#"[{"id":7,"state":"done"},{"id":9,"state":"queued"}]"#;
+    std::fs::write(state.join("jobs.json"), v1).unwrap();
+    std::fs::write(state.join("last_id"), "41").unwrap();
+    let out = command(dir.path()).arg("daemon").output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && err.contains("unfinished jobs") && err.contains("[9]"));
+    assert_eq!(
+        std::fs::read_to_string(state.join("jobs.json")).unwrap(),
+        v1
+    );
+
+    std::fs::write(state.join("jobs.json"), v1.replace("queued", "failed")).unwrap();
+    let child = spawn(dir.path());
+    let d = Daemon { dir, child };
+    d.until("daemon up", |_| true);
+    assert_eq!(d.submit(&["--no-gpu"], "true"), 42);
+    assert!(state.join("jobs.json.v1").exists() && !state.join("jobs.json").exists());
+}

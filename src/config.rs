@@ -225,6 +225,8 @@ pub struct Daemon {
     pub grace_s: u64,
     /// Give each job its own CPU cores.
     pub pin_cpus: bool,
+    /// Days that ended jobs and their logs are kept; 0 keeps them for ever.
+    pub history_days: u64,
 }
 
 impl Default for Daemon {
@@ -233,6 +235,7 @@ impl Default for Daemon {
             dashboard: "127.0.0.1:8787".into(),
             grace_s: 30,
             pin_cpus: false,
+            history_days: 30,
         }
     }
 }

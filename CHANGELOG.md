@@ -2,8 +2,24 @@
 
 ## Unreleased
 
+### Added
+
+- Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
+  acknowledged only once it is on disk. If the database cannot be written (full
+  disk), new jobs are refused and nothing is started, running jobs are still
+  reaped and killed, `status` shows the error, and vramd recovers by itself.
+- `vramd history` (`--state`, `--before`, `--limit`, `--json`) and
+  `vramd admin backup FILE`.
+- `[daemon] history_days` (default 30, 0 for ever): older jobs and their logs
+  are deleted.
+
 ### Changed
 
+- `jobs.json` and `last_id` are no longer used. vramd refuses to start while
+  `jobs.json` holds unfinished jobs: let the old version finish them or cancel
+  them first. Otherwise both files are renamed to `*.v1`, ids continue, and the
+  old jobs and their logs are not shown or pruned.
+- A grace period running over a restart is no longer started again.
 - A request that can never fit (VRAM, cards, RAM, CPUs) is refused at once, exit
   2. A queued job that stops fitting fails after 10 seconds.
 - `--vram 0`, `--ram 0`, `--cpus 0` and absurdly large values are refused, also

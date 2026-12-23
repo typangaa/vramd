@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use vramd::config::{parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::proto::{Ask, Kind};
-use vramd::status::Status;
+use vramd::status::{Past, Status};
 use vramd::{api, client, daemon::Daemon, helper, job_exec, paths};
 
 #[derive(Parser)]
@@ -63,6 +63,21 @@ enum Cmd {
     },
     /// Stop a job.
     Cancel { id: u64 },
+    /// Jobs, newest first, including ended ones.
+    History {
+        #[arg(long, value_parser = ["queued", "running", "stopping", "done", "failed", "cancelled", "timeout"])]
+        state: Option<String>,
+        /// Only ids below this one (the next page).
+        #[arg(long)]
+        before: Option<u64>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the daemon's database.
+    #[command(subcommand)]
+    Admin(Admin),
     /// Print the output of a submitted job.
     Logs {
         id: u64,
@@ -88,6 +103,12 @@ enum Cmd {
     /// First process of a job; reads it from stdin.
     #[command(hide = true)]
     JobExec,
+}
+
+#[derive(Subcommand)]
+enum Admin {
+    /// Write a copy of the database; FILE must not exist.
+    Backup { file: PathBuf },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -305,6 +326,36 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Cmd::Cancel { id } => {
             client::call(&socket, "DELETE", &format!("/v1/jobs/{id}"), Vec::new()).await?;
+        }
+        Cmd::History {
+            state,
+            before,
+            limit,
+            json,
+        } => {
+            let mut path = format!("/v1/history?limit={limit}");
+            if let Some(state) = state {
+                path += &format!("&state={state}");
+            }
+            if let Some(before) = before {
+                path += &format!("&before={before}");
+            }
+            let jobs: Vec<Past> = client::json(&socket, "GET", &path, Vec::new()).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&jobs)?);
+            } else {
+                for Past { job: j, user, .. } in &jobs {
+                    println!(
+                        "{:>4}  {:<9} {:<6} {:<11} {user}  {}  {}",
+                        j.id, j.state, j.kind, j.class, j.name, j.detail
+                    );
+                }
+            }
+        }
+        Cmd::Admin(Admin::Backup { file }) => {
+            let path = std::env::current_dir()?.join(file);
+            let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
+            client::call(&socket, "POST", "/v1/admin/backup", body).await?;
         }
         Cmd::Logs { id, follow: f } => follow(&socket, id, f).await?,
         Cmd::CheckConfig { config } => {
