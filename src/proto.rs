@@ -1,0 +1,71 @@
+//! Messages on the control socket.
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{Class, Request};
+use crate::runner::Limits;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// The client runs the command; the lease lasts as long as its connection.
+    Run,
+    /// The daemon runs the command.
+    Submit,
+    /// Cards held for a person.
+    Hold,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Run => "run",
+            Kind::Submit => "submit",
+            Kind::Hold => "hold",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ask {
+    pub kind: Kind,
+    pub name: String,
+    pub class: Class,
+    #[serde(default)]
+    pub priority: i32,
+    pub request: Request,
+    /// May be told to leave for a more important class.
+    #[serde(default)]
+    pub preemptible: bool,
+    /// Go back into the queue after being preempted (submit only).
+    #[serde(default)]
+    pub requeue: bool,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+}
+
+/// One line of the lease stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "lowercase")]
+pub enum Event {
+    Queued {
+        id: u64,
+    },
+    Waiting {
+        reason: String,
+    },
+    Granted {
+        unit: String,
+        gpus: Vec<u32>,
+        env: Vec<(String, String)>,
+        limits: Limits,
+    },
+    Revoke {
+        grace_s: u64,
+    },
+    Ping,
+}
