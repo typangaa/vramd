@@ -101,6 +101,8 @@ pub struct Daemon {
     fake_users: bool,
     inner: Mutex<Inner>,
     pub keys: crate::gate::Keys,
+    /// Addresses of ours that another program holds.
+    pub unbound: Mutex<BTreeSet<String>>,
     /// Card access last sent to the helper, and when; held while sending.
     #[allow(clippy::type_complexity)]
     devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
@@ -157,7 +159,7 @@ impl Daemon {
             && std::env::var_os("VRAMD_FAKE_USERS").is_some();
         std::fs::create_dir_all(dir.join("jobs")).context("create state dir")?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        let lock = lock_dir(&dir)?;
+        let lock = store::lock(&dir.join("lock"))?;
         let mut store = reconcile::open_store(&dir)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
         let noted = std::fs::read_to_string(dir.join("boot_id")).ok();
@@ -236,6 +238,7 @@ impl Daemon {
         Ok(Arc::new(Self {
             keys: Arc::new(std::sync::RwLock::new(inner.store.hashes()?)),
             runner,
+            unbound: Mutex::default(),
             config,
             dir,
             system,

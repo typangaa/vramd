@@ -100,7 +100,9 @@ pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
     let (user, at) = (user_name(caller.uid), now());
     let mut held = SESSIONS.lock().unwrap();
     held.retain(|_, s| s.until > at);
-    if c.dashboard.is_empty() || held.len() >= CAP {
+    // No link while another program may be the one that answers on it.
+    let ours = !c.dashboard.is_empty() && !d.unbound.lock().expect("lock").contains(&c.dashboard);
+    if !ours || held.len() >= CAP {
         return Err(Fail(
             StatusCode::BAD_REQUEST,
             "the web interface is off or busy".into(),

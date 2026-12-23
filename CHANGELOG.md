@@ -51,10 +51,6 @@ Read [Upgrading from 1.x](README.md#upgrading-from-1x) first.
 - A reboot no longer marks `--requeue` jobs as failed, and queued jobs are not
   started while the machine goes down.
 
-### Known problems
-
-- `[[service]]` in multi-user mode: the server is taken for dead and stopped.
-
 ## 1.0.0
 
 First release.

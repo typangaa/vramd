@@ -273,7 +273,7 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    bail!("another vramd is using {}", path.display())
+    bail!("{} is in use by another vramd", path.display())
 }
 
 impl Store {

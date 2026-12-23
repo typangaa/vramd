@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::config::Control;
+use crate::config::{Control, Service};
 use crate::helper::{self, Grant, Reply, Request, UnitKind};
 use crate::job_exec::Spec;
 use crate::model::Class;
@@ -335,16 +335,18 @@ impl Runner {
         false
     }
 
-    pub async fn service(&self, control: &Control, start: bool) -> Result<()> {
-        let c = match control {
-            Control::Systemd { systemd, user } => {
+    pub async fn service(&self, cfg: &Service, start: bool) -> Result<()> {
+        // We may not run systemctl for the system or for others; the helper may.
+        if let (Runner::Helper(socket), Control::Systemd { .. }) = (self, &cfg.control) {
+            let name = cfg.name.clone();
+            return ask(socket, &Request::Service { name, start })
+                .await
+                .map(drop);
+        }
+        let c = match &cfg.control {
+            Control::Systemd { systemd, .. } => {
                 let mut c = Command::new("systemctl");
-                if let Some(u) = user {
-                    c.args(["--user", &format!("--machine={u}@.host")]);
-                } else if !matches!(self, Runner::Helper(_)) {
-                    c.arg("--user");
-                }
-                c.args([if start { "start" } else { "stop" }, systemd]);
+                c.args(["--user", if start { "start" } else { "stop" }, systemd]);
                 c
             }
             Control::Command { command } => {

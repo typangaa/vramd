@@ -122,6 +122,10 @@ impl Daemon {
             Ok(rows) => jobs.extend(rows.iter().map(|r| (r.id, self.entry(r)))),
             Err(e) => error = Some(format!("cannot read the history: {e:#}")),
         }
+        let unbound = self.unbound.lock().expect("lock").clone();
+        if let Some(addr) = unbound.first() {
+            error.get_or_insert(format!("another program holds {addr}, which we listen on"));
+        }
         let mut others = Vec::new();
         for (&id, j) in &inner.jobs {
             if who.may(j.rec.uid) {
@@ -141,7 +145,10 @@ impl Daemon {
             .iter()
             .map(|s| status::ServiceStatus {
                 name: s.cfg.name.clone(),
-                state: format!("{:?}", s.handle.state()).to_lowercase(),
+                state: match unbound.contains(&s.cfg.listen) {
+                    true => "unavailable".into(),
+                    false => format!("{:?}", s.handle.state()).to_lowercase(),
+                },
                 gpus: s.cfg.gpus.clone(),
                 vram_mib: s.cfg.vram,
                 current_mib: if s.active { s.size(snap) } else { 0 },

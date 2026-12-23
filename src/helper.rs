@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{fchown, DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
+use crate::config::{Config, Control};
 use crate::job_exec::{Spec, MAX_SPEC};
 use crate::model::{Class, MAX_CARDS, MAX_CPUS, MAX_MIB};
 use crate::runner::{self, Limits};
@@ -128,6 +130,8 @@ pub enum Request {
     /// Who may open which card (by UUID): the complete state, so repeating it
     /// repairs anything. Unnamed cards close; ignored unless enforcing.
     Devices { cards: BTreeMap<String, Vec<u32>> },
+    /// Start or stop the server of a configured service, by its name there.
+    Service { name: String, start: bool },
     /// Every vramd unit systemd knows.
     Show {},
     /// Part of a job's log, from `offset`.
@@ -184,6 +188,8 @@ pub struct Settings {
     pub gpu_proc: PathBuf,
     /// `/dev`
     pub dev: PathBuf,
+    /// The daemon's configuration, for the units it may have started and stopped.
+    pub config: PathBuf,
     /// Enforce device access, always admitting these users.
     pub enforce: Option<Vec<String>>,
 }
@@ -419,6 +425,7 @@ impl Helper {
                     reply.enforced = true;
                 }
             }
+            Request::Service { name, start } => self.service(&name, start).await?,
             Request::Show {} => {
                 let text = systemctl(&[
                     "show",
@@ -450,6 +457,26 @@ impl Helper {
             }
         }
         Ok((reply, data))
+    }
+
+    /// The unit and its user come from a file only root can write.
+    async fn service(&self, name: &str, start: bool) -> Result<()> {
+        let file = &self.set.config;
+        let meta = std::fs::metadata(file)?;
+        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            bail!("{} must be writable by root alone", file.display());
+        }
+        let mut services = Config::load(file)?.services.into_iter();
+        let control = services.find(|s| s.name == name).map(|s| s.control);
+        let Some(Control::Systemd { systemd, user }) = control else {
+            bail!("no systemd service {name:?} in {}", file.display());
+        };
+        let machine = user.map(|u| format!("--machine={u}@.host"));
+        let mut args = vec![if start { "start" } else { "stop" }, "--", &systemd];
+        if let Some(machine) = &machine {
+            args.splice(0..0, ["--user", machine]);
+        }
+        systemctl(&args).await.map(drop)
     }
 
     /// The owner is in the name, so a reused id never shows another user's log.
@@ -1087,6 +1114,7 @@ mod tests {
             let socket = dir.path().join(format!("sock{i}"));
             let helper = Arc::new(Helper {
                 set: Settings {
+                    config: "/nonexistent".into(),
                     run_dir: dir.path().into(),
                     log_dir: dir.path().into(),
                     gpu_proc: dir.path().into(),
@@ -1115,6 +1143,7 @@ mod tests {
         std::fs::create_dir(dir.path().join("spec")).unwrap();
         let make = || Helper {
             set: Settings {
+                config: "/nonexistent".into(),
                 run_dir: dir.path().into(),
                 log_dir: dir.path().into(),
                 gpu_proc: dir.path().into(),
@@ -1144,6 +1173,7 @@ mod tests {
                 gpu_proc: dir.path().into(),
                 dev: dir.path().into(),
                 enforce: None,
+                config: "/nonexistent".into(),
             },
             exe: PathBuf::new(),
             allowed_uid: 0,

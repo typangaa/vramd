@@ -303,10 +303,14 @@ the server with an API key of its own and give vramd the same key in
 
 ### LLM servers in multi-user mode
 
-`[[service]]` in system mode does not work reliably yet: the daemon asks the
-root helper whether the unit is alive, the helper only knows vramd's own units,
-and the server is taken for dead. `control.user` also needs rights the `vramd`
-user does not have. Run LLM servers under a single-user daemon for now.
+The admin describes them in `/etc/vramd/config.toml`; users cannot. The unit is
+a system unit, or a user's own with `control = { systemd = "llm.service",
+user = "alice" }`. The root helper starts and stops only units named in that
+file, which must be writable by root alone. `control = { command = ... }` is
+refused in this mode.
+
+A port that another program holds does not stop the daemon: that service shows as
+`unavailable` in `vramd status`, the rest works, and vramd keeps trying.
 
 ## Web interface and metrics
 
