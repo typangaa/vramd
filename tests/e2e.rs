@@ -1986,3 +1986,19 @@ fn a_log_that_cannot_be_written_stops_nothing() {
     let detail = s["services"][0]["detail"].to_string();
     assert!(detail.contains("stop failed (try 3/3)"), "{detail}");
 }
+
+#[test]
+fn status_into_a_closed_pipe_does_not_panic() {
+    let d = Daemon::start(PLAIN);
+    let mut status = d
+        .command()
+        .arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(status.stdout.take());
+    let out = status.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+}
