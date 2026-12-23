@@ -1985,3 +1985,18 @@ fn a_queued_job_above_a_lowered_quota_fails() {
     let detail = job(&status, two)["detail"].clone();
     assert_eq!(detail, "never fits: above your limit of 1 cards");
 }
+
+#[test]
+fn spent_card_hours_do_not_hold_cpu_only_jobs() {
+    let config = format!("{PLAIN}history_days = 90\n[limits]\ngpu_hours = 0.0001\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "sleep 1");
+    d.job_state(first, "done");
+    // Usage is worked out again when the daemon starts.
+    d.restart("-KILL");
+    let card = d.submit(&["--gpu", "0"], "true");
+    let cpu = d.submit(&["--no-gpu"], "true");
+    let status = d.job_state(cpu, "done");
+    let detail = job(&status, card)["detail"].to_string();
+    assert!(detail.contains("card-hours"), "{detail}");
+}

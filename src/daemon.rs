@@ -544,7 +544,7 @@ impl Daemon {
                 // Nothing starts before its dependencies are met.
                 held: match j.rec.eligible {
                     None => Some(j.rec.detail.clone()),
-                    Some(_) => limits::hours_block(inner, j.rec.uid),
+                    Some(_) => limits::hours_block(inner, &j.rec),
                 },
             })
             .collect();
