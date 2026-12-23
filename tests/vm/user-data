@@ -1,0 +1,9 @@
+#cloud-config
+disable_root: false
+ssh_pwauth: false
+users:
+  - name: root
+    ssh_authorized_keys: ["@KEY@"]
+  - { name: alice, shell: /bin/bash }
+  - { name: bob, shell: /bin/bash }
+  - { name: carol, shell: /bin/bash, groups: [sudo] }

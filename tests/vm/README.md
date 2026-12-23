@@ -1,0 +1,38 @@
+# VM tests
+
+```sh
+tests/vm/run.sh
+```
+
+Builds the release binary, boots an Ubuntu 24.04 cloud image under QEMU/KVM,
+runs `before/*.sh`, reboots, runs `after/*.sh`, shuts the VM down and exits
+non-zero if any script failed. Real root, systemd and several users; nothing on
+the host needs sudo.
+
+Needs `/dev/kvm`, `qemu-system-x86_64`, `qemu-img`, `ssh`, `python3`, `curl`.
+The first run downloads the image (about 600 MB) into `~/.cache/vramd-vm/` and
+checks it against the published SHA256SUMS. Delete the image there to get a newer
+one.
+
+## Writing a test
+
+Add `before/NN-name.sh` or `after/NN-name.sh`. Each runs in the guest as root
+with `bash -euo pipefail`, has 120 s, and passes if it exits 0. Scripts run in
+name order on the same machine; to carry a value over the reboot, write it under
+`/root`. [`lib.sh`](lib.sh) has `as USER CMD...`, `eq`, `wait_for`, `submit`,
+`job` and `job_state`.
+
+Users: `alice` (runs vramd in user mode, set up by `setup.sh`), `bob`, `carol`
+(in `sudo`). The GPUs are a fake probe in `/etc/vramd/probe.json`.
+
+## Settings
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `VRAMD_BIN` | test this binary instead of building one | |
+| `VRAMD_VM_MEM`, `VRAMD_VM_CPUS` | guest size | `4G`, `4` |
+| `VRAMD_VM_CACHE` | images and VM disks | `~/.cache/vramd-vm` |
+| `VRAMD_VM_KEEP` | keep the disk, key and console log of the run | off |
+
+The binary is built on the host, so the host's glibc must not be newer than the
+guest's (2.39). Otherwise build a static one and set `VRAMD_BIN`.
