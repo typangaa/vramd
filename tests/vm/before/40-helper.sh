@@ -41,7 +41,7 @@ secret=hunter2-topsecret
 env="[[\"PATH\",\"/usr/bin:/bin\"],[\"SECRET\",\"$secret\"]]"
 ok "$(start_job 101 "$alice" /home/alice '["GPU-a"]' \
     '["sh","-c","id; pwd; echo secret=$SECRET; cat; sleep 600; :"]' "$env")"
-wait_for "job output" grep -q "secret=$secret" /var/log/vramd/101.log
+wait_for "job output" grep -q "secret=$secret" "/var/log/vramd/101.$alice.log"
 out=$(job_log 101)
 eq "uid and groups" "$(echo "$out" | sed -n 1p)" "$(runuser -u alice -- id)"
 [[ $out == *grp-a* ]] || fail "supplementary group missing: $out"
@@ -63,13 +63,13 @@ pid=$(systemctl show -p MainPID --value $unit)
 as_bob cat "/proc/$pid/cmdline" >/dev/null || fail "bob cannot read cmdline at all: test is wrong"
 if as_bob cat "/proc/$pid/environ" 2>/dev/null; then fail "bob read her environment"; fi
 tr '\0' '\n' <"/proc/$pid/environ" | grep -q "SECRET=$secret" || fail "the job lost its environment"
-if as_bob cat /var/log/vramd/101.log 2>/dev/null; then fail "bob read her log"; fi
+if as_bob cat "/var/log/vramd/101.$alice.log" 2>/dev/null; then fail "bob read her log"; fi
 if as_bob ls /run/vramd-helper 2>/dev/null; then fail "bob listed the helper directory"; fi
 
 ok '{"verb":"reap","id":101,"kind":"job"}'
-[ -f /var/log/vramd/101.log ] || fail "reap removed the log without being asked"
-ok '{"verb":"reap","id":101,"kind":"job","drop_log":true}'
-[ ! -e /var/log/vramd/101.log ] || fail "log kept"
+[ -f "/var/log/vramd/101.$alice.log" ] || fail "reap removed the log without being asked"
+drop 101
+[ ! -e "/var/log/vramd/101.$alice.log" ] || fail "log kept"
 
 # Exit status is kept until reaped.
 ok "$(start_job 102 "$alice" /home/alice '[]' '["sh","-c","exit 3"]')"

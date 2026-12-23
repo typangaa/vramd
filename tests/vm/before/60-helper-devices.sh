@@ -40,8 +40,8 @@ ok "$(start_job 302 "$alice" / '[]' '["python3","/usr/local/lib/probe.py"]')"
 wait_for "job" unit_is 302 exited
 eq "job without cards" "$(job_log 302)" "$none"
 refused "$(start_job 303 "$alice" / '["GPU-nope"]' '["true"]')"
-ok '{"verb":"reap","id":301,"kind":"job","drop_log":true}'
-ok '{"verb":"reap","id":302,"kind":"job","drop_log":true}'
+drop 301
+drop 302
 
 # Adoption: a process alice already runs moves into a limited scope.
 adopt() {

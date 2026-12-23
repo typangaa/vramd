@@ -51,12 +51,12 @@ ${HOME}
 ; id
 $$'
 [ ! -e /tmp/pwned ] || fail "something was expanded"
-ok '{"verb":"reap","id":203,"kind":"job","drop_log":true}'
+drop 203
 
 # Links. Nobody but root can plant one where the helper works...
 echo original >/root/victim
 for user in vramd alice bob; do
-    for path in /var/log/vramd/204.log /run/vramd-helper/spec/204; do
+    for path in "/var/log/vramd/204.$alice.log" /run/vramd-helper/spec/204; do
         if runuser -u "$user" -- ln -s /root/victim "$path" 2>/dev/null; then fail "$user planted $path"; fi
     done
 done
@@ -66,13 +66,16 @@ runuser -u alice -- ln -s /root/victim /tmp/204
 ok "$(start_job 204 "$alice" /home/alice '[]' '["sh","-c","echo hi >204.log || true"]')"
 wait_for "job" unit_is 204 exited
 eq "victim after a job" "$(cat /root/victim)" original
-ok '{"verb":"reap","id":204,"kind":"job","drop_log":true}'
+drop 204
 # ...and even one planted by root is not written through or read.
 ln -s /root/victim /run/vramd-helper/spec/205
+refused "$(start_job 205 "$alice" /home/alice '[]' '["true"]')"
+drop 205
 ok "$(start_job 205 "$alice" /home/alice '[]' '["true"]')"
 eq "victim after a spec link" "$(cat /root/victim)" original
-ln -s /root/victim /var/log/vramd/206.log
-refused '{"verb":"log","id":206,"max":100}'
-ok '{"verb":"reap","id":205,"kind":"job","drop_log":true}'
-ok '{"verb":"reap","id":206,"kind":"job","drop_log":true}'
+ln -s /root/victim "/var/log/vramd/206.$alice.log"
+refused "{\"verb\":\"log\",\"id\":206,\"uid\":$alice,\"max\":100}"
+refused "$(start_job 206 "$alice" / '[]' '["true"]')"
+drop 205
+drop 206
 eq "victim after reap" "$(cat /root/victim)" original

@@ -81,6 +81,9 @@ enum Cmd {
         gpu_proc: PathBuf,
         #[arg(long, default_value = "/dev")]
         dev: PathBuf,
+        /// Start no job for members of this group (repeatable).
+        #[arg(long, value_name = "NAME")]
+        refuse_group: Vec<String>,
     },
     /// First process of a job; reads it from stdin.
     #[command(hide = true)]
@@ -309,14 +312,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let c = Config::load(&path)?;
             println!("{}: ok, {} service(s)", path.display(), c.services.len());
         }
-        Cmd::Helper { gpu_proc, dev } => {
-            helper::run(helper::Settings {
+        Cmd::Helper {
+            gpu_proc,
+            dev,
+            refuse_group,
+        } => {
+            let settings = helper::Settings {
                 run_dir: helper::RUN_DIR.into(),
                 log_dir: helper::LOG_DIR.into(),
                 gpu_proc,
                 dev,
-            })
-            .await?;
+            };
+            helper::run(settings, &refuse_group).await?;
         }
         Cmd::JobExec => {
             let (code, e) = job_exec::run();

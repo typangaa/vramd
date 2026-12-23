@@ -60,4 +60,9 @@ unit_field() {
 }
 unit_is() { [ "$(unit_field "$1" sub)" = "$2" ]; }
 # A job's log through the helper (the reply's first line is the header).
-job_log() { helper "{\"verb\":\"log\",\"id\":$1,\"max\":65536}" | tail -n +2; }
+# job_log ID [USER], alice by default.
+job_log() {
+    helper "{\"verb\":\"log\",\"id\":$1,\"uid\":$(id -u "${2:-alice}"),\"max\":65536}" | tail -n +2
+}
+# drop ID: reap a job of alice's and delete its log.
+drop() { ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\",\"drop_log\":$(id -u alice)}"; }

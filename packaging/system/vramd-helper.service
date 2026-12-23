@@ -10,6 +10,10 @@ Group=vramd
 # /dev/nvidia-uvm must exist before a job's device filter can name it.
 ExecStartPre=-+/usr/bin/nvidia-modprobe -u -c=0
 ExecStart=/usr/bin/vramd helper
+# Members of these groups can usually become root, and a compromised daemon can
+# start jobs as them. To start no job for such users, use this line instead
+# (every group named must exist):
+# ExecStart=/usr/bin/vramd helper --refuse-group docker --refuse-group lxd --refuse-group disk --refuse-group sudo
 Restart=on-failure
 RuntimeDirectory=vramd-helper
 RuntimeDirectoryMode=0750
