@@ -1,0 +1,17 @@
+#!/bin/sh
+# Only `purge` deletes data, configuration and the user; removal and upgrade keep
+# /var/lib/vramd (the job store).
+set -e
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || true
+fi
+if [ "$1" = purge ]; then
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper purge vramd-helper.service vramd.service >/dev/null || true
+        deb-systemd-helper unmask vramd-helper.service vramd.service >/dev/null || true
+    fi
+    rm -rf /var/lib/vramd /var/log/vramd /etc/vramd
+    if getent passwd vramd >/dev/null; then userdel vramd || true; fi
+    if getent group vramd >/dev/null; then groupdel vramd || true; fi
+fi
+exit 0

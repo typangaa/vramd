@@ -1,0 +1,28 @@
+#!/bin/sh
+# Create the vramd user, enable and (re)start both units. Safe to run twice.
+set -e
+[ "$1" = configure ] || exit 0
+
+if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers vramd.conf
+fi
+
+# Like debhelper's snippets: deb-systemd-helper/-invoke honour policy-rc.d and
+# the admin's choice to disable a unit; plain systemctl otherwise.
+if command -v deb-systemd-helper >/dev/null 2>&1; then
+    deb-systemd-helper unmask vramd-helper.service vramd.service >/dev/null || true
+    deb-systemd-helper enable vramd-helper.service vramd.service >/dev/null || true
+fi
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload
+    # The helper goes first; the daemon only Wants it.
+    if [ -z "$2" ]; then action=start; else action=try-restart; fi
+    for unit in vramd-helper vramd; do
+        if command -v deb-systemd-invoke >/dev/null 2>&1; then
+            deb-systemd-invoke "$action" "$unit.service" || echo "vramd: could not $action $unit" >&2
+        else
+            systemctl "$action" "$unit.service" || echo "vramd: could not $action $unit" >&2
+        fi
+    done
+fi
+exit 0

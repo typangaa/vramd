@@ -73,7 +73,7 @@ sys() {
     local user=$1
     shift
     runuser -u "$user" -- env HOME="/home/$user" USER="$user" PATH=/usr/bin:/bin \
-        sh -c 'cd && exec "$@"' sh /usr/local/bin/vramd "$@"
+        sh -c 'cd && exec "$@"' sh "${VRAMD_PATH:-/usr/local/bin/vramd}" "$@"
 }
 # sjob ID FIELD, as the admin sees it.
 sjob() {
