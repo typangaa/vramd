@@ -34,7 +34,7 @@ pub(super) struct Server {
 impl Server {
     pub fn unit(&self) -> Option<&str> {
         match &self.cfg.control {
-            Control::Systemd(u) => Some(u),
+            Control::Systemd { systemd, .. } => Some(systemd),
             Control::Command { .. } => None,
         }
     }

@@ -244,6 +244,18 @@ async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response 
     }
 }
 
+async fn key_new(State(d): App, who: Caller) -> Response {
+    reply(d.new_key(&who))
+}
+
+async fn key_list(State(d): App, who: Caller) -> Response {
+    reply(d.list_keys(&who))
+}
+
+async fn key_revoke(State(d): App, who: Caller, UrlPath(id): UrlPath<i64>) -> Response {
+    reply(d.revoke_key(&who, id))
+}
+
 #[derive(serde::Deserialize)]
 struct Exit {
     code: i32,
@@ -387,6 +399,8 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
+        .route("/v1/keys", post(key_new).get(key_list))
+        .route("/v1/keys/{id}", delete(key_revoke))
         // A job must fit one request to the helper.
         .layer(DefaultBodyLimit::max(MAX_SPEC as usize - 65536))
         .with_state(d)
@@ -461,6 +475,17 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             .await
             .with_context(|| format!("service {}: {}", cfg.name, cfg.listen))?;
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
+        let access = crate::gate::Access {
+            keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
+            backend_key: cfg
+                .backend_key_file
+                .as_ref()
+                .map(|f| {
+                    anyhow::Ok(format!("Bearer {}", std::fs::read_to_string(f)?.trim()).parse()?)
+                })
+                .transpose()
+                .context("backend_key_file")?,
+        };
         tokio::spawn(crate::gate::serve(
             listener,
             cfg.backend,
@@ -473,6 +498,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
                 .collect(),
             Duration::from_secs(cfg.max_hold_s),
             Duration::from_secs(cfg.response_timeout_s),
+            access,
         ));
     }
 

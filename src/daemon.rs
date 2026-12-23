@@ -95,6 +95,7 @@ pub struct Daemon {
     /// Tests may claim to be another user, see [`Daemon::caller`].
     fake_users: bool,
     inner: Mutex<Inner>,
+    pub keys: crate::gate::Keys,
     kick: Notify,
     /// We are exiting: a dropped lease says nothing about its client.
     closing: AtomicBool,
@@ -116,8 +117,8 @@ fn now() -> u64 {
 impl Daemon {
     pub fn new(config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
         use std::os::unix::fs::PermissionsExt;
-        if system && !config.services.is_empty() {
-            bail!("system mode does not run LLM servers yet: remove [[service]]");
+        for s in &config.services {
+            s.check_mode(system)?;
         }
         let admin_group = access::group_id(&config.daemon.admin_group)?;
         let runner = match system {
@@ -199,6 +200,7 @@ impl Daemon {
         };
         inner.sync();
         Ok(Arc::new(Self {
+            keys: Arc::new(std::sync::RwLock::new(inner.store.hashes()?)),
             runner,
             config,
             dir,

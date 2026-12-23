@@ -252,6 +252,31 @@ impl Daemon {
         Ok(past.collect())
     }
 
+    pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
+        let mut raw = [0u8; 32];
+        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
+        let key = format!("vk_{}", raw.map(|b| format!("{b:02x}")).concat());
+        let hash = crate::gate::hash_key(&key);
+        let id = self.lock().store.add_key(&hash, who.uid)?;
+        self.keys.write().expect("lock").insert(hash, who.uid);
+        Ok((id, key))
+    }
+
+    pub fn list_keys(&self, who: &Caller) -> Result<Vec<(i64, u32)>> {
+        let keys = self.lock().store.keys((!who.admin).then_some(who.uid))?;
+        Ok(keys.into_iter().map(|(id, uid, _)| (id, uid)).collect())
+    }
+
+    pub fn revoke_key(&self, who: &Caller, id: i64) -> Result<()> {
+        let inner = self.lock();
+        let revoked = inner
+            .store
+            .revoke_key(id, (!who.admin).then_some(who.uid))?;
+        anyhow::ensure!(revoked, "no key {id}");
+        *self.keys.write().expect("lock") = inner.store.hashes()?;
+        Ok(())
+    }
+
     /// A consistent copy of the database. The scheduler waits meanwhile.
     pub fn backup(&self, who: &Caller, dest: &Path) -> Result<()> {
         if !who.admin {

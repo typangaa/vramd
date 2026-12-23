@@ -58,6 +58,7 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
   since INTEGER NOT NULL);
 ",
     "CREATE INDEX job_array ON job(array_id);",
+    "CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL);",
 ];
 
 const DAY: u64 = 86_400;
@@ -443,6 +444,32 @@ impl Store {
     pub fn job(&self, id: u64) -> Result<Option<Job>> {
         let sql = format!("{SELECT} WHERE job.id = ?1");
         Ok(self.jobs(&sql, [id])?.pop())
+    }
+
+    pub fn add_key(&self, hash: &str, uid: u32) -> Result<i64> {
+        let sql = "INSERT INTO gate_key(hash, uid) VALUES (?1, ?2) RETURNING id";
+        Ok(self.conn.query_row(sql, params![hash, uid], |r| r.get(0))?)
+    }
+
+    /// `(id, uid, hash)` of a user's keys, or of all when `uid` is `None`.
+    pub fn keys(&self, uid: Option<u32>) -> Result<Vec<(i64, u32, String)>> {
+        let sql = "SELECT id, uid, hash FROM gate_key WHERE ?1 IS NULL OR uid = ?1 ORDER BY id";
+        let mut q = self.conn.prepare(sql)?;
+        let rows = q.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn hashes(&self) -> Result<std::collections::HashMap<String, u32>> {
+        Ok(self
+            .keys(None)?
+            .into_iter()
+            .map(|(_, u, h)| (h, u))
+            .collect())
+    }
+
+    pub fn revoke_key(&self, id: i64, uid: Option<u32>) -> Result<bool> {
+        let sql = "DELETE FROM gate_key WHERE id = ?1 AND (?2 IS NULL OR uid = ?2)";
+        Ok(self.conn.execute(sql, params![id, uid])? > 0)
     }
 
     /// Every unfinished job, oldest first: what to restore at start.

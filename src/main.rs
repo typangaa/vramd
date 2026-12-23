@@ -148,6 +148,19 @@ enum Cmd {
     /// First process of a job; reads it from stdin.
     #[command(hide = true)]
     JobExec,
+    /// Manage keys for the LLM gates.
+    #[command(subcommand)]
+    Key(KeyCmd),
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Make a key and print it once.
+    New,
+    /// List your keys (an admin: all).
+    List,
+    /// Remove a key at once.
+    Revoke { id: i64 },
 }
 
 #[derive(Subcommand)]
@@ -468,6 +481,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 enforce: enforce_devices.then_some(always),
             };
             helper::run(settings, &refuse_group).await?;
+        }
+        Cmd::Key(KeyCmd::New) => {
+            let (_, key): (i64, String) = client::json(&socket, "POST", "/v1/keys", vec![]).await?;
+            println!("{key}");
+        }
+        Cmd::Key(KeyCmd::List) => {
+            let keys: Vec<(i64, u32)> = client::json(&socket, "GET", "/v1/keys", vec![]).await?;
+            keys.iter()
+                .for_each(|(id, uid)| println!("{id:>4}  uid {uid}"));
+        }
+        Cmd::Key(KeyCmd::Revoke { id }) => {
+            client::call(&socket, "DELETE", &format!("/v1/keys/{id}"), vec![]).await?;
         }
         Cmd::JobExec => {
             let (code, e) = job_exec::run();

@@ -1591,3 +1591,26 @@ fn a_drained_card_gets_no_new_work_and_stays_drained_over_a_restart() {
     assert_eq!(d.output(&["undrain", "GPU-0"]).0, 0);
     d.job_state(waiting, "done");
 }
+
+#[test]
+fn keys_are_each_users_own() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let made = request(&d, ALICE, "POST", "/v1/keys", "");
+    assert!(
+        made.starts_with("HTTP/1.1 200") && made.contains("\"vk_"),
+        "{made}"
+    );
+    let id = made.split(['[', ',']).nth(1).unwrap();
+    assert!(!request(&d, BOB, "GET", "/v1/keys", "").contains("vk_"));
+    assert!(request(&d, BOB, "GET", "/v1/keys", "").contains("[]"));
+    assert!(request(&d, ALICE, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    let path = format!("/v1/keys/{id}");
+    assert!(request(&d, BOB, "DELETE", &path, "").starts_with("HTTP/1.1 400"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    assert!(request(&d, ALICE, "DELETE", &path, "").starts_with("HTTP/1.1 200"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains("[]"));
+    // The CLI prints the key once.
+    let (code, out) = d.output(&["key", "new"]);
+    assert!(code == 0 && out.trim().starts_with("vk_"), "{out}");
+}

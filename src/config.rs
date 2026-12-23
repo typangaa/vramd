@@ -391,16 +391,30 @@ impl Default for Defaults {
     }
 }
 
+/// `{ systemd = "x.service", user = "alice" }` or `{ command = { start, stop } }`.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(untagged, deny_unknown_fields)]
 pub enum Control {
-    /// A systemd user unit.
-    Systemd(String),
-    /// Commands that start and stop the server. Both must return.
-    Command {
-        start: Vec<String>,
-        stop: Vec<String>,
+    Systemd {
+        systemd: String,
+        user: Option<String>,
     },
+    Command {
+        command: Cmds,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Cmds {
+    pub start: Vec<String>,
+    pub stop: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    None,
+    Key,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -444,6 +458,8 @@ pub struct Service {
     pub min_vram: Option<u64>,
     pub resize: Option<Hook>,
     pub restore: Option<Hook>,
+    pub auth: Option<Auth>,
+    pub backend_key_file: Option<std::path::PathBuf>,
 }
 
 fn d_health() -> String {
@@ -496,6 +512,21 @@ impl Service {
     pub fn class(&self) -> Class {
         Class::Service
     }
+
+    pub fn keyed(&self, system: bool) -> bool {
+        self.auth.map_or(system, |a| a == Auth::Key)
+    }
+
+    pub fn check_mode(&self, system: bool) -> Result<()> {
+        let local = self.listen.starts_with("localhost:")
+            || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
+        let bad = match &self.control {
+            Control::Command { .. } if system => "system mode needs a systemd control",
+            _ if system && !self.keyed(true) && !local => "auth = none needs a loopback listen",
+            _ => return Ok(()),
+        };
+        bail!("service {:?}: {bad}", self.name)
+    }
 }
 
 impl Config {
@@ -533,8 +564,8 @@ impl Config {
             }
             s.check_elastic()
                 .with_context(|| format!("service {:?}", s.name))?;
-            if let Control::Command { start, stop } = &s.control {
-                if start.is_empty() || stop.is_empty() {
+            if let Control::Command { command: c } = &s.control {
+                if c.start.is_empty() || c.stop.is_empty() {
                     bail!("service {:?}: start and stop must not be empty", s.name);
                 }
             }
@@ -638,6 +669,35 @@ mod tests {
     fn example_config_parses() {
         let c = Config::parse(include_str!("../examples/vramd.toml")).unwrap();
         assert_eq!(c.services.len(), 1);
+    }
+
+    #[test]
+    fn system_mode_checks_the_gate_and_control() {
+        let svc = |extra: &str, control: &str| {
+            let t = format!("[[service]]\nname='a'\ngpus=[0]\nvram='1G'\nbackend='1:2'\n{extra}\ncontrol={control}");
+            Config::parse(&t).unwrap().services.remove(0)
+        };
+        let unit = "{systemd='x.service'}";
+        assert!(svc("listen='127.0.0.1:1'", unit).check_mode(true).is_ok());
+        assert!(svc("listen='0.0.0.0:1'", unit).check_mode(true).is_ok());
+        assert!(svc("listen='0.0.0.0:1'\nauth='none'", unit)
+            .check_mode(true)
+            .is_err());
+        assert!(svc("listen='0.0.0.0:1'\nauth='none'", unit)
+            .check_mode(false)
+            .is_ok());
+        assert!(svc("listen='127.0.0.1:1'\nauth='none'", unit)
+            .check_mode(true)
+            .is_ok());
+        assert!(svc("listen='1:1'", unit).keyed(true));
+        assert!(!svc("listen='1:1'", unit).keyed(false));
+        let user = "{systemd='x.service', user='alice'}";
+        assert!(svc("listen='1:1'", user).check_mode(true).is_ok());
+        let typo = "[[service]]\nname='a'\ngpus=[0]\nvram='1G'\nlisten='1:1'\nbackend='1:2'\ncontrol={systemd='x', usr='a'}";
+        assert!(Config::parse(typo).is_err());
+        let cmd = "{command={start=['a'],stop=['b']}}";
+        assert!(svc("listen='1:1'", cmd).check_mode(true).is_err());
+        assert!(svc("listen='1:1'", cmd).check_mode(false).is_ok());
     }
 
     #[test]
