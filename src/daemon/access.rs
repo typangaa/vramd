@@ -139,6 +139,7 @@ impl Daemon {
                 state: format!("{:?}", s.handle.state()).to_lowercase(),
                 gpus: s.cfg.gpus.clone(),
                 vram_mib: s.cfg.vram,
+                current_mib: if s.active { s.size(snap) } else { 0 },
                 in_flight: s.handle.in_flight(),
                 waiting: s.handle.waiting(),
                 listen: s.cfg.listen.clone(),

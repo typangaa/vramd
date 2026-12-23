@@ -246,8 +246,8 @@ fn print_status(s: &Status) {
     );
     for v in &s.services {
         println!(
-            "service {}  {}  cards {:?}  {} in flight, {} waiting  {}",
-            v.name, v.state, v.gpus, v.in_flight, v.waiting, v.detail
+            "service {}  {}  cards {:?}  {}/{} MiB  {} in flight, {} waiting  {}",
+            v.name, v.state, v.gpus, v.current_mib, v.vram_mib, v.in_flight, v.waiting, v.detail
         );
     }
     for j in &s.jobs {

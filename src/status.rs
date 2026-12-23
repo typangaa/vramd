@@ -58,6 +58,9 @@ pub struct ServiceStatus {
     pub state: String,
     pub gpus: Vec<u32>,
     pub vram_mib: u64,
+    /// What it holds now; below `vram_mib` when shrunk, 0 when stopped.
+    #[serde(default)]
+    pub current_mib: u64,
     pub in_flight: usize,
     pub waiting: usize,
     pub listen: String,

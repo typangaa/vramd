@@ -131,6 +131,19 @@ started again.
 A job without `--vram` needs an empty card (at most `[headroom] idle` in use),
 whoever is using it. `hold` takes the card regardless.
 
+### Elastic servers
+
+With `min_vram`, `resize` and `restore` (see the example config), a server that
+can change its VRAM while running (Strata's `POST /v1/vram`) is shrunk to make
+room for a job instead of being stopped, under the same yield rules, and grown
+back when nobody waits. Requests are held during a resize. vramd checks the
+measured size; a server that refuses or does not get there is stopped instead.
+It must be a systemd unit on one card. `vramd status` shows current/full size.
+
+Sharing a card is not free: with a Strata server and a CUDA job both computing
+on one RTX 4090, each ran at roughly half speed (decode about 138 to 52 tok/s,
+matmul 109 to 50 per second).
+
 ## Dashboard
 
 `http://127.0.0.1:8787`, metrics on `/metrics`. It is read-only and has no

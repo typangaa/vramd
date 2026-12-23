@@ -3,6 +3,7 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod elastic;
 pub mod gate;
 pub mod helper;
 pub mod job_exec;

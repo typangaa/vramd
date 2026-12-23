@@ -43,6 +43,62 @@ fn size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
     }
 }
 
+fn some_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    size(d).map(Some)
+}
+
+/// How to tell a running server to change its VRAM. `{target_mib}` is what it
+/// should use; `{free_mib}` what it must leave free on its card (Strata).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hook {
+    /// Sent to `backend`; any status but 2xx is a refusal.
+    Http {
+        path: String,
+        #[serde(default = "d_method")]
+        method: String,
+        #[serde(default)]
+        body: String,
+    },
+    /// Exit 0 on success.
+    Command(Vec<String>),
+}
+
+fn d_method() -> String {
+    "POST".into()
+}
+
+/// Replace the placeholders of a hook template.
+pub fn fill(template: &str, target_mib: u64, free_mib: u64) -> String {
+    template
+        .replace("{target_mib}", &target_mib.to_string())
+        .replace("{free_mib}", &free_mib.to_string())
+}
+
+impl Hook {
+    /// `sized` for `resize`, which must say how far; `restore` cannot.
+    fn check(&self, sized: bool) -> Result<()> {
+        let text = match self {
+            Hook::Http { path, method, body } => {
+                let json = serde_json::from_str::<serde_json::Value>(&fill(body, 1, 1));
+                if !path.starts_with('/') || hyper::Method::try_from(method.as_str()).is_err() {
+                    bail!("bad method or path {path:?}");
+                }
+                if !body.is_empty() && json.is_err() {
+                    bail!("body is not JSON: {body}");
+                }
+                format!("{path} {body}")
+            }
+            Hook::Command(argv) if argv.is_empty() => bail!("empty command"),
+            Hook::Command(argv) => argv.join(" "),
+        };
+        if sized != (text.contains("{target_mib}") || text.contains("{free_mib}")) {
+            bail!("resize needs {{target_mib}} or {{free_mib}}, restore takes neither");
+        }
+        Ok(())
+    }
+}
+
 /// Longer than any time limit that means something (100 years).
 const MAX_SECS: u64 = 100 * 365 * 86_400;
 
@@ -344,6 +400,12 @@ pub struct Service {
     /// Longest to wait for the server's response headers before a 504.
     #[serde(default = "d_response")]
     pub response_timeout_s: u64,
+    /// Smallest VRAM it can be shrunk to while it keeps running. With
+    /// `resize` and `restore`, makes the server elastic.
+    #[serde(default, deserialize_with = "some_size")]
+    pub min_vram: Option<u64>,
+    pub resize: Option<Hook>,
+    pub restore: Option<Hook>,
 }
 
 fn d_health() -> String {
@@ -373,6 +435,23 @@ impl Service {
             ram_mib: self.ram,
             cpus: self.cpus,
             exclusive: false,
+        }
+    }
+
+    fn check_elastic(&self) -> Result<()> {
+        match (self.min_vram, &self.resize, &self.restore) {
+            (None, None, None) => Ok(()),
+            (Some(min), Some(resize), Some(restore)) => {
+                if let Control::Command { .. } = self.control {
+                    bail!("min_vram needs systemd control: the size of a command-controlled server cannot be measured");
+                }
+                if min == 0 || min >= self.vram || self.gpus.len() != 1 {
+                    bail!("elastic needs one card and min_vram between 0 and vram");
+                }
+                resize.check(true).context("resize")?;
+                restore.check(false).context("restore")
+            }
+            _ => bail!("min_vram, resize and restore go together"),
         }
     }
 
@@ -410,6 +489,8 @@ impl Config {
             if s.vram == 0 || s.cpus > MAX_CPUS {
                 bail!("service {:?}: bad vram or cpus", s.name);
             }
+            s.check_elastic()
+                .with_context(|| format!("service {:?}", s.name))?;
             if let Control::Command { start, stop } = &s.control {
                 if start.is_empty() || stop.is_empty() {
                     bail!("service {:?}: start and stop must not be empty", s.name);
@@ -495,6 +576,30 @@ mod tests {
     fn example_config_parses() {
         let c = Config::parse(include_str!("../examples/vramd.toml")).unwrap();
         assert_eq!(c.services.len(), 1);
+    }
+
+    #[test]
+    fn elastic_services_are_checked() {
+        let base = "[[service]]\nname='a'\ngpus=[0]\nvram='20G'\nlisten='1:1'\nbackend='1:2'\n\
+                    control={systemd='x.service'}\n";
+        let resize = "resize={http={path='/v1/vram',body='{\"reserve_mib\":{free_mib}}'}}\n";
+        let restore = "restore={command=['reset']}\n";
+        let ok = format!("{base}min_vram='7G'\n{resize}{restore}");
+        assert_eq!(Config::parse(&ok).unwrap().services[0].min_vram, Some(7168));
+        assert!(Config::parse(base).unwrap().services[0].resize.is_none());
+        for bad in [
+            format!("{base}min_vram='7G'\n{resize}"),
+            format!("{base}{resize}{restore}"),
+            format!("{base}min_vram='20G'\n{resize}{restore}"),
+            format!("{base}min_vram='7G'\nresize={{command=['x']}}\n{restore}"),
+            format!("{base}min_vram='7G'\n{resize}restore={{command=['{{free_mib}}']}}\n"),
+            ok.replace("/v1/vram", "v1/vram"),
+            ok.replace("{free_mib}}", "{free_mib}"),
+            ok.replace("gpus=[0]", "gpus=[0,1]"),
+            ok.replace("systemd='x.service'", "command={start=['a'],stop=['b']}"),
+        ] {
+            assert!(Config::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
