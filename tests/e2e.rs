@@ -1964,3 +1964,25 @@ fn a_job_past_its_time_limit_is_not_run_again_after_a_reboot() {
     let s = d.job_state(id, "failed"); // how `status` shows a timeout
     assert_eq!(job(&s, id)["detail"], "time limit");
 }
+
+#[test]
+fn suspended_time_counts_neither_against_a_time_limit_nor_as_usage() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1h"], "sleep 30");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As after 2 h asleep: the wall clock has moved on, the monotonic one not.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    for table in ["job", "run"] {
+        let sql = format!("UPDATE {table} SET started = started - 7200");
+        db.execute(&sql, []).unwrap();
+    }
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500);
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+    let usage = d.output(&["usage"]).1;
+    let cpu_h = usage.split_whitespace().rev().nth(1).unwrap();
+    assert!(cpu_h.parse::<f64>().unwrap() < 0.1, "{usage}");
+    d.output(&["cancel", &id.to_string()]);
+}

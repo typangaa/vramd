@@ -32,6 +32,8 @@ impl Daemon {
         let now = now();
         let days = self.config.limits.longest_window().max(60);
         let since = now.saturating_sub(u64::from(days) * 86_400);
+        // A failed write is noticed, and reported, by the next one that matters.
+        let _ = inner.store.checkpoint(mono());
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
         for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
             let window = inner.limits.get(&uid).map_or(30, |l| l.window_days);
@@ -131,6 +133,8 @@ impl Daemon {
 
     pub fn usage(&self, who: &Caller, since: u64) -> Result<Vec<store::DayUsage>> {
         let uid = (!who.admin).then_some(who.uid);
-        self.lock().store.usage(since, now(), uid)
+        let mut inner = self.lock();
+        let _ = inner.store.checkpoint(mono());
+        inner.store.usage(since, now(), uid)
     }
 }

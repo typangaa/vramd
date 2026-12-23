@@ -112,6 +112,17 @@ fn server_id(index: usize) -> u64 {
     u64::MAX - index as u64
 }
 
+/// Seconds since boot without the time asleep, which no clock step moves.
+fn mono() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is to a timespec of ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64
+}
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -136,9 +147,12 @@ impl Daemon {
         std::fs::create_dir_all(dir.join("jobs")).context("create state dir")?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let lock = lock_dir(&dir)?;
-        let store = reconcile::open_store(&dir)?;
+        let mut store = reconcile::open_store(&dir)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
         let rebooted = std::fs::read_to_string(dir.join("boot_id")).is_ok_and(|b| b != boot);
+        if rebooted {
+            store.new_boot()?;
+        }
         // Where each job's output goes, to see whether it ever started.
         let log = |id, uid| match system {
             true => Path::new(helper::LOG_DIR).join(format!("{id}.{uid}.log")),
@@ -734,6 +748,7 @@ impl Daemon {
         let start = Change {
             state: State::Running,
             at: now(),
+            mono: mono(),
             gpus: gpus.clone(),
             limits: limits.clone(),
             gpu_uuids: uuids.clone(),

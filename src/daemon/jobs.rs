@@ -28,16 +28,17 @@ pub(super) const TIMEOUT: &str = "time limit";
 /// Also the answer about another user's job.
 pub(super) const NO_SUCH_JOB: &str = "no such job";
 
-fn since(at: u64) -> Instant {
-    let ago = Duration::from_secs(now().saturating_sub(at));
+/// The `Instant` of a monotonic second noted before; now when there is none.
+fn since(at: Option<u64>) -> Instant {
+    let ago = Duration::from_secs(at.map_or(0, |at| mono().saturating_sub(at)));
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
 }
 
 impl Job {
     pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
         // Grace and time limits run on over a restart.
-        let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping.unwrap_or(0)));
-        let run_since = (rec.state == State::Running).then(|| since(rec.started.unwrap_or(0)));
+        let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping));
+        let run_since = (rec.state == State::Running).then(|| since(rec.started_mono));
         Job {
             events,
             stop_since,
@@ -164,6 +165,7 @@ impl Inner {
                     state: new.0,
                     detail: job.rec.detail.clone(),
                     at: now(),
+                    mono: mono(),
                     exit: job.exit,
                     cancelled: new.1,
                     ..Change::default()

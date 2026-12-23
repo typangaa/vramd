@@ -59,6 +59,9 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
 ",
     "CREATE INDEX job_array ON job(array_id);",
     "CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL);",
+    // CLOCK_MONOTONIC seconds (no suspend, no clock steps) of the start in this
+    // boot, and how long each run really ran. `job.stopping` is monotonic too.
+    "ALTER TABLE job ADD started_mono INTEGER; ALTER TABLE run ADD secs INTEGER;",
 ];
 
 const DAY: u64 = 86_400;
@@ -170,7 +173,8 @@ pub struct Job {
     pub created: u64,
     pub eligible: Option<u64>,
     pub started: Option<u64>,
-    /// When it was told to stop: grace periods survive a restart.
+    pub started_mono: Option<u64>,
+    /// When it was told to stop, monotonic: grace periods survive a restart.
     pub stopping: Option<u64>,
     pub ended: Option<u64>,
     pub exit: Option<i32>,
@@ -185,6 +189,8 @@ pub struct Change {
     pub state: State,
     pub detail: String,
     pub at: u64,
+    /// The same moment on CLOCK_MONOTONIC.
+    pub mono: u64,
     pub gpus: Vec<u32>,
     pub limits: Limits,
     pub gpu_uuids: Vec<String>,
@@ -369,20 +375,28 @@ impl Store {
             wanted.gpus = c.gpus.clone();
             wanted.limits = c.limits.clone();
             tx.execute(
-                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5 \
-                 WHERE id = ?1",
-                params![id, c.at, json(&c.gpu_uuids)?, c.cost_rate, json(&wanted)?],
+                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5, \
+                 started_mono = ?6 WHERE id = ?1",
+                params![
+                    id,
+                    c.at,
+                    json(&c.gpu_uuids)?,
+                    c.cost_rate,
+                    json(&wanted)?,
+                    c.mono
+                ],
             )?;
             tx.execute(
-                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL)",
                 params![id, c.at, c.gpu_uuids.len(), cpus, c.cost_rate],
             )?;
         } else if c.state == State::Stopping {
-            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.at])?;
+            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.mono])?;
         } else {
             tx.execute(
-                "UPDATE run SET ended = ?2 WHERE job_id = ?1 AND ended IS NULL",
-                [id, c.at],
+                "UPDATE run SET ended = ?2, secs = ifnull(max(0, ?3 - (SELECT started_mono \
+                 FROM job WHERE id = ?1)), secs) WHERE job_id = ?1 AND ended IS NULL",
+                [id, c.at, c.mono],
             )?;
             if c.state == State::Queued {
                 tx.execute(
@@ -400,6 +414,27 @@ impl Store {
             }
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Note how long the open runs have run, for usage and in case the machine
+    /// goes down. Fsyncs if there are any.
+    pub fn checkpoint(&mut self, mono: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE run SET secs = ifnull(max(0, ?1 - (SELECT started_mono FROM job \
+             WHERE id = job_id)), secs) WHERE ended IS NULL",
+            [mono],
+        )?;
+        Ok(())
+    }
+
+    /// Monotonic times of an earlier boot mean nothing now: open runs keep what
+    /// was last noted. Fsyncs.
+    pub fn new_boot(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "BEGIN; UPDATE run SET secs = ifnull(secs, 0) WHERE ended IS NULL;
+             UPDATE job SET started_mono = NULL; COMMIT;",
+        )?;
         Ok(())
     }
 
@@ -520,7 +555,8 @@ impl Store {
             // One row per day of each run: the cost does not depend on `since`.
             "WITH RECURSIVE part(d, uid, user, cards, cpus, s, e) AS (
                SELECT max(run.started, ?1) / ?4 * ?4, job.uid, user, cards, cpus,
-                 max(run.started, ?1), min(ifnull(run.ended, ?2), ?2)
+                 max(run.started, ?1),
+                 min(ifnull(run.started + run.secs, ifnull(run.ended, ?2)), ?2)
                FROM run JOIN job ON job.id = run.job_id
                WHERE (run.ended IS NULL OR run.ended > ?1) AND run.started <= ?2
                  AND (?3 IS NULL OR job.uid = ?3)
@@ -546,7 +582,8 @@ impl Store {
 
     pub fn runs(&self, since: u64) -> Result<Vec<RunRow>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT job.uid, run.started, run.ended, run.cards, run.cost_rate FROM run \
+            "SELECT job.uid, run.started, ifnull(run.started + run.secs, run.ended), \
+             run.cards, run.cost_rate FROM run \
              JOIN job ON job.id = run.job_id WHERE run.ended IS NULL OR run.ended > ?1",
         )?;
         let rows = stmt.query_map([since], |r| {
@@ -803,6 +840,7 @@ fn read_job(r: &Row) -> Result<Job> {
         created: r.get("created")?,
         eligible: r.get("eligible")?,
         started: r.get("started")?,
+        started_mono: r.get("started_mono")?,
         stopping: r.get("stopping")?,
         ended: r.get("ended")?,
         exit: r.get("exit")?,
@@ -860,6 +898,7 @@ mod tests {
         Change {
             state,
             at,
+            mono: at,
             gpu_uuids: vec!["GPU-a".into(), "GPU-b".into()],
             limits: new_job("").limits,
             ..Change::default()
