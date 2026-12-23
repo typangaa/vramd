@@ -3,6 +3,8 @@ pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod gate;
+pub mod helper;
+pub mod job_exec;
 pub mod model;
 pub mod paths;
 pub mod policy;

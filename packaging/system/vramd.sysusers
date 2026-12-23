@@ -1,0 +1,2 @@
+# /usr/lib/sysusers.d/vramd.conf
+u vramd - "vramd scheduler" /var/lib/vramd

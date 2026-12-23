@@ -8,7 +8,7 @@ use vramd::config::{parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::proto::{Ask, Kind};
 use vramd::status::Status;
-use vramd::{api, client, daemon::Daemon, paths};
+use vramd::{api, client, daemon::Daemon, helper, job_exec, paths};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -74,6 +74,20 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// The root part of system mode (run by vramd-helper.service).
+    #[command(hide = true)]
+    Helper {
+        #[arg(long, default_value = "/proc/driver/nvidia/gpus")]
+        gpu_proc: PathBuf,
+        #[arg(long, default_value = "/dev")]
+        dev: PathBuf,
+        /// Start no job for members of this group (repeatable).
+        #[arg(long, value_name = "NAME")]
+        refuse_group: Vec<String>,
+    },
+    /// First process of a job; reads it from stdin.
+    #[command(hide = true)]
+    JobExec,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -297,6 +311,24 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let path = config.unwrap_or_else(paths::config);
             let c = Config::load(&path)?;
             println!("{}: ok, {} service(s)", path.display(), c.services.len());
+        }
+        Cmd::Helper {
+            gpu_proc,
+            dev,
+            refuse_group,
+        } => {
+            let settings = helper::Settings {
+                run_dir: helper::RUN_DIR.into(),
+                log_dir: helper::LOG_DIR.into(),
+                gpu_proc,
+                dev,
+            };
+            helper::run(settings, &refuse_group).await?;
+        }
+        Cmd::JobExec => {
+            let (code, e) = job_exec::run();
+            eprintln!("vramd: {e:#}");
+            return Ok(code);
         }
     }
     Ok(0)
