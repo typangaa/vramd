@@ -35,13 +35,13 @@ pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
 
 /// What a granted job is told about its cards. A CPU-only job must not see any.
 pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
-    Event::Granted {
+    Event::Granted(crate::proto::Grant {
         unit,
         gpus: rec.gpus.clone(),
         env: grant_env(rec),
         limits: rec.limits.clone(),
         adopted,
-    }
+    })
 }
 
 pub(super) fn grant_env(rec: &store::Job) -> Vec<(String, String)> {

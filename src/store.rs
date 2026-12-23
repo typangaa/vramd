@@ -174,7 +174,6 @@ pub struct Job {
     pub stopping: Option<u64>,
     pub ended: Option<u64>,
     pub exit: Option<i32>,
-    pub signal: Option<i32>,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
 }
@@ -191,7 +190,6 @@ pub struct Change {
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
     pub exit: Option<i32>,
-    pub signal: Option<i32>,
     /// Sticky: once set it stays.
     pub cancelled: bool,
 }
@@ -361,9 +359,9 @@ impl Store {
         }
         let starting = c.state == State::Running;
         tx.execute(
-            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, signal = ?5, \
-             cancelled = cancelled OR ?6 WHERE id = ?1",
-            params![id, word(&c.state)?, c.detail, c.exit, c.signal, c.cancelled],
+            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, \
+             cancelled = cancelled OR ?5 WHERE id = ?1",
+            params![id, word(&c.state)?, c.detail, c.exit, c.cancelled],
         )?;
         if starting {
             let mut wanted: Wanted = serde_json::from_str(&wanted)?;
@@ -498,12 +496,8 @@ impl Store {
 
     fn jobs(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let mut rows = stmt.query(args)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(read_job(row)?);
-        }
-        Ok(out)
+        let rows = stmt.query_and_then(args, read_job)?;
+        rows.collect()
     }
 
     /// The jobs `id` waits for.
@@ -809,7 +803,6 @@ fn read_job(r: &Row) -> Result<Job> {
         stopping: r.get("stopping")?,
         ended: r.get("ended")?,
         exit: r.get("exit")?,
-        signal: r.get("signal")?,
         gpu_uuids: serde_json::from_str(&text("gpu_uuids")?)?,
         cost_rate: r.get("cost_rate")?,
     })

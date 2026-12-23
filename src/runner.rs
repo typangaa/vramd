@@ -366,7 +366,7 @@ impl Runner {
                 }
             }
         };
-        run_detached(c).await
+        execute(c, true).await
     }
 }
 
@@ -433,36 +433,27 @@ fn resident_mib(memory_stat: &str) -> u64 {
         >> 20
 }
 
-/// For start and stop commands: no pipes, or a server left in the background
-/// would keep us waiting for as long as it lives.
-async fn run_detached(mut c: Command) -> Result<()> {
-    let status = c
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
-    if !status.success() {
-        bail!("{:?} failed: {status}", c.as_std().get_program());
-    }
-    Ok(())
+async fn run(c: Command) -> Result<()> {
+    execute(c, false).await
 }
 
-async fn run(mut c: Command) -> Result<()> {
-    let out = c
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
-    if !out.status.success() {
-        bail!(
-            "{:?} failed: {}",
-            c.as_std().get_program(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+/// `detached` is for start and stop commands: no pipes, or a server left in the
+/// background would keep us waiting for as long as it lives.
+async fn execute(mut c: Command, detached: bool) -> Result<()> {
+    c.stdin(Stdio::null()).kill_on_drop(true);
+    let out = match detached {
+        true => (c.stdout(Stdio::null()).stderr(Stdio::null()).status().await)
+            .map(|status| (status, Vec::new())),
+        false => c.output().await.map(|o| (o.status, o.stderr)),
+    };
+    let program = c.as_std().get_program();
+    let (status, why) = out.with_context(|| format!("run {program:?}"))?;
+    if !status.success() {
+        let why = String::from_utf8_lossy(&why);
+        match detached {
+            true => bail!("{program:?} failed: {status}"),
+            false => bail!("{program:?} failed: {}", why.trim()),
+        }
     }
     Ok(())
 }

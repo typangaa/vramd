@@ -48,27 +48,25 @@ pub struct Ask {
     pub env: Vec<(String, String)>,
 }
 
+/// What a granted client runs its command with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grant {
+    pub unit: String,
+    pub gpus: Vec<u32>,
+    pub env: Vec<(String, String)>,
+    pub limits: Limits,
+    /// System mode: the client is already in its limited scope.
+    #[serde(default)]
+    pub adopted: bool,
+}
+
 /// One line of the lease stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
-    Queued {
-        id: u64,
-    },
-    Waiting {
-        reason: String,
-    },
-    Granted {
-        unit: String,
-        gpus: Vec<u32>,
-        env: Vec<(String, String)>,
-        limits: Limits,
-        /// System mode: the client is already in its limited scope.
-        #[serde(default)]
-        adopted: bool,
-    },
-    Revoke {
-        grace_s: u64,
-    },
+    Queued { id: u64 },
+    Waiting { reason: String },
+    Granted(Grant),
+    Revoke { grace_s: u64 },
     Ping,
 }
