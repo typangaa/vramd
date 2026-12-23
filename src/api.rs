@@ -1,5 +1,5 @@
-//! HTTP on two sockets: full control on a private unix socket, and a read-only
-//! dashboard on TCP.
+//! HTTP on two sockets: full control on a private unix socket, and the web
+//! interface on TCP.
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -10,11 +10,10 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::{ConnectInfo, Connected};
-use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
@@ -397,6 +396,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/drains", get(drains).post(drain))
         .route("/v1/drains/{gpu}", delete(undrain))
         .route("/v1/jobs/{id}/log", get(log))
+        .route("/v1/web/code", post(crate::web::code))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
         .route("/v1/keys", post(key_new).get(key_list))
@@ -418,34 +418,6 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
     matches!(name, "127.0.0.1" | "localhost" | "[::1]")
 }
 
-/// Refuse other host names, so that a web page cannot read us by DNS rebinding.
-async fn local_only(req: Request, next: Next) -> Response {
-    if is_local_host(req.headers()) {
-        next.run(req).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
-    }
-}
-
-fn dashboard(d: Arc<Daemon>, loopback: bool) -> Router {
-    let router = Router::new()
-        .route("/", get(|| async { Html(crate::web::DASHBOARD) }))
-        .route(
-            "/v1/status",
-            get(|State(d): App| async move { Json(d.status_for(&d.visitor())) }),
-        )
-        .route(
-            "/metrics",
-            get(|State(d): App| async move { crate::web::metrics(&d.status()) }),
-        )
-        .with_state(d);
-    if loopback {
-        router.layer(middleware::from_fn(local_only))
-    } else {
-        router
-    }
-}
-
 /// Bind everything, then schedule until SIGINT or SIGTERM.
 pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     if UnixStream::connect(socket).await.is_ok() {
@@ -464,10 +436,9 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         let tcp = TcpListener::bind(&addr)
             .await
             .with_context(|| addr.clone())?;
-        let loopback = tcp.local_addr()?.ip().is_loopback();
-        let app = dashboard(daemon.clone(), loopback);
+        let app = crate::web::router(daemon.clone());
         tokio::spawn(async move { axum::serve(tcp, app).await });
-        eprintln!("vramd: dashboard on http://{addr}");
+        eprintln!("vramd: web on http://{addr}");
     }
 
     for (cfg, handle) in daemon.handles() {

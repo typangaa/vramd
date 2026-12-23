@@ -1,7 +1,16 @@
 # vramd web API and UI brief (2.0, draft contract)
 
-Status: the backend for this API is **not written yet**. Build the UI against mock data that matches the shapes below.
-If a shape has to change, change this file in the same pull request and say why.
+Status: implemented by `src/web.rs`. If a shape has to change, change this file in the same pull request and say why.
+
+Where the daemon differs from the draft below:
+- Array tasks have plain numeric ids (`"12"`), not `"12_7"`; `GET /api/jobs/{id}` takes that number.
+- `now: true` on drain is accepted and ignored: running jobs are not stopped.
+- `estimated_start_at` is always `null`. A job's `user` is its owner's name.
+- A `GET .../log` without `offset` reads to the end of the log and returns the last piece, at most 64 KiB, starting
+  on a character boundary. A job that has not started has `{"data": "", "next_offset": 0, "eof": false}`.
+- `share` and `fair_factor` come from the same scoring as `vramd why`, among the users with usage in the window.
+- Jobs that are not `submit` have no log (400). Unknown ids and other users' jobs are 404; a bad code is 401.
+- The code is created by `POST /v1/web/code` on the unix socket (`vramd web`), valid 5 minutes.
 
 ## Deliverable
 

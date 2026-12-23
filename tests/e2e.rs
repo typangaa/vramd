@@ -1614,3 +1614,317 @@ fn keys_are_each_users_own() {
     let (code, out) = d.output(&["key", "new"]);
     assert!(code == 0 && out.trim().starts_with("vk_"), "{out}");
 }
+
+/// One HTTP request to the web port: the head (status line and headers) and the body.
+fn web(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("authorization: Bearer {token}\r\n")
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{auth}content-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    (head.to_string(), body.to_string())
+}
+
+/// The web port of a daemon, and a way to log in as a user.
+struct Site {
+    d: Daemon,
+    port: u16,
+    host: String,
+}
+
+impl Site {
+    fn start() -> Self {
+        let host = free_port();
+        let port = host.rsplit(':').next().unwrap().parse().unwrap();
+        let d = Daemon::start(&format!("[daemon]\ndashboard = '{host}'\ngrace_s = 2\n"));
+        probed(&d);
+        Self { d, port, host }
+    }
+
+    fn get(&self, token: &str, path: &str) -> (String, String) {
+        web(self.port, &self.host, "GET", path, token, "")
+    }
+
+    fn post(&self, token: &str, path: &str, body: &str) -> (String, String) {
+        web(self.port, &self.host, "POST", path, token, body)
+    }
+
+    /// The one-time code `vramd web` would print for `uid`.
+    fn code(&self, uid: u32) -> String {
+        let link = request(&self.d, uid, "POST", "/v1/web/code", "");
+        let code = link
+            .split("#code=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{link}"));
+        code.split('"').next().unwrap().to_string()
+    }
+
+    fn login(&self, uid: u32) -> String {
+        let (head, body) = self.post(
+            "",
+            "/api/session",
+            &format!(r#"{{"code":"{}"}}"#, self.code(uid)),
+        );
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+fn status_of(r: &(String, String)) -> &str {
+    r.0.split(' ').nth(1).unwrap()
+}
+
+fn submit_as(d: &Daemon, uid: u32, name: &str, script: &str) {
+    let body = format!(
+        r#"{{"kind":"submit","name":"{name}","class":"batch","cmd":["sh","-c","{script}"],"cwd":"/","env":[["SECRET","hunter2"]],"request":{{"gpus":{{"pinned":[0]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}}}"#
+    );
+    assert!(request(d, uid, "POST", "/v1/jobs", &body).contains("\"id\""));
+}
+
+#[test]
+fn web_login_is_one_use_and_every_answer_is_hardened() {
+    let site = Site::start();
+    // No token, or a wrong one: 401.
+    assert_eq!(status_of(&site.get("", "/api/status")), "401");
+    assert_eq!(status_of(&site.get("nope", "/api/jobs")), "401");
+    let code = site.code(ALICE);
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (head, text) = site.post("", "/api/session", &body);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}{text}");
+    let session: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (session["user"].as_str(), session["admin"].as_bool()),
+        (Some("2001"), Some(false))
+    );
+    assert_eq!(session["token"].as_str().unwrap().len(), 64);
+    // The code worked once.
+    assert_eq!(status_of(&site.post("", "/api/session", &body)), "401");
+    let token = session["token"].as_str().unwrap();
+    let (head, text) = site.get(token, "/api/status");
+    assert_eq!(status_of(&(head, text.clone())), "200");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["gpus"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Logging out ends the session.
+    assert_eq!(
+        status_of(&web(
+            site.port,
+            &site.host,
+            "DELETE",
+            "/api/session",
+            token,
+            ""
+        )),
+        "200"
+    );
+    assert_eq!(status_of(&site.get(token, "/api/status")), "401");
+
+    let page = site.get("", "/");
+    assert_eq!(status_of(&page), "200");
+    let lower = page.0.to_lowercase();
+    for want in [
+        "content-security-policy: default-src 'self'",
+        "frame-ancestors 'none'",
+        "x-content-type-options: nosniff",
+        "referrer-policy: no-referrer",
+    ] {
+        assert!(lower.contains(want), "{want}: {}", page.0);
+    }
+    assert!(page.1.contains("/assets/app.js"));
+    assert!(!page.1.contains("<script>"));
+    assert_eq!(status_of(&site.get("", "/assets/app.js")), "200");
+    assert_eq!(status_of(&site.get("", "/assets/app.css")), "200");
+    assert_eq!(status_of(&site.get("", "/favicon.ico")), "204");
+    // A name pointing here from elsewhere is refused (DNS rebinding).
+    let alien = web(site.port, "evil.example", "GET", "/", "", "");
+    assert_eq!(status_of(&alien), "403");
+    assert_eq!(
+        status_of(&web(site.port, "localhost", "GET", "/favicon.ico", "", "")),
+        "204"
+    );
+    assert!(site.get("", "/metrics").1.contains("vramd_cpus"));
+    // No cookie, ever.
+    for r in [&page, &alien, &site.get("", "/api/status")] {
+        assert!(!r.0.to_lowercase().contains("set-cookie"), "{}", r.0);
+    }
+}
+
+#[test]
+fn web_sessions_see_only_their_own_jobs_and_only_admins_drain() {
+    let site = Site::start();
+    submit_as(
+        &site.d,
+        ALICE,
+        "alices-secret-name",
+        "echo alices-output; sleep 30",
+    );
+    submit_as(&site.d, ALICE, "alices-waiting", "true");
+    site.d.until("started", |_| {
+        site.d.output(&["logs", "1"]).1.contains("alices-output")
+    });
+    let (alice, bob, root) = (site.login(ALICE), site.login(BOB), site.login(0));
+
+    let nothing = site.get(&bob, "/api/jobs/999");
+    assert_eq!(status_of(&nothing), "404");
+    let routes = [
+        ("GET", "/api/jobs/{}", ""),
+        ("POST", "/api/jobs/{}/cancel", ""),
+        ("GET", "/api/jobs/{}/log", ""),
+        ("GET", "/api/jobs/{}/log?offset=0", ""),
+    ];
+    for (method, path, body) in routes {
+        let none = web(
+            site.port,
+            &site.host,
+            method,
+            &path.replace("{}", "999"),
+            &bob,
+            body,
+        );
+        assert_eq!(status_of(&none), "404", "{method} {path}");
+        for id in ["1", "2"] {
+            let hers = web(
+                site.port,
+                &site.host,
+                method,
+                &path.replace("{}", id),
+                &bob,
+                body,
+            );
+            assert_eq!(hers.1, none.1, "{method} {path} {id}");
+            assert_eq!(status_of(&hers), "404");
+        }
+    }
+    // Bob's list is empty and the card shows as taken, nothing more.
+    assert_eq!(
+        site.get(&bob, "/api/jobs").1.replace(' ', ""),
+        r#"{"jobs":[],"next_before":null}"#
+    );
+    let seen = site.get(&bob, "/api/status").1;
+    for secret in ["alice", "hunter2", "2001", "alices-"] {
+        assert!(!seen.contains(secret), "{secret}: {seen}");
+    }
+    assert!(seen.contains(r#""job_id":null"#), "{seen}");
+    let s = site.d.status().unwrap();
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+
+    // Alice sees her own; a job that has not started has an empty log.
+    let one = site.get(&alice, "/api/jobs/1");
+    let one: Value = serde_json::from_str(&one.1).unwrap();
+    assert_eq!(
+        (one["id"].as_str(), one["name"].as_str()),
+        (Some("1"), Some("alices-secret-name"))
+    );
+    assert_eq!(one["cmd"][0], "sh");
+    let waiting = site.get(&alice, "/api/jobs/2/log");
+    assert_eq!(status_of(&waiting), "200");
+    let waiting: Value = serde_json::from_str(&waiting.1).unwrap();
+    assert_eq!(
+        (
+            waiting["data"].as_str(),
+            waiting["next_offset"].as_u64(),
+            waiting["eof"].as_bool()
+        ),
+        (Some(""), Some(0), Some(false))
+    );
+    let list: Value = serde_json::from_str(&site.get(&alice, "/api/jobs?limit=1").1).unwrap();
+    assert_eq!(
+        (
+            list["jobs"].as_array().unwrap().len(),
+            list["next_before"].as_str()
+        ),
+        (1, Some("2"))
+    );
+    let usage = site.get(&alice, "/api/usage?days=7");
+    assert_eq!(status_of(&usage), "200");
+
+    // Draining is for admins.
+    for who in [&alice, &bob] {
+        assert_eq!(
+            status_of(&site.post(who, "/api/gpus/1/drain", r#"{"reason":"x"}"#)),
+            "403"
+        );
+        assert_eq!(status_of(&site.post(who, "/api/gpus/1/resume", "")), "403");
+    }
+    assert_eq!(
+        status_of(&site.post(
+            &root,
+            "/api/gpus/1/drain",
+            r#"{"reason":"fan","now":false}"#
+        )),
+        "200"
+    );
+    let status: Value = serde_json::from_str(&site.get(&bob, "/api/status").1).unwrap();
+    assert_eq!(status["gpus"][1]["drained"]["reason"], "fan");
+    assert_eq!(
+        status_of(&site.post(&root, "/api/gpus/1/resume", "")),
+        "200"
+    );
+    assert_eq!(
+        status_of(&site.post(&root, "/api/gpus/9/resume", "")),
+        "404"
+    );
+    // An admin sees and may cancel it.
+    assert_eq!(status_of(&site.get(&root, "/api/jobs/1")), "200");
+    assert_eq!(
+        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
+        "200"
+    );
+    assert_eq!(
+        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
+        "409"
+    );
+}
+
+#[test]
+fn web_log_pieces_end_on_a_character_boundary() {
+    let site = Site::start();
+    // 65535 bytes, then a two-byte letter that straddles the 64 KiB piece.
+    submit_as(&site.d, ALICE, "wide", "printf '%65535s' x; printf 'é\\n'");
+    site.d.job_state(1, "done");
+    let alice = site.login(ALICE);
+    let first: Value =
+        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=0").1).unwrap();
+    assert_eq!(first["data"].as_str().unwrap().len(), 65535);
+    assert_eq!(
+        (first["next_offset"].as_u64(), first["eof"].as_bool()),
+        (Some(65535), Some(false))
+    );
+    let second: Value =
+        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=65535").1).unwrap();
+    assert_eq!(second["data"], "é\n");
+    assert_eq!(
+        (second["next_offset"].as_u64(), second["eof"].as_bool()),
+        (Some(65538), Some(true))
+    );
+    // Without an offset: the end of the log, never half a character.
+    let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
+    assert_eq!(tail["data"], "\n");
+}

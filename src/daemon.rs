@@ -30,7 +30,7 @@ use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
 use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
-pub use access::Caller;
+pub use access::{user_name, Caller};
 use jobs::{Job, LOG_OVER, PREEMPTED, TIMEOUT};
 use servers::{marker, shrunk_marker, Server};
 pub use system::CHUNK;

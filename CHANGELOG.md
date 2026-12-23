@@ -14,6 +14,16 @@
   a per-user cap of 8 held or in-flight requests with `429`.
 - `[[service]]` works in system mode: `control = { systemd = "x.service", user =
   "alice" }`. Command controls are refused there.
+- Web interface: `vramd web` prints a one-time login link (5 minutes, works
+  once); the page trades it for a 12-hour bearer token held in the daemon's
+  memory. `/api/...` applies the same per-user authorization as the unix
+  socket (cancel, logs, usage; admins: all jobs, drain, resume). No cookies, a
+  strict CSP, foreign `Host` headers refused. The React page in `web/dist` is
+  embedded in the binary. `[daemon] public_url`: a non-loopback `dashboard`
+  address without it is a config error.
+- Removed the read-only HTML dashboard and its unauthenticated `/v1/status` on
+  the TCP port; `/metrics` stays (loopback hosts only).
+
 - Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
   acknowledged only once it is on disk. If the database cannot be written (full
   disk), new jobs are refused and nothing is started, running jobs are still

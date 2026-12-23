@@ -313,8 +313,10 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Daemon {
-    /// Read-only dashboard and metrics. Empty disables it.
+    /// Where the web interface and metrics listen. Empty disables them.
     pub dashboard: String,
+    /// `https://...` of a TLS proxy in front; required unless `dashboard` is on loopback.
+    pub public_url: String,
     /// Time a job gets between SIGTERM and SIGKILL.
     pub grace_s: u64,
     /// Give each job its own CPU cores.
@@ -332,6 +334,7 @@ impl Default for Daemon {
     fn default() -> Self {
         Self {
             dashboard: "127.0.0.1:8787".into(),
+            public_url: String::new(),
             grace_s: 30,
             pin_cpus: false,
             history_days: 30,
@@ -540,6 +543,16 @@ impl Config {
         if kept > 0 && kept <= window.into() {
             bail!("history_days must exceed every window_days ({window}) that a quota uses");
         }
+        let d = &config.daemon;
+        let host = d.dashboard.rsplit_once(':').map_or("", |h| h.0);
+        let host = host.trim_matches(['[', ']']);
+        let local = host == "localhost"
+            || host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|a| a.is_loopback());
+        if !d.dashboard.is_empty() && !local && !d.public_url.starts_with("https://") {
+            bail!("dashboard {host:?} is not on loopback: set public_url to the https:// address of a TLS proxy");
+        }
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
@@ -586,6 +599,19 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_web_port_leaves_loopback_only_behind_a_proxy() {
+        let on = |a: &str, url: &str| {
+            Config::parse(&format!("[daemon]\ndashboard='{a}'\npublic_url='{url}'"))
+        };
+        for ok in ["127.0.0.1:8787", "localhost:1", "[::1]:8787", ""] {
+            assert!(on(ok, "").is_ok(), "{ok}");
+        }
+        assert!(on("0.0.0.0:8787", "").is_err());
+        assert!(on("10.0.0.2:8787", "http://x").is_err());
+        assert!(on("0.0.0.0:8787", "https://vramd.example").is_ok());
+    }
 
     #[test]
     fn sizes() {
