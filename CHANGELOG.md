@@ -12,6 +12,12 @@
   Upgrade clients with the daemon: an older client reports no exit code, so its
   jobs end as `failed`.
 - A job whose client leaves before it starts is `failed`, not `done`.
+- A cancelled or preempted `submit` job is `failed` even if it exits 0.
+- `run` and `hold` leases outlive a daemon restart; clients reconnect.
+- Services have `response_timeout_s` (default 600): the gate answers `504` when
+  no response headers arrive, and `502` when it cannot connect within 10 s.
+- A start command of a `command` service runs in its own systemd scope, so
+  restarting vramd leaves the server running.
 
 ### Fixed
 
@@ -19,6 +25,14 @@
 - One unreadable card, or a failing `nvidia-smi` or `systemctl`, no longer stops
   CPU-only grants, reaping or SIGKILL after grace.
 - A second daemon on the same state directory is refused.
+- A job queued for another card no longer keeps a resident server stopped.
+- A hanging stop command cannot wedge a server: each try is bounded by
+  `start_timeout_s`, three tries, the error shown in `status`.
+- A server still loading when vramd restarts keeps its cards and is not started
+  again.
+- A reboot no longer marks `--requeue` jobs as failed, and jobs still queued are
+  not started (and failed) while the machine goes down.
+- History keeps the jobs that ended last, not those with the highest ids.
 
 ## 1.0.0
 

@@ -82,7 +82,9 @@ Draining lets in-flight requests finish, up to `drain_timeout_s`; after that
 they are cut off.
 
 While the server is away, requests wait up to `max_hold_s`, then get `503` with
-`Retry-After`. A `resident` server returns when no job is waiting for a card;
+`Retry-After`. A server that has not begun to answer after
+`response_timeout_s` gives `504`; streaming answers are not cut off. A
+`resident` server returns when no job is waiting for its cards;
 others start on the first request. A server that stops answering is stopped and
 started again.
 
@@ -111,12 +113,14 @@ Please read before relying on it.
   than it declared can still starve others.
 - CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.
 - `CUDA_VISIBLE_DEVICES` is advice. Vulkan programs ignore it.
-- `run` and `hold` leases are lost if the daemon restarts; the programs keep
-  running. Submitted jobs are picked up again. After a reboot, jobs that were
-  running are queued again only with `--requeue`.
+- Jobs and leases outlive a daemon restart; `run` and `hold` reconnect. A
+  queued `run` gives up if the daemon stays away for a minute. After a reboot,
+  only `submit --requeue` jobs that were running are queued again, whatever
+  they exited with while the machine went down.
 - Memory used by graphics programs (Vulkan, OpenGL) is not attributed to their
   job, so it is counted on top of the job's reservation: safe, but wasteful.
-- Start and stop commands must return; their output is discarded.
+- Start and stop commands must return; their output is discarded. A stop command
+  that fails or hangs is tried three times.
 - Stopping a server loses its KV cache.
 
 ## Development

@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
+use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{Path as UrlPath, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::mpsc;
@@ -22,6 +24,16 @@ use crate::daemon::Daemon;
 use crate::proto::{Ask, Event, Kind};
 
 type App = State<Arc<Daemon>>;
+
+/// The process at the other end of the control socket.
+#[derive(Clone, Copy)]
+struct Client(Option<i32>);
+
+impl Connected<IncomingStream<'_, UnixListener>> for Client {
+    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
+        Client(stream.io().peer_cred().ok().and_then(|c| c.pid()))
+    }
+}
 
 fn refuse(e: anyhow::Error) -> Response {
     let body = serde_json::json!({ "error": format!("{e:#}") });
@@ -36,7 +48,7 @@ async fn submit(State(d): App, Json(ask): Json<Ask>) -> Response {
     if ask.kind != Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/lease for attached jobs"));
     }
-    match d.submit(ask, None) {
+    match d.submit(ask, None, None) {
         Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
         Err(e) => refuse(e),
     }
@@ -62,16 +74,41 @@ async fn exit(State(d): App, UrlPath(id): UrlPath<u64>, Json(e): Json<Exit>) -> 
 }
 
 /// A stream of events; dropping it gives the lease back.
-async fn lease(State(d): App, Json(mut ask): Json<Ask>) -> Response {
+async fn lease(
+    State(d): App,
+    ConnectInfo(client): ConnectInfo<Client>,
+    Json(mut ask): Json<Ask>,
+) -> Response {
     if ask.kind == Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/jobs to submit"));
     }
     ask.env.clear();
     let (tx, rx) = mpsc::unbounded_channel();
-    let id = match d.submit(ask, Some(tx.clone())) {
-        Ok(id) => id,
-        Err(e) => return refuse(e),
-    };
+    match d.submit(ask, Some(tx), client.0) {
+        Ok(id) => stream(d, id, rx),
+        Err(e) => refuse(e),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Again {
+    waiting: bool,
+}
+
+async fn reattach(
+    State(d): App,
+    ConnectInfo(client): ConnectInfo<Client>,
+    UrlPath(id): UrlPath<u64>,
+    Json(again): Json<Again>,
+) -> Response {
+    let (tx, rx) = mpsc::unbounded_channel();
+    match d.reattach(id, client.0, again.waiting, tx) {
+        Ok(()) => stream(d, id, rx),
+        Err(e) => refuse(e),
+    }
+}
+
+fn stream(d: Arc<Daemon>, id: u64, rx: mpsc::UnboundedReceiver<Event>) -> Response {
     // Release when the client goes away, noticed through the pings.
     let lease = Lease(d, id);
     let pings =
@@ -103,6 +140,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
         .route("/v1/lease", post(lease))
+        .route("/v1/lease/{id}", post(reattach))
         .with_state(d)
 }
 
@@ -177,11 +215,12 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             handle,
             cfg.health_path,
             Duration::from_secs(cfg.max_hold_s),
+            Duration::from_secs(cfg.response_timeout_s),
         ));
     }
 
     tokio::spawn(daemon.clone().run());
-    let app = control(daemon);
+    let app = control(daemon.clone()).into_make_service_with_connect_info::<Client>();
     tokio::spawn(async move { axum::serve(unix, app).await });
     eprintln!("vramd: control socket {}", socket.display());
 
@@ -190,6 +229,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    daemon.close();
     let _ = std::fs::remove_file(socket);
     Ok(())
 }

@@ -209,6 +209,22 @@ impl Runner {
         }
     }
 
+    /// Whether the machine, or the user's manager, is on its way down.
+    pub async fn shutting_down(&self) -> bool {
+        if matches!(self, Runner::Direct(_)) {
+            return false;
+        }
+        for args in [&["is-system-running"][..], &["--user", "is-system-running"]] {
+            let mut c = Command::new("systemctl");
+            c.args(args).kill_on_drop(true);
+            let out = tokio::time::timeout(Duration::from_secs(5), c.output()).await;
+            if matches!(out, Ok(Ok(o)) if o.stdout.trim_ascii() == b"stopping") {
+                return true;
+            }
+        }
+        false
+    }
+
     pub async fn service(&self, control: &Control, start: bool) -> Result<()> {
         let c = match control {
             Control::Systemd(unit) => {
@@ -221,9 +237,18 @@ impl Runner {
                 stop: down,
             } => {
                 let argv = if start { up } else { down };
-                let mut c = Command::new(&argv[0]);
-                c.args(&argv[1..]);
-                c
+                // In a scope of its own, so that a server left behind does not
+                // die with our unit.
+                if start && matches!(self, Runner::Systemd) {
+                    let mut c = Command::new("systemd-run");
+                    c.args(["--user", "--scope", "--quiet", "--collect", "--"])
+                        .args(argv);
+                    c
+                } else {
+                    let mut c = Command::new(&argv[0]);
+                    c.args(&argv[1..]);
+                    c
+                }
             }
         };
         run_detached(c).await

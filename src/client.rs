@@ -15,6 +15,9 @@ use tokio::signal::unix::{signal, SignalKind};
 use crate::proto::{Ask, Event, Kind};
 use crate::runner::{self, Limits};
 
+/// How long a queued client waits for a restarting daemon.
+const RECONNECT: Duration = Duration::from_secs(60);
+
 pub async fn call(
     socket: &Path,
     method: &str,
@@ -67,6 +70,13 @@ struct Events {
 }
 
 impl Events {
+    fn new(res: hyper::Response<Incoming>) -> Self {
+        Events {
+            body: res.into_body(),
+            buffer: Vec::new(),
+        }
+    }
+
     /// `None` when the daemon has gone. Cancel safe.
     async fn next(&mut self) -> Option<Event> {
         loop {
@@ -93,12 +103,26 @@ struct Grant {
     limits: Limits,
 }
 
-async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
-    let mut job = 0;
+/// Take the lease up again, waiting for the daemon to come back. Fails when it
+/// says no.
+async fn reattach(socket: &Path, id: u64, waiting: bool) -> Result<Events> {
+    loop {
+        let body = serde_json::to_vec(&serde_json::json!({ "waiting": waiting }))?;
+        match call(socket, "POST", &format!("/v1/lease/{id}"), body).await {
+            Ok(res) => return Ok(Events::new(res)),
+            // An HTTP status, not a failure to connect.
+            Err(e) if e.to_string().starts_with('4') => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+        }
+    }
+}
+
+/// `None` when the daemon has gone. `job` is filled in once known.
+async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Grant>> {
     while let Some(event) = events.next().await {
         match event {
             Event::Queued { id } => {
-                job = id;
+                *job = id;
                 eprintln!("vramd: job {id} queued");
             }
             Event::Waiting { reason } => eprintln!("vramd: {reason}"),
@@ -108,19 +132,36 @@ async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
                 env,
                 limits,
             } => {
-                return Ok(Grant {
-                    id: job,
+                return Ok(Some(Grant {
+                    id: *job,
                     unit,
                     gpus,
                     env,
                     limits,
-                })
+                }))
             }
             Event::Revoke { .. } => bail!("cancelled"),
             Event::Ping => {}
         }
     }
-    bail!("lost the daemon while waiting")
+    Ok(None)
+}
+
+/// The grant, riding out a restart of the daemon.
+async fn granted(socket: &Path, events: &mut Events) -> Result<Grant> {
+    let mut job = 0;
+    loop {
+        if let Some(grant) = wait_for_grant(events, &mut job).await? {
+            return Ok(grant);
+        }
+        if job == 0 {
+            bail!("lost the daemon while waiting");
+        }
+        eprintln!("vramd: lost the daemon; waiting for it to come back");
+        *events = tokio::time::timeout(RECONNECT, reattach(socket, job, true))
+            .await
+            .context("lost the daemon while waiting")??;
+    }
 }
 
 /// Hold a lease while running `ask.cmd` here (or until Ctrl-C without one).
@@ -128,26 +169,32 @@ async fn wait_for_grant(events: &mut Events) -> Result<Grant> {
 pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let body = serde_json::to_vec(&ask)?;
     let res = call(socket, "POST", "/v1/lease", body).await?;
-    let mut events = Events {
-        body: res.into_body(),
-        buffer: Vec::new(),
-    };
+    let mut events = Events::new(res);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let grant = tokio::select! {
-        g = wait_for_grant(&mut events) => g?,
+        g = granted(socket, &mut events) => g?,
         _ = interrupt.recv() => return Ok(130),
         _ = terminate.recv() => return Ok(143),
     };
     eprintln!("vramd: granted cards {:?}", grant.gpus);
 
     if ask.cmd.is_empty() {
+        let mut connected = true;
         loop {
             tokio::select! {
-                e = events.next() => match e {
-                    Some(Event::Revoke { .. }) | None => return Ok(1),
+                e = events.next(), if connected => match e {
+                    Some(Event::Revoke { .. }) => return Ok(1),
                     Some(_) => {}
+                    None => {
+                        connected = false;
+                        eprintln!("vramd: lost the daemon; still holding");
+                    }
                 },
+                again = reattach(socket, grant.id, false), if !connected => {
+                    events = again?;
+                    connected = true;
+                }
                 _ = interrupt.recv() => return Ok(0),
                 _ = terminate.recv() => return Ok(0),
             }
@@ -186,6 +233,8 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
 
     let mut kill_at: Option<tokio::time::Instant> = None;
     let mut connected = true;
+    // The daemon no longer knows the lease.
+    let mut refused = false;
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,
@@ -204,6 +253,16 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
                     eprintln!("vramd: lost the daemon; the command keeps running");
                 }
             },
+            again = reattach(socket, grant.id, false), if !connected && !refused => match again {
+                Ok(stream) => {
+                    events = stream;
+                    connected = true;
+                }
+                Err(e) => {
+                    refused = true;
+                    eprintln!("vramd: {e:#}");
+                }
+            },
             () = tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)),
                 if kill_at.is_some() =>
             {
@@ -217,13 +276,19 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     // Tell the daemon while we still hold the lease: without this the job
-    // counts as failed.
-    if connected {
+    // counts as failed. It may be restarting, so try for a while.
+    let report = async {
         let path = format!("/v1/jobs/{}/exit", grant.id);
         let body = serde_json::to_vec(&serde_json::json!({ "code": code }))?;
-        let report = call(socket, "POST", &path, body);
-        let _ = tokio::time::timeout(Duration::from_secs(5), report).await;
-    }
+        while let Err(e) = call(socket, "POST", &path, body.clone()).await {
+            if e.to_string().starts_with('4') {
+                return Err(e);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        anyhow::Ok(())
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), report).await;
     Ok(code)
 }
 

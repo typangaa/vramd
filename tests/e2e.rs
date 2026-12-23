@@ -564,3 +564,231 @@ esac
     std::fs::remove_file(d.path("bin/broken")).unwrap();
     d.job_state(stubborn, "failed");
 }
+
+impl Daemon {
+    fn restart(&mut self, signal: &str) {
+        let pid = self.child.id().to_string();
+        let kill = Command::new("kill").args([signal, &pid]).status();
+        assert!(kill.unwrap().success());
+        self.child.wait().unwrap();
+        self.child = spawn(self.dir.path());
+        self.until("daemon back", |_| true);
+    }
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+#[test]
+fn leases_keep_their_cards_over_a_restart() {
+    for signal in ["-KILL", "-TERM"] {
+        let mut d = Daemon::start(PLAIN);
+        let mut hold = d.command().args(["hold", "--gpu", "0"]).spawn().unwrap();
+        d.job_state(1, "running");
+        let mut run = d
+            .command()
+            .args(["run", "--gpu", "1", "--", "sh", "-c", "sleep 4; exit 7"])
+            .spawn()
+            .unwrap();
+        d.job_state(2, "running");
+        d.restart(signal);
+        let other = d.submit(&["--gpu", "0"], "true");
+        pause(2500);
+        let s = d.status().unwrap();
+        assert_eq!(job(&s, other)["state"], "queued", "{signal}: {s}");
+        assert_eq!(job(&s, 1)["state"], "running", "{signal}: {s}");
+        assert_eq!(job(&s, 2)["state"], "running", "{signal}: {s}");
+        assert_eq!(run.wait().unwrap().code(), Some(7));
+        let s = d.job_state(2, "failed");
+        assert_eq!(job(&s, 2)["detail"], "exit 7");
+        hold.kill().unwrap();
+        hold.wait().unwrap();
+        d.job_state(1, "done");
+        d.job_state(other, "done");
+    }
+}
+
+#[test]
+fn a_waiting_run_is_still_served_after_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    let first = d.submit(&["--gpu", "0"], "sleep 3");
+    d.job_state(first, "running");
+    let mut waiting = d
+        .command()
+        .args(["run", "--gpu", "0", "--", "true"])
+        .spawn()
+        .unwrap();
+    d.job_state(2, "queued");
+    d.restart("-KILL");
+    assert_eq!(waiting.wait().unwrap().code(), Some(0));
+    d.job_state(2, "done");
+}
+
+#[test]
+fn a_stopped_job_that_exits_0_is_not_done() {
+    let script = "trap 'exit 0' TERM; echo ready; sleep 30 & wait";
+    let d = Daemon::start(PLAIN);
+    let ready = |id: u64| {
+        d.until("trap set", |_| {
+            d.output(&["logs", &id.to_string()]).1.contains("ready")
+        });
+    };
+    let cancelled = d.submit(&["--no-gpu"], script);
+    ready(cancelled);
+    d.output(&["cancel", &cancelled.to_string()]);
+    let s = d.job_state(cancelled, "failed");
+    assert_eq!(job(&s, cancelled)["detail"], "cancelled, exit 0");
+
+    let preempted = d.submit(&["--gpu", "0", "--preemptible"], script);
+    ready(preempted);
+    assert_eq!(d.output(&["hold", "--gpu", "0", "--", "true"]).0, 0);
+    let s = d.job_state(preempted, "failed");
+    assert_eq!(job(&s, preempted)["detail"], "preempted, exit 0");
+
+    let again = d.submit(&["--gpu", "0", "--requeue"], script);
+    ready(again);
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0", "--", "sleep", "1"])
+        .spawn()
+        .unwrap();
+    d.job_state(again, "queued");
+    assert!(hold.wait().unwrap().success());
+    d.job_state(again, "running");
+    d.output(&["cancel", &again.to_string()]);
+}
+
+#[test]
+fn a_job_waiting_for_another_card_does_not_keep_the_server_down() {
+    let (backend, listen) = (backend(), free_port());
+    let d = Daemon::start(&with_server(&backend, &listen));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    let service = |s: &Value| s["services"][0]["state"].clone();
+    d.until("llm running", |s| service(s) == "running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    let busy = d.submit(&["--gpu", "1"], "sleep 30");
+    let queued = d.submit(&["--gpu", "1"], "true");
+    let render = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    d.job_state(render, "done");
+    d.until("llm back", |s| service(s) == "running");
+    assert_eq!(job(&d.status().unwrap(), queued)["state"], "queued");
+    let log = std::fs::read_to_string(d.path("control.log")).unwrap();
+    assert_eq!(log, "down\nup\n");
+    for id in [queued, busy] {
+        d.output(&["cancel", &id.to_string()]);
+    }
+    d.job_state(busy, "failed");
+}
+
+/// A resident server nobody answers for.
+fn dead_server(start: &str, stop: &str, timeout_s: u64) -> String {
+    format!(
+        "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '20000M'\nlisten = '{}'\n\
+         backend = '{}'\nresident = true\nstart_timeout_s = {timeout_s}\n\
+         control = {{ command = {{ start = ['sh', '-c', '{start}'], stop = ['sh', '-c', '{stop}'] }} }}\n",
+        free_port(),
+        free_port()
+    )
+}
+
+#[test]
+fn a_hung_stop_after_a_failed_start_does_not_wedge_the_server() {
+    let d = Daemon::start(&dead_server("false", "exec sleep 60", 1));
+    let s = d.until("given up", |s| s["services"][0]["state"] == "stopped");
+    let detail = s["services"][0]["detail"].to_string();
+    assert!(
+        detail.contains("start failed") && detail.contains("stop failed (try 3/3): timed out"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn a_server_still_loading_over_a_restart_is_not_started_again() {
+    let mut d = Daemon::start(&dead_server("echo up >> control.log", "true", 60));
+    d.until("starting", |s| s["services"][0]["state"] == "starting");
+    d.until("start ran", |_| d.path("control.log").exists());
+    d.restart("-KILL");
+    let id = d.submit(&["--gpu", "0"], "true");
+    pause(3000);
+    let s = d.status().unwrap();
+    assert_eq!(s["services"][0]["state"], "starting", "{s}");
+    assert_eq!(job(&s, id)["state"], "queued", "{s}");
+    let log = std::fs::read_to_string(d.path("control.log")).unwrap();
+    assert_eq!(log, "up\n");
+}
+
+#[test]
+fn a_job_that_ends_late_stays_in_the_history() {
+    let d = Daemon::start(PLAIN);
+    let old = d.submit(&["--gpu", "1"], "sleep 60");
+    let blocker = d.submit(&["--gpu", "0"], "sleep 60");
+    d.job_state(blocker, "running");
+    for _ in 0..105 {
+        let id = d.submit(&["--gpu", "0"], "true");
+        d.output(&["cancel", &id.to_string()]);
+    }
+    d.output(&["cancel", &old.to_string()]);
+    let s = d.until("old ended", |s| job(s, old)["state"] != "stopping");
+    assert_eq!(job(&s, old)["state"], "failed", "{s}");
+    assert_eq!(jobs(&s), 101);
+    d.output(&["cancel", &blocker.to_string()]);
+}
+
+/// Enough of systemd: `systemd-run` starts a process group, `systemctl` says
+/// whether it lives, and the machine is rebooting while `rebooting` exists.
+const FAKE_RUN: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+while [ "$1" != -- ]; do shift; done; shift
+n=$#
+while [ $n -gt 0 ]; do
+  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
+done
+setsid "$@" >/dev/null 2>&1 &
+echo $! > "$dir/$unit.pid"
+"#;
+
+const FAKE_CTL: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+case "$*" in *is-system-running)
+  [ -e "$dir/rebooting" ] && echo stopping
+  exit 0 ;;
+esac
+case $2 in
+  show)
+    shift 8
+    for u; do
+      state=inactive
+      kill -0 "$(cat "$dir/$u.pid")" 2>/dev/null && state=active
+      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
+    done ;;
+  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
+esac
+"#;
+
+#[test]
+fn a_job_ended_by_a_reboot_is_queued_again() {
+    let mut d = Daemon::start_with(PLAIN, &[("systemd-run", FAKE_RUN), ("systemctl", FAKE_CTL)]);
+    let id = d.submit(
+        &["--no-gpu", "--requeue"],
+        "[ -e again ] && exit 0; : > again; sleep 1; exit 143",
+    );
+    d.until("job started", |_| d.path("again").exists());
+    std::fs::write(d.path("bin/rebooting"), "").unwrap();
+    let queued = d.submit(&["--no-gpu"], "true");
+    d.until("first run over", |_| d.path("state/jobs/1.exit").exists());
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_ne!(job(&s, id)["state"], "failed", "{s}");
+    assert_eq!(job(&s, queued)["state"], "queued", "{s}");
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::remove_file(d.path("bin/rebooting")).unwrap();
+    std::fs::write(d.path("state/boot_id"), "an earlier boot").unwrap();
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+    d.job_state(queued, "done");
+}

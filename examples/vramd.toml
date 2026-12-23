@@ -31,3 +31,4 @@ idle_yield_s = 60              # quiet for this long: batch jobs may take the ca
 max_hold_s = 300               # held longer than this: 503 + Retry-After
 drain_timeout_s = 600
 start_timeout_s = 600
+# response_timeout_s = 600  # wait for response headers, then 504
