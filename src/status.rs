@@ -1,0 +1,51 @@
+//! The JSON answered by `GET /v1/status`, used by the CLI, dashboard and metrics.
+
+use serde::{Deserialize, Serialize};
+
+use crate::probe::GpuInfo;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Status {
+    pub version: String,
+    pub gpus: Vec<GpuInfo>,
+    pub ram_total_mib: u64,
+    pub ram_available_mib: u64,
+    pub cpus: u32,
+    pub cpus_reserved: u32,
+    pub jobs: Vec<Job>,
+    pub services: Vec<ServiceStatus>,
+    /// Set when the machine could not be probed.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub name: String,
+    /// "run", "submit" or "hold".
+    pub kind: String,
+    pub class: String,
+    /// "queued", "running", "stopping", "done" or "failed".
+    pub state: String,
+    pub gpus: Vec<u32>,
+    pub vram_mib: u64,
+    pub ram_mib: u64,
+    pub cpus: u32,
+    /// Why it waits, or how it ended.
+    pub detail: String,
+    pub age_s: u64,
+    pub log: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub name: String,
+    /// "stopped", "starting", "running", "draining" or "stopping".
+    pub state: String,
+    pub gpus: Vec<u32>,
+    pub vram_mib: u64,
+    pub in_flight: usize,
+    pub waiting: usize,
+    pub listen: String,
+    pub detail: String,
+}

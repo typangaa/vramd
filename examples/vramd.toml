@@ -1,0 +1,32 @@
+# ~/.config/vramd/config.toml
+[daemon]
+dashboard = "127.0.0.1:8787"   # read-only; "" disables
+grace_s = 30
+pin_cpus = false
+
+[headroom]                     # never handed out
+vram = "512M"
+ram = "4G"
+cpus = 2
+
+[defaults]                     # when `run`/`submit` do not say
+ram = "8G"
+cpus = 4
+
+# An LLM server that gives up its GPU for renders and training.
+# Run the server itself on `backend`; point clients at `listen`.
+[[service]]
+name = "llm"
+control = { systemd = "llama-server.service" }   # or { command = { start = [..], stop = [..] } }
+gpus = [0]
+vram = "20G"
+ram = "32G"
+cpus = 8
+listen = "127.0.0.1:8090"
+backend = "127.0.0.1:8080"
+health_path = "/health"
+resident = true                # keep loaded while nothing else waits
+idle_yield_s = 60              # quiet for this long: batch jobs may take the card
+max_hold_s = 300               # held longer than this: 503 + Retry-After
+drain_timeout_s = 600
+start_timeout_s = 600
