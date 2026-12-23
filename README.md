@@ -84,6 +84,9 @@ Please read before relying on it.
 
 - One machine, one user. No accounts, quotas or fair share. For a cluster or
   several users, use Slurm.
+- Set a server's `vram` to what it really uses (`nvidia-smi`), not the card's
+  size: the driver keeps a few hundred MiB. If it cannot fit, `vramd status`
+  says why.
 - VRAM cannot be hard-limited. It is reserved and watched; a job that takes more
   than it declared can still starve others.
 - CPU pinning (`pin_cpus`) is soft: a job can change its own affinity.

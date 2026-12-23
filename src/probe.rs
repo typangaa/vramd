@@ -43,7 +43,7 @@ pub async fn snapshot() -> Result<Snapshot> {
         return serde_json::from_slice(&text).context("parse fake probe");
     }
     let gpus = parse_gpus(
-        &smi("--query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu").await?,
+        &smi("--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu").await?,
     )?;
     // Graphics programs do not show up here; their memory still counts as not free.
     let mut processes =
@@ -86,15 +86,17 @@ fn parse_gpus(csv: &str) -> Result<Vec<GpuInfo>> {
         .filter(|l| !l.trim().is_empty())
         .map(|line| {
             let f: Vec<&str> = line.split(',').map(str::trim).collect();
-            let [index, uuid, name, total, free, util] = f[..] else {
+            let [index, uuid, name, used, free, util] = f[..] else {
                 bail!("unexpected nvidia-smi line: {line}");
             };
+            let (used, free): (u64, u64) = (used.parse()?, free.parse()?);
             Ok(GpuInfo {
                 index: index.parse()?,
                 uuid: uuid.into(),
                 name: name.into(),
-                total_mib: total.parse()?,
-                free_mib: free.parse()?,
+                // Not memory.total: the driver keeps some for itself.
+                total_mib: used + free,
+                free_mib: free,
                 util_pct: util.parse().unwrap_or(0),
             })
         })
@@ -140,10 +142,10 @@ mod tests {
 
     #[test]
     fn parses_nvidia_smi() {
-        let g = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 24564, 1071, 28\n").unwrap();
+        let g = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 23011, 1071, 28\n").unwrap();
         assert_eq!(
             (g[0].total_mib, g[0].free_mib, g[0].util_pct),
-            (24564, 1071, 28)
+            (24082, 1071, 28)
         );
         let p = parse_processes("GPU-a, 42, 23326\n");
         assert_eq!((p[0].pid, p[0].used_mib), (42, 23326));

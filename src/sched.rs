@@ -90,6 +90,17 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
     queue.sort_by_key(|w| (w.class, std::cmp::Reverse(w.priority), w.seq));
 
     for w in queue {
+        // A configured server's size is what it really takes; it has already
+        // run with that, so no VRAM margin is added on top.
+        let exact = Headroom {
+            vram_mib: 0,
+            ..room.clone()
+        };
+        let room = if w.class == Class::Service {
+            &exact
+        } else {
+            room
+        };
         if let Some(reason) = never_fits(host, room, &w.req) {
             out.blocked.push((w.id, reason));
             continue;
@@ -556,6 +567,21 @@ mod tests {
         assert!(run(&with_llm(), &[llm(true)], &[unwanted])
             .preempt
             .is_empty());
+    }
+
+    #[test]
+    fn a_server_that_fills_its_card_can_come_back() {
+        let mut h = host();
+        h.gpus[0].free_mib = 23_900;
+        let room = Headroom {
+            vram_mib: 512,
+            ..Headroom::default()
+        };
+        let want = req(GpuSelect::Pinned(vec![0]), 23_552);
+        let server = waiter(1, Class::Service, want.clone());
+        assert_eq!(schedule(&h, &room, &[], &[server]).grants.len(), 1);
+        let job = waiter(1, Class::Batch, want);
+        assert!(schedule(&h, &room, &[], &[job]).grants.is_empty());
     }
 
     #[test]
