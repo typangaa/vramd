@@ -52,8 +52,8 @@ refused() {
 }
 # start_job ID UID CWD GPUS-JSON ARGV-JSON [ENV-JSON]: prints the request.
 start_job() {
-    printf '{"verb":"start","id":%s,"uid":%s,"grace_s":5,"grant":{"class":"batch","gpus":%s,"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}},"spec":{"argv":%s,"cwd":"%s","env":%s}}' \
-        "$1" "$2" "$4" "$5" "$3" "${6:-[[\"PATH\",\"/usr/bin:/bin\"]]}"
+    printf '{"verb":"start","id":%s,"uid":%s,"gid":%s,"grace_s":5,"grant":{"class":"batch","gpus":%s,"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}},"spec":{"argv":%s,"cwd":"%s","env":%s}}' \
+        "$1" "$2" "$(id -g "$2")" "$4" "$5" "$3" "${6:-[[\"PATH\",\"/usr/bin:/bin\"]]}"
 }
 # unit_field ID FIELD, from the helper's show verb.
 unit_field() {

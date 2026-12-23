@@ -204,6 +204,7 @@ impl Daemon {
         if ask.kind != Kind::Hold && (ask.request.ram_mib == 0 || ask.request.cpus == 0) {
             bail!("--ram and --cpus must be above 0");
         }
+        let user = access::user_name(who.uid);
         let mut inner = self.lock();
         if let Some(reason) = self.impossible(&inner, &ask.request) {
             bail!("{reason}");
@@ -215,7 +216,7 @@ impl Daemon {
         let new = NewJob {
             uid: who.uid,
             gid: who.gid,
-            user: access::user_name(who.uid),
+            user,
             ask,
             limits: Limits::default(),
             client,

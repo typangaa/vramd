@@ -18,7 +18,7 @@
 //! a job's command, cwd and environment only go into a root-only file that
 //! `job-exec` reads after systemd has changed uid.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -91,10 +91,12 @@ impl UnitKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
-    /// Start a submitted job as `uid`.
+    /// Start a submitted job as `uid`, with the primary group `gid` that its
+    /// submitter had (one of the user's groups).
     Start {
         id: u64,
         uid: u32,
+        gid: u32,
         grant: Grant,
         grace_s: u64,
         spec: Spec,
@@ -128,12 +130,12 @@ pub enum Request {
     Devices { cards: BTreeMap<String, Vec<u32>> },
     /// Every vramd unit systemd knows.
     Show {},
-    /// Part of a job's log; without `offset`, its tail.
+    /// Part of a job's log, from `offset`.
     Log {
         id: u64,
         uid: u32,
         #[serde(default)]
-        offset: Option<u64>,
+        offset: u64,
         max: u32,
     },
 }
@@ -163,9 +165,7 @@ pub struct Reply {
     pub error: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Unit>,
-    /// `log`: size of the file, where the chunk starts and how long it is.
-    #[serde(default)]
-    pub size: u64,
+    /// `log`: where the chunk starts and how long it is.
     #[serde(default)]
     pub offset: u64,
     #[serde(default)]
@@ -198,8 +198,6 @@ struct Helper {
     keep: Option<BTreeSet<u32>>,
     /// One `devices` change at a time.
     nodes: std::sync::Mutex<()>,
-    /// Scopes that may hold some other process than the one asked for.
-    tainted: std::sync::Mutex<HashSet<u64>>,
 }
 
 pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
@@ -242,7 +240,6 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
         refused_gids,
         keep,
         nodes: Default::default(),
-        tainted: Default::default(),
     });
     // Close what a boot left open, or closed to `keep` too, before the daemon
     // speaks. Closed nodes with an ACL keep their grants: jobs may be running.
@@ -351,18 +348,22 @@ impl Helper {
             Request::Start {
                 id,
                 uid,
+                gid,
                 grant,
                 grace_s,
                 spec,
             } => {
                 check_id(id)?;
                 let user = check_user(uid).await?;
-                if !self.refused_gids.is_empty() {
-                    let ids = exec("/usr/bin/id", &["-G".into(), "--".into(), user]).await?;
-                    let mut ids = ids.split_whitespace().map(str::parse);
-                    if ids.any(|g| g.map_or(true, |g| self.refused_gids.contains(&g))) {
-                        bail!("uid {uid} is in a group that may not submit jobs");
-                    }
+                let groups = exec("/usr/bin/id", &["-G".into(), "--".into(), user]).await?;
+                let groups: Vec<u32> = (groups.split_whitespace().map(str::parse))
+                    .collect::<Result<_, _>>()
+                    .context("cannot read the group list")?;
+                if groups.iter().any(|g| self.refused_gids.contains(g)) {
+                    bail!("uid {uid} is in a group that may not submit jobs");
+                }
+                if !groups.contains(&gid) {
+                    bail!("gid {gid} is not one of the groups of uid {uid}");
                 }
                 check_grant(&grant, false)?;
                 spec.check()?;
@@ -371,7 +372,7 @@ impl Helper {
                     bail!("grace out of range");
                 }
                 let devices = self.devices(&grant.gpus)?;
-                self.start(id, uid, &grant, grace_s, &spec, &devices)
+                self.start(id, (uid, gid), &grant, grace_s, &spec, &devices)
                     .await?;
                 eprintln!("vramd helper: started job {id} as uid {uid}");
             }
@@ -390,7 +391,8 @@ impl Helper {
                 let handle = pidfd(pid)?;
                 let result = adopt(id, uid, pid, &grant, &devices).await;
                 if exited(&handle) {
-                    self.tainted.lock().unwrap().insert(id);
+                    // On disk, so that a restarted helper still leaves the scope alone.
+                    std::fs::write(self.taint(id), b"").context("record taint")?;
                     bail!("pid {pid} exited while it was being adopted");
                 }
                 result?;
@@ -447,7 +449,7 @@ impl Helper {
                 max,
             } => {
                 check_id(id)?;
-                (reply.size, reply.offset, data) =
+                (reply.offset, data) =
                     read_log(&self.log(id, uid), offset, max.min(MAX_LOG_CHUNK))?;
                 reply.len = data.len() as u64;
             }
@@ -467,7 +469,7 @@ impl Helper {
     async fn start(
         &self,
         id: u64,
-        uid: u32,
+        (uid, gid): (u32, u32),
         grant: &Grant,
         grace_s: u64,
         spec: &Spec,
@@ -508,6 +510,7 @@ impl Helper {
             let log = log.display();
             let mut properties = vec![
                 format!("User={uid}"),
+                format!("Group={gid}"),
                 // systemd-run returns after exec, so stdin is open and the file can go.
                 "Type=exec".into(),
                 "RemainAfterExit=yes".into(),
@@ -565,6 +568,7 @@ impl Helper {
             bail!("{unit} is still {}", state.trim());
         }
         let _ = std::fs::remove_file(self.spec(id));
+        let _ = std::fs::remove_file(self.taint(id));
         if let (Some(uid), UnitKind::Job) = (drop_log, kind) {
             match std::fs::remove_file(self.log(id, uid)) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).context("remove log"),
@@ -574,8 +578,13 @@ impl Helper {
         Ok(())
     }
 
+    /// Marks a scope that may hold some other process than the one asked for.
+    fn taint(&self, id: u64) -> PathBuf {
+        self.set.run_dir.join("spec").join(format!("{id}.taint"))
+    }
+
     fn is_tainted(&self, id: u64, kind: UnitKind) -> bool {
-        matches!(kind, UnitKind::Run) && self.tainted.lock().unwrap().contains(&id)
+        matches!(kind, UnitKind::Run) && self.taint(id).exists()
     }
 
     /// `keep` may open every NVIDIA node, and each uid in `wanted` its cards
@@ -920,7 +929,7 @@ async fn adopt(id: u64, uid: u32, pid: u32, grant: &Grant, devices: &[String]) -
     bail!("pid {pid} never reached {unit}")
 }
 
-fn read_log(path: &Path, offset: Option<u64>, max: u32) -> Result<(u64, u64, Vec<u8>)> {
+fn read_log(path: &Path, offset: u64, max: u32) -> Result<(u64, Vec<u8>)> {
     // The directory is root's; this is only a second guard. NONBLOCK: never hang on a FIFO.
     let mut file = std::fs::OpenOptions::new()
         .read(true)
@@ -931,12 +940,11 @@ fn read_log(path: &Path, offset: Option<u64>, max: u32) -> Result<(u64, u64, Vec
     if !meta.is_file() {
         bail!("the log is not a file");
     }
-    let size = meta.len();
-    let start = offset.unwrap_or(size.saturating_sub(max.into())).min(size);
+    let start = offset.min(meta.len());
     file.seek(SeekFrom::Start(start))?;
     let mut data = Vec::new();
     file.take(max.into()).read_to_end(&mut data)?;
-    Ok((size, start, data))
+    Ok((start, data))
 }
 
 fn parse_units(text: &str) -> Vec<Unit> {
@@ -1041,16 +1049,15 @@ mod tests {
     }
 
     #[test]
-    fn reads_the_tail_and_follows_no_link() {
+    fn reads_a_chunk_and_follows_no_link() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("1.log");
         std::fs::write(&log, "0123456789").unwrap();
-        assert_eq!(read_log(&log, None, 3).unwrap(), (10, 7, b"789".to_vec()));
-        assert_eq!(read_log(&log, Some(2), 3).unwrap().2, b"234");
-        assert_eq!(read_log(&log, Some(99), 3).unwrap().2, b"");
+        assert_eq!(read_log(&log, 2, 3).unwrap(), (2, b"234".to_vec()));
+        assert_eq!(read_log(&log, 99, 3).unwrap(), (10, b"".to_vec()));
         let link = dir.path().join("2.log");
         std::os::unix::fs::symlink(&log, &link).unwrap();
-        assert!(read_log(&link, None, 3).is_err());
+        assert!(read_log(&link, 0, 3).is_err());
     }
 
     #[tokio::test]
@@ -1061,7 +1068,7 @@ mod tests {
         let log = Request::Log {
             id: 1,
             uid: 1000,
-            offset: None,
+            offset: 0,
             max: 100,
         };
         std::fs::write(dir.path().join("1.1000.log"), "hello").unwrap();
@@ -1080,7 +1087,6 @@ mod tests {
                 refused_gids: Vec::new(),
                 keep: None,
                 nodes: Default::default(),
-                tainted: Default::default(),
             });
             tokio::spawn(serve(helper, UnixListener::bind(&socket).unwrap()));
             let answer = call(&socket, &log).await;
@@ -1090,5 +1096,29 @@ mod tests {
                 assert!(answer.unwrap_err().to_string().contains("not allowed"));
             }
         }
+    }
+
+    #[test]
+    fn a_taint_outlives_the_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("spec")).unwrap();
+        let make = || Helper {
+            set: Settings {
+                run_dir: dir.path().into(),
+                log_dir: dir.path().into(),
+                gpu_proc: dir.path().into(),
+                dev: dir.path().into(),
+                enforce: None,
+            },
+            exe: PathBuf::new(),
+            allowed_uid: 0,
+            refused_gids: Vec::new(),
+            keep: None,
+            nodes: Default::default(),
+        };
+        assert!(!make().is_tainted(7, UnitKind::Run));
+        std::fs::write(make().taint(7), b"").unwrap();
+        assert!(make().is_tainted(7, UnitKind::Run));
+        assert!(!make().is_tainted(7, UnitKind::Job) && !make().is_tainted(8, UnitKind::Run));
     }
 }

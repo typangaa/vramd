@@ -53,6 +53,13 @@
 - A reboot no longer marks `--requeue` jobs as failed, and jobs still queued are
   not started (and failed) while the machine goes down.
 - History keeps the jobs that ended last, not those with the highest ids.
+- System mode: a job over `max_log` is killed at once; a unit of the same name
+  in a user manager no longer counts as a job's VRAM or as an adopted client;
+  user names are looked up outside the lock and cached; a scope that may hold a
+  foreign process stays untouched across helper restarts and is retried every
+  minute at most; jobs get the submitter's primary group; pruning goes through
+  `reaping`, 20 jobs per tick, submitted jobs only; a requeued job whose start
+  was lost in a crash is queued again, not failed as `killed`.
 
 ## 1.0.0
 

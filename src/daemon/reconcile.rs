@@ -59,6 +59,7 @@ pub(super) fn restore(
         let rec = &mut job.rec;
         let submit = rec.ask.kind == Kind::Submit;
         // Recorded as started, but its output was never opened: it never ran.
+        // (System mode also tells by the unit, in `reap`: a requeued job has a log.)
         let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
         if rebooted && !submit {
@@ -151,7 +152,8 @@ impl Daemon {
                     job.rec.state = State::Stopping;
                     job.rec.detail = LOG_OVER.into();
                     job.stop_since = Some(Instant::now());
-                    self.stop_unit(job, false);
+                    // At once: a job that ignores SIGTERM would fill the disk meanwhile.
+                    self.stop_unit(job, true);
                 }
                 continue;
             }
@@ -166,10 +168,17 @@ impl Daemon {
             });
             job.spawned = false;
             job.stop_since = None;
-            if job.preempted() && !job.rec.cancelled && job.rec.ask.requeue {
+            // The helper knows no unit of it, and an old log proves nothing: a
+            // requeued job may have been recorded as started just before a crash.
+            let unknown = self.system && seen.is_some_and(|u| u.exit.is_none());
+            let requeue = job.rec.ask.requeue && !job.rec.cancelled;
+            if requeue && (job.preempted() || unknown) {
                 job.rec.state = State::Queued;
                 job.rec.gpus.clear();
-                job.rec.detail = "preempted, queued again".into();
+                job.rec.detail = match unknown && !job.preempted() {
+                    true => "queued again: it had not started".into(),
+                    false => "preempted, queued again".into(),
+                };
             } else {
                 job.settle();
                 if seen.is_some_and(|u| u.out_of_memory) && !job.rec.cancelled {

@@ -83,7 +83,8 @@ nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
 - Admins are root and the members of `admin_group` (in `[daemon]`, none by
   default). Only they see everything, cancel others' jobs, use `--priority`
   above 0 and `admin backup`. Root and system accounts cannot submit jobs.
-- A job runs with your uid and groups, your working directory and environment,
+- A job runs with your uid, the primary group you submitted with and your other
+  groups from the user database, your working directory and environment,
   with only its granted cards, and in `vramd-job-N.service`. `run` and `hold`
   move the client itself into `vramd-run-N.scope` first; a `hold` with a command
   is limited by `[defaults]`.
@@ -91,6 +92,7 @@ nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
 - Leases and jobs outlive restarts of the daemon and the helper. While the
   helper is down nothing starts, and `vramd status` says so.
 - `[[service]]` (LLM servers) is not supported yet in system mode.
+- `/proc` mounted with `hidepid=2` hides other users' processes from the daemon, so `run` and `hold` are refused.
 
 ## For agents
 
