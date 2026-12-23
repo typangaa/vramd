@@ -32,9 +32,16 @@ impl Daemon {
         let now = now();
         let days = self.config.limits.longest_window().max(60);
         let since = now.saturating_sub(u64::from(days) * 86_400);
+        // A failed write is noticed, and reported, by the next one that matters.
+        let _ = inner.store.checkpoint(mono());
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
         for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
-            let window = inner.limits.get(&uid).map_or(30, |l| l.window_days);
+            // Also of users with nothing queued: their share and window count.
+            let limits = inner.limits.entry(uid).or_insert_with(|| {
+                let user = access::user_name(uid);
+                self.config.limits.resolve(&user, &access::groups(&user))
+            });
+            let window = limits.window_days;
             let sum = charged.entry(uid).or_default();
             sum.0 += policy::decayed_usage(rate, start, end, now);
             sum.1 += policy::card_hours(f64::from(cards), start, end, now, window);
@@ -51,29 +58,26 @@ impl Daemon {
             .filter(|j| j.rec.state == State::Queued)
             .map(|j| j.rec.id)
             .collect();
+        // Every task of a submission waits for the same, so ask once.
+        let mut verdicts = HashMap::new();
         for id in ids {
+            let key = inner.jobs[&id].rec.array.map_or(id, |a| a.id);
+            let store = &inner.store;
             let outcome = |on| {
-                if inner.jobs.contains_key(&on) {
-                    return Some(policy::Outcome::Unfinished);
-                }
-                match inner.store.job(on) {
-                    Ok(Some(r)) if r.state == State::Done => Some(policy::Outcome::Ok),
-                    Ok(Some(_)) => Some(policy::Outcome::Failed),
-                    Ok(None) => None,
-                    Err(_) => Some(policy::Outcome::Unfinished),
-                }
+                let unknown = Some(policy::Outcome::Unfinished);
+                store.outcome(on).unwrap_or(unknown)
             };
-            let verdict = inner
-                .store
-                .deps(id)
-                .map(|d| policy::dependencies(&d, outcome));
+            let verdict = verdicts.entry(key).or_insert_with(|| {
+                let deps = store.deps(id);
+                deps.map(|d| policy::dependencies(&d, outcome))
+            });
             let at = now();
             let job = inner.jobs.get_mut(&id).expect("listed above");
             match verdict {
                 Ok(policy::Dependency::Ready) if inner.store.set_eligible(id, at).is_ok() => {
                     job.rec.eligible = Some(at);
                 }
-                Ok(policy::Dependency::Waiting(why)) => job.rec.detail = why,
+                Ok(policy::Dependency::Waiting(why)) => job.rec.detail.clone_from(why),
                 Ok(policy::Dependency::Never(why)) => {
                     job.rec.state = State::Failed;
                     job.rec.detail = format!("never runs: {why}");
@@ -135,6 +139,8 @@ impl Daemon {
 
     pub fn usage(&self, who: &Caller, since: u64) -> Result<Vec<store::DayUsage>> {
         let uid = (!who.admin).then_some(who.uid);
-        self.lock().store.usage(since, now(), uid)
+        let mut inner = self.lock();
+        let _ = inner.store.checkpoint(mono());
+        inner.store.usage(since, now(), uid)
     }
 }

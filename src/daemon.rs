@@ -122,6 +122,17 @@ pub fn notify(state: &str) {
     }
 }
 
+/// Seconds since boot without the time asleep, which no clock step moves.
+fn mono() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: the pointer is to a timespec of ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+    t.tv_sec as u64
+}
+
 pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -146,9 +157,13 @@ impl Daemon {
         std::fs::create_dir_all(dir.join("jobs")).context("create state dir")?;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
         let lock = lock_dir(&dir)?;
-        let store = reconcile::open_store(&dir)?;
+        let mut store = reconcile::open_store(&dir)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-        let rebooted = std::fs::read_to_string(dir.join("boot_id")).is_ok_and(|b| b != boot);
+        let noted = std::fs::read_to_string(dir.join("boot_id")).ok();
+        let rebooted = noted.as_ref().is_some_and(|b| *b != boot);
+        if rebooted {
+            store.new_boot()?;
+        }
         // Where each job's output goes, to see whether it ever started.
         let log = |id, uid| match system {
             true => Path::new(helper::LOG_DIR).join(format!("{id}.{uid}.log")),
@@ -201,7 +216,7 @@ impl Daemon {
             servers,
             store,
             fault: None,
-            boot: Some(boot),
+            boot: (noted.as_ref() != Some(&boot)).then_some(boot),
             prune_at: Instant::now(),
             snapshot: Snapshot::default(),
             cards: BTreeMap::new(),
@@ -420,7 +435,10 @@ impl Daemon {
     /// A reboot is noted only once what it did to the jobs is on disk.
     fn note_boot(&self, inner: &mut Inner) -> bool {
         if let Some(boot) = &inner.boot {
-            match std::fs::write(self.dir.join("boot_id"), boot) {
+            // Never left half written: that would pass for another boot.
+            let new = self.dir.join("boot_id.new");
+            let write = std::fs::write(&new, boot);
+            match write.and_then(|()| std::fs::rename(new, self.dir.join("boot_id"))) {
                 Ok(()) => inner.boot = None,
                 Err(e) => inner.fault = Some(format!("boot_id: {e}")),
             }
@@ -746,6 +764,10 @@ impl Daemon {
         if submit {
             // Left by an earlier run, it would pass for this one's.
             let _ = std::fs::remove_file(self.exit_path(id));
+            // The wrapper removes this: while it is there, the run has not begun.
+            if !self.system {
+                let _ = std::fs::write(self.exit_path(id).with_extension("new"), "");
+            }
         }
         let totals: Vec<u64> = gpus
             .iter()
@@ -757,6 +779,7 @@ impl Daemon {
         let start = Change {
             state: State::Running,
             at: now(),
+            mono: mono(),
             gpus: gpus.clone(),
             limits: limits.clone(),
             gpu_uuids: uuids.clone(),
@@ -771,6 +794,7 @@ impl Daemon {
         }
         job.saved.0 = State::Running;
         job.rec.state = State::Running;
+        job.rec.started = Some(start.at);
         job.run_since = Some(Instant::now());
         job.rec.detail.clear();
         job.exit = None;
@@ -787,8 +811,18 @@ impl Daemon {
     }
 
     async fn spawn_job(self: Arc<Self>, id: u64) {
-        let Some((rec, unit)) = self.lock().jobs.get(&id).map(|j| (j.rec.clone(), j.unit())) else {
-            return;
+        let (rec, unit) = {
+            let mut inner = self.lock();
+            let Some(job) = inner.jobs.get_mut(&id) else {
+                return;
+            };
+            // Cancelled or preempted since it was granted: do not start it.
+            if job.rec.state != State::Running {
+                job.never_ran();
+                inner.sync();
+                return;
+            }
+            (job.rec.clone(), job.unit())
         };
         let grant_env = system::grant_env(&rec);
         let mut env: Vec<(String, String)> = rec
@@ -836,7 +870,7 @@ impl Daemon {
                 if job.rec.state == State::Running {
                     job.requeue(why);
                 } else {
-                    job.settle();
+                    job.never_ran();
                 }
                 inner.sync();
                 return;
@@ -849,11 +883,12 @@ impl Daemon {
                         self.stop_unit(job, false);
                     }
                 }
-                Err(e) => {
+                Err(e) if job.rec.state == State::Running => {
                     job.rec.state = State::Failed;
                     let detail = format!("could not start: {e:#}");
                     job.rec.detail = detail.chars().take(500).collect();
                 }
+                Err(_) => job.never_ran(),
             }
             inner.sync();
         }
@@ -870,4 +905,71 @@ fn lock_dir(dir: &std::path::Path) -> Result<std::fs::File> {
         bail!("another vramd is using {} ({e})", dir.display());
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that is not running: the test decides when anything happens.
+    fn idle(dir: &Path) -> (Arc<Daemon>, Caller, Ask) {
+        let mut daemon = Daemon::new(Config::default(), dir.into(), false).unwrap();
+        Arc::get_mut(&mut daemon).unwrap().runner = Runner::Direct(dir.into());
+        let who = Caller {
+            uid: daemon.uid,
+            gid: 0,
+            pid: None,
+            admin: false,
+        };
+        let ask = serde_json::from_value(serde_json::json!({
+            "kind": "submit", "name": "t", "class": "batch", "requeue": true,
+            "request": {"gpus": "none", "vram_mib": 0, "ram_mib": 1, "cpus": 1},
+            "cmd": ["true"], "cwd": "/",
+        }));
+        (daemon, who, ask.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_job_told_to_leave_right_after_its_grant_is_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        for (cancel, after) in [(true, State::Cancelled), (false, State::Queued)] {
+            let id = daemon.submit(&who, ask.clone(), None).unwrap();
+            // The start runs only once this task yields.
+            daemon.grant(&mut daemon.lock(), id, Vec::new());
+            match cancel {
+                true => daemon.cancel(&who, id).unwrap(),
+                false => daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!daemon.log_path(id, who.uid).exists(), "it was started");
+            let rec = daemon.lock().record(&who, id).unwrap();
+            assert_eq!(rec.state, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_preempted_while_its_start_fails_is_queued_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, mut ask) = idle(dir.path());
+        ask.cwd = "/nonexistent".into();
+        let id = daemon.submit(&who, ask, None).unwrap();
+        let held = daemon.devices.lock().await; // the start waits here
+        daemon.grant(&mut daemon.lock(), id, Vec::new());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED);
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rec = daemon.lock().record(&who, id).unwrap();
+        assert_eq!(rec.state, State::Queued, "{}", rec.detail);
+    }
+
+    #[tokio::test]
+    async fn an_absurd_time_limit_is_refused_not_a_database_fault() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, mut ask) = idle(dir.path());
+        ask.time_s = Some(u64::MAX);
+        assert!(daemon.submit(&who, ask, None).is_err());
+        assert_eq!(daemon.lock().fault, None);
+    }
 }

@@ -109,7 +109,7 @@ impl Hook {
 }
 
 /// Longer than any time limit that means something (100 years).
-const MAX_SECS: u64 = 100 * 365 * 86_400;
+pub(crate) const MAX_SECS: u64 = 100 * 365 * 86_400;
 
 /// Parse `45s`, `90m`, `2h`, `3d` or `D-H` (`1-12`) into seconds.
 pub fn parse_duration(s: &str) -> Result<u64> {

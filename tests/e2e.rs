@@ -2175,3 +2175,126 @@ fn only_admins_see_who_drained_a_card() {
     let user = request(&d, ALICE, "GET", "/v1/drains", "");
     assert!(!user.contains("by_uid") && user.contains("fan"), "{user}");
 }
+
+#[test]
+fn a_job_that_ended_inside_its_limit_while_the_daemon_was_away_is_done() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1s"], "sleep 0.5");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    pause(2500);
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}
+
+#[test]
+fn a_job_past_its_time_limit_is_not_run_again_after_a_reboot() {
+    let config = PLAIN.replace("grace_s = 2", "grace_s = 20");
+    let tools = [("systemd-run", FAKE_RUN), ("systemctl", FAKE_CTL)];
+    let mut d = Daemon::start_with(&config, &tools);
+    let flags = ["--no-gpu", "--requeue", "--time", "1s"];
+    let id = d.submit(&flags, "trap '' TERM; sleep 30");
+    d.job_state(id, "stopping");
+    kill9(&mut d);
+    let pid = std::fs::read_to_string(d.path("bin/vramd-job-1.service.pid")).unwrap();
+    let group = format!("-{}", pid.trim());
+    let kill = Command::new("kill").args(["-KILL", "--", &group]).status();
+    assert!(kill.unwrap().success());
+    std::fs::write(d.path("state/boot_id"), "an earlier boot").unwrap();
+    d.child = spawn(d.dir.path());
+    let s = d.job_state(id, "failed"); // how `status` shows a timeout
+    assert_eq!(job(&s, id)["detail"], "time limit");
+}
+
+#[test]
+fn suspended_time_counts_neither_against_a_time_limit_nor_as_usage() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1h"], "sleep 30");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As after 2 h asleep: the wall clock has moved on, the monotonic one not.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    for table in ["job", "run"] {
+        let sql = format!("UPDATE {table} SET started = started - 7200");
+        db.execute(&sql, []).unwrap();
+    }
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500);
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+    let usage = d.output(&["usage"]).1;
+    let cpu_h = usage.split_whitespace().rev().nth(1).unwrap();
+    assert!(cpu_h.parse::<f64>().unwrap() < 0.1, "{usage}");
+    d.output(&["cancel", &id.to_string()]);
+}
+
+#[test]
+fn a_requeued_job_has_no_start_time_in_history() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--gpu", "0", "--requeue"], "sleep 30");
+    d.job_state(id, "running");
+    let started = |d: &Daemon| history(d, &[]).pop().unwrap()["started"].clone();
+    assert!(started(&d).as_u64().is_some());
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0", "--", "sleep", "3"])
+        .spawn()
+        .unwrap();
+    d.job_state(id, "queued");
+    assert_eq!(history(&d, &[]).last().unwrap()["id"], id);
+    let row = history(&d, &[]).pop().unwrap();
+    assert!(row["started"].is_null(), "{row}");
+    hold.wait().unwrap();
+    d.output(&["cancel", &id.to_string()]);
+}
+
+#[test]
+fn card_hours_in_a_long_window_still_count_after_a_restart() {
+    let config = format!("{PLAIN}history_days = 100\n[limits]\ngpu_hours = 1\nwindow_days = 90\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "true");
+    d.job_state(first, "done");
+    kill9(&mut d);
+    // Two hours on a card, 40 days ago.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    let ago = "strftime('%s','now') - 40 * 86400";
+    let sql = format!("UPDATE run SET started = {ago}, ended = {ago} + 7200, secs = 7200");
+    db.execute(&sql, []).unwrap();
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500); // usage is worked out before anyone submits
+    let next = d.submit(&["--gpu", "0"], "true");
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, next)["state"], "queued", "{s}");
+}
+
+#[test]
+fn a_requeued_job_the_daemon_died_before_starting_is_queued_again() {
+    let hang = "#!/bin/sh\nexec sleep 5\n";
+    let mut d = Daemon::start_with(PLAIN, &[("systemd-run", hang), ("systemctl", FAKE_CTL)]);
+    let id = d.submit(&["--no-gpu", "--requeue"], "true");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As left by an earlier run.
+    std::fs::write(d.path("state/jobs/1.log"), "first run\n").unwrap();
+    std::fs::write(d.path("bin/systemd-run"), FAKE_RUN).unwrap();
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}
+
+#[test]
+fn a_restart_in_the_same_boot_does_not_rewrite_boot_id() {
+    use std::os::unix::fs::MetadataExt;
+    let mut d = Daemon::start(PLAIN);
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    let inode = |d: &Daemon| std::fs::metadata(d.path("state/boot_id")).unwrap().ino();
+    let before = inode(&d);
+    let path = d.path("state/boot_id");
+    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+    pause(20);
+    d.restart("-KILL");
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    assert_eq!(inode(&d), before);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+}

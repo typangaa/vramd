@@ -158,6 +158,8 @@ pub enum Outcome {
     Unfinished,
     Ok,
     Failed,
+    /// Part of an array has failed and part is still to end.
+    Failing,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -191,10 +193,10 @@ pub fn dependencies(deps: &[(After, u64)], outcome: impl Fn(u64) -> Option<Outco
     for &(kind, id) in deps {
         match (outcome(id), kind) {
             (None, _) => return Dependency::Never(format!("job {id} does not exist")),
-            (Some(Outcome::Unfinished), _) => {
+            (Some(Outcome::Unfinished), _) | (Some(Outcome::Failing), After::Any) => {
                 waiting.get_or_insert_with(|| format!("waiting for job {id}"));
             }
-            (Some(Outcome::Failed), After::Ok) => {
+            (Some(Outcome::Failed | Outcome::Failing), After::Ok) => {
                 return Dependency::Never(format!("job {id} failed"));
             }
             _ => {}

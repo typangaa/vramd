@@ -58,10 +58,14 @@ pub(super) fn restore(
         let mut job = Job::new(rec, None);
         let rec = &job.rec;
         let submit = rec.ask.kind == Kind::Submit;
-        // Recorded as started, but its output was never opened: it never ran.
-        // (System mode also tells by the unit, in `reap`: a requeued job has a log.)
-        let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
-        let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
+        // Recorded as started, but it never ran: no output, or (a requeued job
+        // has a log) the marker of `grant` is still there. System mode tells by
+        // the unit, in `reap`.
+        let log = log(id, rec.uid);
+        let unstarted = submit
+            && rec.state == State::Running
+            && (!log.exists() || log.with_extension("new").exists());
+        let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
             job.rec.state = State::Failed;
             job.rec.detail = "lost in a reboot".into();
@@ -109,8 +113,13 @@ impl Daemon {
                 continue;
             }
             let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
-            let started = job.rec.state == State::Running && (job.spawned || attached);
-            if started && job.rec.time_limit_s.is_some_and(|t| ran > t) {
+            // One that has ended (perhaps while we were away) did not outstay it.
+            let live =
+                job.exit.is_none() && (attached || job.spawned) && self.alive(job, Some(usage));
+            if live
+                && job.rec.state == State::Running
+                && job.rec.time_limit_s.is_some_and(|t| ran > t)
+            {
                 job.stop(TIMEOUT);
                 job.send(Event::Revoke {
                     grace_s: grace.as_secs(),
@@ -179,7 +188,7 @@ impl Daemon {
             // The helper knows no unit of it, and an old log proves nothing: a
             // requeued job may have been recorded as started just before a crash.
             let unknown = self.system && seen.is_some_and(|u| u.exit.is_none());
-            let requeue = job.rec.ask.requeue && !job.rec.cancelled;
+            let requeue = job.rec.ask.requeue && !job.rec.cancelled && !job.at_fault();
             if requeue && (job.preempted() || unknown) {
                 job.requeue(match unknown && !job.preempted() {
                     true => "queued again: it had not started",

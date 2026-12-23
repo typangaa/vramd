@@ -39,16 +39,17 @@ fn spec_bytes(ask: &Ask) -> usize {
     ask.cwd.len() + ask.cmd.iter().map(String::len).chain(env).sum::<usize>()
 }
 
-fn since(at: u64) -> Instant {
-    let ago = Duration::from_secs(now().saturating_sub(at));
+/// The `Instant` of a monotonic second noted before; now when there is none.
+fn since(at: Option<u64>) -> Instant {
+    let ago = Duration::from_secs(at.map_or(0, |at| mono().saturating_sub(at)));
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
 }
 
 impl Job {
     pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
         // Grace and time limits run on over a restart.
-        let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping.unwrap_or(0)));
-        let run_since = (rec.state == State::Running).then(|| since(rec.started.unwrap_or(0)));
+        let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping));
+        let run_since = (rec.state == State::Running).then(|| since(rec.started_mono));
         Job {
             events,
             stop_since,
@@ -65,6 +66,11 @@ impl Job {
         self.rec.detail == PREEMPTED
     }
 
+    /// Being stopped for something it did, so never to be run again.
+    pub fn at_fault(&self) -> bool {
+        [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str())
+    }
+
     /// The end of a job. Only an exit 0 that nobody forced, or letting go of a
     /// hold without a command, is success.
     pub fn settle(&mut self) {
@@ -72,7 +78,7 @@ impl Job {
             Some("cancelled")
         } else if self.preempted() {
             Some(PREEMPTED)
-        } else if [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str()) {
+        } else if self.at_fault() {
             Some(self.rec.detail.as_str())
         } else {
             None
@@ -96,6 +102,15 @@ impl Job {
         self.rec.detail = detail;
     }
 
+    /// It has to leave, or could not stay, before its command ever ran.
+    pub fn never_ran(&mut self) {
+        if self.preempted() && self.rec.ask.requeue && !self.rec.cancelled {
+            self.requeue("preempted, queued again");
+        } else {
+            self.settle();
+        }
+    }
+
     /// Tell it to leave; grace runs from now.
     pub fn stop(&mut self, why: &str) {
         self.rec.state = State::Stopping;
@@ -107,6 +122,7 @@ impl Job {
     pub fn requeue(&mut self, why: &str) {
         self.rec.state = State::Queued;
         self.rec.gpus.clear();
+        self.rec.started = None;
         self.rec.detail = why.into();
     }
 
@@ -181,6 +197,7 @@ impl Inner {
                     state: new.0,
                     detail: job.rec.detail.clone(),
                     at: now(),
+                    mono: mono(),
                     exit: job.exit,
                     cancelled: new.1,
                     ..Change::default()
@@ -234,6 +251,9 @@ impl Daemon {
             bail!("the service class is for configured services");
         }
         ask.request.check()?;
+        if ask.time_s.is_some_and(|t| t > config::MAX_SECS) {
+            bail!("absurdly long time limit");
+        }
         let tasks = config::array_tasks(ask.array).context("bad array")?;
         if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
             bail!("only submit takes --array and --after");
@@ -336,11 +356,12 @@ impl Daemon {
             ask,
         };
         // Acknowledged only once it is on disk.
-        let ids = inner.store.insert(&new).inspect_err(|e| {
+        let added = inner.store.add(&new).inspect_err(|e| {
             inner.fault = Some(format!("{e:#}"));
         })?;
-        for &id in &ids {
-            let rec = inner.store.job(id)?.context("the new job is gone")?;
+        let first = added[0].id;
+        for rec in added {
+            let id = rec.id;
             let job = Job::new(rec, events.clone());
             job.send(Event::Queued { id });
             inner.jobs.insert(id, job);
@@ -348,7 +369,7 @@ impl Daemon {
         inner.deps_dirty = true;
         drop(inner);
         self.kick.notify_one();
-        Ok(ids[0])
+        Ok(first)
     }
 
     /// An attached client says what its command returned, before it leaves.
