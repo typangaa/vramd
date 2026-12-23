@@ -2027,3 +2027,17 @@ fn card_hours_in_a_long_window_still_count_after_a_restart() {
     let s = d.status().unwrap();
     assert_eq!(job(&s, next)["state"], "queued", "{s}");
 }
+
+#[test]
+fn a_requeued_job_the_daemon_died_before_starting_is_queued_again() {
+    let hang = "#!/bin/sh\nexec sleep 5\n";
+    let mut d = Daemon::start_with(PLAIN, &[("systemd-run", hang), ("systemctl", FAKE_CTL)]);
+    let id = d.submit(&["--no-gpu", "--requeue"], "true");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As left by an earlier run.
+    std::fs::write(d.path("state/jobs/1.log"), "first run\n").unwrap();
+    std::fs::write(d.path("bin/systemd-run"), FAKE_RUN).unwrap();
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}

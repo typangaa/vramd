@@ -670,7 +670,7 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?;
         // Files go first: after a crash the row is still there to retry from.
         for (id, ..) in &old {
-            for ext in ["log", "exit", "pid"] {
+            for ext in ["log", "exit", "pid", "new"] {
                 let file = logs.join(format!("{id}.{ext}"));
                 match std::fs::remove_file(&file) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {

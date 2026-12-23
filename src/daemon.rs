@@ -737,6 +737,10 @@ impl Daemon {
         if submit {
             // Left by an earlier run, it would pass for this one's.
             let _ = std::fs::remove_file(self.exit_path(id));
+            // The wrapper removes this: while it is there, the run has not begun.
+            if !self.system {
+                let _ = std::fs::write(self.exit_path(id).with_extension("new"), "");
+            }
         }
         let totals: Vec<u64> = gpus
             .iter()

@@ -58,9 +58,13 @@ pub(super) fn restore(
         let mut job = Job::new(rec, None);
         let rec = &job.rec;
         let submit = rec.ask.kind == Kind::Submit;
-        // Recorded as started, but its output was never opened: it never ran.
-        // (System mode also tells by the unit, in `reap`: a requeued job has a log.)
-        let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
+        // Recorded as started, but it never ran: no output, or (a requeued job
+        // has a log) the marker of `grant` is still there. System mode tells by
+        // the unit, in `reap`.
+        let log = log(id, rec.uid);
+        let unstarted = submit
+            && rec.state == State::Running
+            && (!log.exists() || log.with_extension("new").exists());
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
             job.rec.state = State::Failed;
