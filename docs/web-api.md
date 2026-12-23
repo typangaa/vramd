@@ -9,6 +9,8 @@ If a shape has to change, change this file in the same pull request and say why.
 - `npm run dev` works with no backend (a mock of this API built into the dev server, not shipped in the build).
 - `npm run build` writes `web/dist/` with fixed names: `index.html`, `assets/app.js`, `assets/app.css`.
   `web/dist/` is committed, so `cargo install` needs no Node. The daemon embeds those three files.
+  It should answer `GET /favicon.ico` with 204: browsers ask for it, there is no icon among the three files, and a
+  `data:` icon is blocked by the CSP, so a 404 would put an error in the console.
 - No Rust changes. Serving and authentication are added by the backend milestone.
 - Keep it small and readable; aim for under 1,000 lines in `web/src/`.
 

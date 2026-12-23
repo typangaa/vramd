@@ -1,3 +1,5 @@
 /target
 *.rej
 *.orig
+
+/web/node_modules

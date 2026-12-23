@@ -1,0 +1,14 @@
+import { defineConfig } from 'vite'
+import react from '@vitejs/plugin-react'
+import { mockPlugin } from './mock/api.js'
+
+// Fixed output names: the daemon embeds exactly these three files.
+export default defineConfig({
+  plugins: [react(), mockPlugin()],
+  build: {
+    modulePreload: { polyfill: false },
+    rollupOptions: {
+      output: { entryFileNames: 'assets/app.js', assetFileNames: 'assets/app[extname]' },
+    },
+  },
+})
