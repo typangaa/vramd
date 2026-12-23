@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 
 use crate::proto::{Ask, Event, Kind};
-use crate::runner::{self, Limits};
+use crate::runner::{self, Limits, Runner};
 
 /// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
@@ -313,10 +313,8 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
 /// Signal the command: its whole unit or scope where there is one.
 async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     if systemd {
-        let _ = Command::new("systemctl")
-            .args(["--user", "kill", "-s", &sig.to_string(), &grant.unit])
-            .output()
-            .await;
+        let force = sig == libc::SIGKILL;
+        let _ = Runner::Systemd.stop(&grant.unit, force).await;
         return;
     }
     let peers = grant.adopted.then(|| scope_peers(&grant.unit)).flatten();

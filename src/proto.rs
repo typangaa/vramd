@@ -17,16 +17,6 @@ pub enum Kind {
     Hold,
 }
 
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Run => "run",
-            Kind::Submit => "submit",
-            Kind::Hold => "hold",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Ask {
     pub kind: Kind,

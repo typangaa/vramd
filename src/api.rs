@@ -165,17 +165,22 @@ async fn submit(State(d): App, who: Caller, Json(ask): Json<Ask>) -> Response {
     if ask.kind != Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/lease for attached jobs"));
     }
-    match d.submit(&who, ask, None) {
-        Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
+    reply(
+        d.submit(&who, ask, None)
+            .map(|id| serde_json::json!({ "id": id })),
+    )
+}
+
+/// 204, or why not.
+fn done(result: Result<()>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
 }
 
 async fn cancel(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
-    match d.cancel(&who, id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+    done(d.cancel(&who, id))
 }
 
 #[derive(serde::Deserialize)]
@@ -192,10 +197,7 @@ async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Respon
         before: page.before,
         limit: page.limit.min(1000),
     };
-    match d.history(&who, filter) {
-        Ok(jobs) => Json(jobs).into_response(),
-        Err(e) => refuse(e),
-    }
+    reply(d.history(&who, filter))
 }
 
 fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
@@ -237,10 +239,7 @@ struct Backup {
 }
 
 async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response {
-    match d.backup(&who, &to.path) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+    done(d.backup(&who, &to.path))
 }
 
 async fn key_new(State(d): App, who: Caller) -> Response {
@@ -266,13 +265,9 @@ async fn exit(
     UrlPath(id): UrlPath<u64>,
     Json(e): Json<Exit>,
 ) -> Response {
-    match d.exited(&who, id, e.code) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+    done(d.exited(&who, id, e.code))
 }
 
-/// A stream of events; dropping it gives the lease back.
 #[derive(serde::Deserialize)]
 struct Follow {
     #[serde(default)]
@@ -358,6 +353,7 @@ async fn reattach(
     }
 }
 
+/// A stream of events; dropping it gives the lease back.
 fn stream(d: Arc<Daemon>, id: u64, rx: mpsc::UnboundedReceiver<Event>) -> Response {
     // Release when the client goes away, noticed through the pings.
     let lease = Lease(d, id);

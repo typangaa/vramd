@@ -210,7 +210,7 @@ impl Daemon {
         status::Job {
             id: r.id,
             name: r.ask.name.clone(),
-            kind: r.ask.kind.as_str().into(),
+            kind: format!("{:?}", r.ask.kind).to_lowercase(),
             class: format!("{:?}", r.ask.class).to_lowercase(),
             state: state.into(),
             gpus: r.gpus.clone(),
@@ -255,9 +255,7 @@ impl Daemon {
     }
 
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
-        let mut raw = [0u8; 32];
-        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
-        let key = format!("vk_{}", raw.map(|b| format!("{b:02x}")).concat());
+        let key = format!("vk_{}", crate::web::random());
         let hash = crate::gate::hash_key(&key);
         let id = self.lock().store.add_key(&hash, who.uid)?;
         self.keys.write().expect("lock").insert(hash, who.uid);

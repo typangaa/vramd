@@ -2,6 +2,7 @@
 //! that change one, and writing those changes to the store.
 
 use super::*;
+use crate::helper::UnitKind;
 use crate::job_exec::Spec;
 
 pub(super) struct Job {
@@ -110,10 +111,11 @@ impl Job {
     }
 
     pub fn unit(&self) -> String {
-        match self.rec.ask.kind {
-            Kind::Submit => format!("vramd-job-{}.service", self.rec.id),
-            _ => format!("vramd-run-{}.scope", self.rec.id),
-        }
+        let kind = match self.rec.ask.kind {
+            Kind::Submit => UnitKind::Job,
+            _ => UnitKind::Run,
+        };
+        kind.unit(self.rec.id)
     }
 
     pub fn send(&self, e: Event) {

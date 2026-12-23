@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
@@ -13,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::daemon::{user_name, Caller, Daemon, CHUNK};
+use crate::daemon::{now, user_name, Caller, Daemon, CHUNK};
 use crate::probe::GpuInfo;
 use crate::status::{ServiceStatus, Status};
 use crate::store::{self, Filter, State as Run};
@@ -38,14 +37,8 @@ struct Sess {
 /// In memory only: a restart logs everyone out.
 static SESSIONS: Mutex<BTreeMap<String, Sess>> = Mutex::new(BTreeMap::new());
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |t| t.as_secs())
-}
-
 /// 256 random bits as hex.
-fn random() -> String {
+pub(crate) fn random() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 32];
     let f = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -185,7 +178,7 @@ async fn status(State(d): App, who: Who) -> Out {
 fn job(r: &store::Job) -> Value {
     let (ask, q) = (&r.ask, &r.ask.request);
     json!({
-        "id": r.id.to_string(), "user": r.user, "name": ask.name, "kind": ask.kind.as_str(),
+        "id": r.id.to_string(), "user": r.user, "name": ask.name, "kind": ask.kind,
         "class": format!("{:?}", ask.class).to_lowercase(), "state": format!("{:?}", r.state).to_lowercase(),
         "gpus": r.gpus, "vram_mib": q.vram_mib, "ram_mib": q.ram_mib, "cpus": q.cpus, "detail": r.detail,
         "submitted_at": r.created, "started_at": r.started, "ended_at": r.ended,

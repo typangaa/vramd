@@ -48,7 +48,7 @@ pub fn oom_score(class: Class) -> i32 {
     }
 }
 
-fn cpu_weight(class: Class) -> u32 {
+pub fn cpu_weight(class: Class) -> u32 {
     match class {
         Class::Interactive => 1000,
         Class::Service => 500,
