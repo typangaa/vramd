@@ -2298,3 +2298,69 @@ fn a_restart_in_the_same_boot_does_not_rewrite_boot_id() {
     assert_eq!(inode(&d), before);
     assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
 }
+
+/// The resident server is up, and card 1 is the only other card with room.
+fn resident(config: impl Fn(String) -> String) -> (Daemon, String) {
+    let (backend, listen) = (backend(), free_port());
+    let d = Daemon::start(&config(with_server(&backend, &listen)));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    (d, listen)
+}
+
+#[test]
+fn a_held_job_does_not_keep_the_server_down() {
+    let (d, _) = resident(|c| c);
+    let long = d.submit(&["--no-gpu"], "sleep 60");
+    let after = format!("ok:{long}");
+    let held = d.submit(&["--gpu", "0", "--vram", "1G", "--after", &after], "true");
+    let render = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    d.job_state(render, "done");
+    d.until("llm back", |s| {
+        s["services"][0]["state"] == "running" && job(s, held)["state"] == "queued"
+    });
+}
+
+#[test]
+fn a_server_that_yielded_to_a_job_then_held_still_serves() {
+    let (d, listen) = resident(|c| c.replace("cp down.json", "sleep 2; cp down.json"));
+    let both = d.submit(&["--gpu", "0,1", "--vram", "8G"], "true");
+    d.until("stopping", |s| s["services"][0]["state"] == "stopping");
+    // The other card is drained before the job could start.
+    assert_eq!(d.output(&["drain", "1"]).0, 0);
+    d.until("stopped", |s| s["services"][0]["state"] != "stopping");
+    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert_eq!(job(&d.status().unwrap(), both)["state"], "queued");
+}
+
+#[test]
+fn a_queued_job_above_a_lowered_quota_fails() {
+    let mut d = Daemon::start(PLAIN);
+    let block = d.submit(&["--gpu", "0"], "sleep 2");
+    d.job_state(block, "running");
+    let two = d.submit(&["--gpus", "2"], "true");
+    let lower = format!("{PLAIN}[limits]\nmax_gpus = 1\n");
+    std::fs::write(d.path("config.toml"), lower).unwrap();
+    d.restart("-KILL");
+    let status = d.job_state(two, "failed");
+    let detail = job(&status, two)["detail"].clone();
+    assert_eq!(detail, "never fits: above your limit of 1 cards");
+}
+
+#[test]
+fn spent_card_hours_do_not_hold_cpu_only_jobs() {
+    let config = format!("{PLAIN}history_days = 90\n[limits]\ngpu_hours = 0.0001\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "sleep 1");
+    d.job_state(first, "done");
+    // Usage is worked out again when the daemon starts.
+    d.restart("-KILL");
+    let card = d.submit(&["--gpu", "0"], "true");
+    let cpu = d.submit(&["--no-gpu"], "true");
+    let status = d.job_state(cpu, "done");
+    let detail = job(&status, card)["detail"].to_string();
+    assert!(detail.contains("card-hours"), "{detail}");
+}

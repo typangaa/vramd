@@ -17,9 +17,9 @@ pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '
     }
 }
 
-pub(super) fn hours_block(inner: &Inner, uid: u32) -> Option<String> {
-    let used = inner.charged.get(&uid).map_or(0.0, |c| c.1);
-    policy::hours_block(&inner.limits[&uid], used)
+pub(super) fn hours_block(inner: &Inner, rec: &store::Job) -> Option<String> {
+    let used = inner.charged.get(&rec.uid).map_or(0.0, |c| c.1);
+    policy::hours_block(&inner.limits[&rec.uid], used, &rec.ask.request)
 }
 
 impl Daemon {

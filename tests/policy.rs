@@ -4,12 +4,16 @@ use std::collections::BTreeMap;
 
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::policy::{self, Quota};
-use vramd::sched::{schedule, schedule_elastic, Elastic, Gpu, Headroom, Holder, Host, Waiter};
+use vramd::sched::{schedule_elastic, Decision, Elastic, Gpu, Headroom, Holder, Host, Waiter};
 
 const CARD: u64 = 24_000;
 const RAM: u64 = 100_000;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
+
+fn schedule(h: &Host, room: &Headroom, held: &[Holder], w: &[Waiter]) -> Decision {
+    schedule_elastic(h, room, held, w, &BTreeMap::new())
+}
 
 /// xorshift64*: seeded, so a failure names its case.
 struct Rng(u64);
@@ -58,7 +62,6 @@ fn waiter(id: u64, gpus: GpuSelect, vram_mib: u64, time_s: Option<u64>) -> Waite
             exclusive: false,
         },
         may_preempt: true,
-        nice: 0,
         score: 0.0,
         time_s,
         user: 0,
@@ -98,7 +101,7 @@ fn random_waiter(rng: &mut Rng, id: u64, cards: u32) -> Waiter {
     w.req.exclusive = w.req.gpus != GpuSelect::None && rng.below(6) == 0;
     w.req.ram_mib = 1_000 + rng.below(8) * 8_000;
     w.req.cpus = 1 + rng.below(6) as u32 * 4;
-    w.nice = rng.below(3) as i32;
+    w.priority = -(rng.below(3) as i32);
     w.score = rng.below(4) as f64;
     w
 }
@@ -106,8 +109,8 @@ fn random_waiter(rng: &mut Rng, id: u64, cards: u32) -> Waiter {
 /// The scheduler's order.
 fn rank(queue: &mut [Waiter]) {
     queue.sort_by(|a, b| {
-        (a.class, -a.priority, a.nice)
-            .cmp(&(b.class, -b.priority, b.nice))
+        (a.class, -a.priority)
+            .cmp(&(b.class, -b.priority))
             .then(b.score.total_cmp(&a.score))
             .then((a.seq, a.id).cmp(&(b.seq, b.id)))
     });
@@ -187,6 +190,15 @@ fn lower_ranked_jobs_never_delay_a_start() {
                 // A two-card request on one card never fits.
                 if cards == 1 && w.req.gpus == GpuSelect::Any(2) {
                     w.req.gpus = GpuSelect::Any(1);
+                }
+                // One owner under a quota. Only with every job needing a
+                // card: what a quota holds back reserves nothing of the
+                // machine, so others may delay it.
+                if seed % 2 == 0 {
+                    w.quota.max_gpus = Some(2);
+                    if w.req.gpus == GpuSelect::None {
+                        w.req.gpus = GpuSelect::Any(1);
+                    }
                 }
                 w
             })
@@ -317,11 +329,10 @@ fn a_short_job_fills_the_gap_before_a_two_card_job() {
     let queue = [two.clone(), one(2, Some(101)), one(3, Some(100))];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
     assert_eq!(d.grants, vec![(3, vec![1])]);
-    assert_eq!(d.starts_in[0], (1, 100));
     // With an unknown end, as in v1, nothing may pass.
     let unknown = [holder(&one(9, None), vec![0], None)];
     let d = schedule(&host(2), &Headroom::default(), &unknown, &queue);
-    assert!(d.grants.is_empty() && d.starts_in.is_empty(), "{d:?}");
+    assert!(d.grants.is_empty(), "{d:?}");
 }
 
 #[test]
@@ -340,7 +351,6 @@ fn a_reservation_counts_the_reservations_ahead_of_it() {
     ];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
     assert!(d.grants.is_empty(), "{d:?}");
-    assert_eq!(d.starts_in, vec![(1, 10), (2, 50), (3, 60)]);
 }
 
 #[test]
@@ -391,7 +401,7 @@ fn extreme_times_do_not_overflow() {
     let running = [holder(&max(9), vec![0], Some(u64::MAX - 1))];
     let queue = [max(1), max(2), max(3)];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
-    assert_eq!(d.starts_in[0], (1, u64::MAX - 1));
+    assert!(d.grants.is_empty(), "{d:?}");
 }
 
 #[derive(Clone)]
@@ -530,6 +540,34 @@ fn nobody_starves() {
         }
     }
     panic!("the two-card job never started");
+}
+
+#[test]
+fn small_jobs_do_not_starve_their_owners_big_one() {
+    // One card of the two allowed is busy; an endless line of one-card jobs
+    // follows a two-card job.
+    let job = |id, cards| {
+        let mut w = waiter(id, GpuSelect::Any(cards), 20_000, Some(10));
+        w.quota.max_gpus = Some(2);
+        w
+    };
+    let running = [holder(&job(9, 1), vec![0], Some(5))];
+    let queue = [job(1, 2), job(2, 1), job(3, 1)];
+    let d = schedule(&host(2), &Headroom::default(), &running, &queue);
+    assert!(d.grants.is_empty(), "{d:?}");
+}
+
+#[test]
+fn a_long_queue_holds_back_only_what_it_wants() {
+    let pinned = |id| waiter(id, GpuSelect::Pinned(vec![0]), CARD, Some(100));
+    let running = [holder(&pinned(900), vec![0], Some(1_000))];
+    for queued in [64, 65, 500] {
+        let mut queue: Vec<Waiter> = (1..=queued).map(pinned).collect();
+        queue.push(waiter(901, GpuSelect::None, 0, Some(5)));
+        queue.push(waiter(902, GpuSelect::Pinned(vec![1]), CARD, None));
+        let d = schedule(&host(2), &Headroom::default(), &running, &queue);
+        assert_eq!(d.grants, vec![(901, vec![]), (902, vec![1])], "{queued}");
+    }
 }
 
 #[test]

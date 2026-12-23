@@ -101,6 +101,11 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
     }
 }
 
+/// Why the quota rules `req` out even for someone who holds nothing.
+pub fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
+    quota_block(quota, Tally::default(), req).map(|w| w.replace("waiting: at", "never fits: above"))
+}
+
 /// Check a submission against its owner's limits. Returns the time limit to
 /// give the job, or why it could never run. `queued` counts the user's
 /// unfinished queued jobs.
@@ -118,8 +123,8 @@ pub fn admit(
     if let Some(n) = limits.max_queued.filter(|&n| queued >= n) {
         return Err(format!("you already have {n} jobs queued"));
     }
-    if let Some(why) = quota_block(&limits.quota, Tally::default(), req) {
-        return Err(why.replace("waiting: at", "never fits: above"));
+    if let Some(why) = above_quota(&limits.quota, req) {
+        return Err(why);
     }
     let held = hold || class == Class::Interactive;
     let cap = [limits.max_time_s, limits.max_hold_s.filter(|_| held)]
@@ -136,9 +141,9 @@ pub fn admit(
     }
 }
 
-/// Why the user's card-hours are spent, if they are.
-pub fn hours_block(limits: &Limits, used_hours: f64) -> Option<String> {
-    (limits.gpu_hours > 0.0 && used_hours >= limits.gpu_hours).then(|| {
+/// Why spent card-hours hold a request: only one that asks for a card.
+pub fn hours_block(limits: &Limits, used_hours: f64, req: &Request) -> Option<String> {
+    (cards(req) > 0 && limits.gpu_hours > 0.0 && used_hours >= limits.gpu_hours).then(|| {
         format!(
             "waiting: {} card-hours per {} days used up",
             limits.gpu_hours, limits.window_days

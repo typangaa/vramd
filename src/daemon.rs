@@ -81,6 +81,7 @@ struct Inner {
     charged: BTreeMap<u32, (f64, f64)>,
     charged_at: Option<Instant>,
     deps_dirty: bool,
+    refused: BTreeSet<u64>,
     drained: BTreeSet<String>,
     /// Per uid: submits still allowed, and as of when.
     buckets: BTreeMap<u32, (f64, Instant)>,
@@ -227,6 +228,7 @@ impl Daemon {
             charged: BTreeMap::new(),
             charged_at: None,
             deps_dirty: true,
+            refused: BTreeSet::new(),
             drained,
             buckets: BTreeMap::new(),
         };
@@ -297,13 +299,17 @@ impl Daemon {
     }
 
     /// Fail queued jobs that got in before the machine was known, or that it
-    /// has since become too small for.
+    /// or their owner's quota has since become too small for.
     fn refuse_impossible(&self, inner: &mut Inner) {
         let verdicts: Vec<(u64, Option<String>)> = inner
             .jobs
             .values()
             .filter(|j| j.rec.state == State::Queued)
-            .map(|j| (j.rec.id, self.impossible(inner, &j.rec.ask.request)))
+            .map(|j| {
+                let (quota, req) = (&inner.limits[&j.rec.uid].quota, &j.rec.ask.request);
+                let why = self.impossible(inner, req);
+                (j.rec.id, why.or_else(|| policy::above_quota(quota, req)))
+            })
             .collect();
         for (id, verdict) in verdicts {
             let Some(job) = inner.jobs.get_mut(&id) else {
@@ -564,12 +570,10 @@ impl Daemon {
             .map(|j| Waiter {
                 id: j.rec.id,
                 class: j.rec.ask.class,
-                // Below 0 means going after the others: `nice`.
-                priority: j.rec.ask.priority.max(0),
+                priority: j.rec.ask.priority,
                 seq: j.rec.id,
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
-                nice: j.rec.ask.priority.saturating_neg().max(0),
                 score: score(&j.rec).total,
                 time_s: j.rec.time_limit_s.map(|t| t.saturating_add(grace)),
                 user: j.rec.uid,
@@ -578,7 +582,7 @@ impl Daemon {
                 // Nothing starts before its dependencies are met.
                 held: match j.rec.eligible {
                     None => Some(j.rec.detail.clone()),
-                    Some(_) => limits::hours_block(inner, j.rec.uid),
+                    Some(_) => limits::hours_block(inner, &j.rec),
                 },
             })
             .collect();
@@ -587,7 +591,8 @@ impl Daemon {
                 continue;
             }
             let owes = s.yielded_to.and_then(|id| inner.jobs.get(&id));
-            if owes.is_some_and(|j| j.rec.state == State::Queued) {
+            let held = |j: &Job| inner.refused.contains(&j.rec.id);
+            if owes.is_some_and(|j| j.rec.state == State::Queued && !held(j)) {
                 continue;
             }
             // A resident server comes back once no job is waiting for its cards,
@@ -598,9 +603,8 @@ impl Daemon {
                     GpuSelect::Any(_) => true,
                     GpuSelect::Pinned(ids) => ids.iter().any(|g| s.cfg.gpus.contains(g)),
                 };
-                let detail = j.rec.detail.as_str();
-                (wants_card || matches!(detail, "waiting for RAM" | "waiting for CPUs"))
-                    && !detail.starts_with("never fits")
+                let short = ["waiting for RAM", "waiting for CPUs"].contains(&&*j.rec.detail);
+                (wants_card || short) && !held(j)
             });
             if s.handle.waiting() > 0 || (s.cfg.resident && !job_waiting) {
                 waiters.push(Waiter {
@@ -611,7 +615,6 @@ impl Daemon {
                     seq: i as u64,
                     req: s.cfg.request(),
                     may_preempt: s.handle.waiting() > 0,
-                    nice: 0,
                     score: 0.0,
                     time_s: None,
                     user: u32::MAX,
@@ -699,6 +702,7 @@ impl Daemon {
             }
         }
 
+        inner.refused = decision.refused;
         for (id, mut reason) in decision.blocked {
             // A card never read is not proof that it is missing.
             if snap_failed && reason.contains("cards of that size") {

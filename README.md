@@ -215,7 +215,7 @@ share = 2
 | `max_queued` | waiting jobs; more are refused |
 | `max_time`, `default_time` | longest time limit, and the one used without `--time` |
 | `max_hold` | the same ceiling for `hold` and interactive jobs |
-| `gpu_hours`, `window_days` | whole cards times hours in the window; used up means new jobs wait |
+| `gpu_hours`, `window_days` | whole cards times hours in the window; used up means new GPU jobs wait |
 | `interactive` | `false` forbids the interactive class |
 | `share` | weight in fair share (default 1) |
 
