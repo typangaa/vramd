@@ -2041,3 +2041,19 @@ fn a_requeued_job_the_daemon_died_before_starting_is_queued_again() {
     d.child = spawn(d.dir.path());
     d.job_state(id, "done");
 }
+
+#[test]
+fn a_restart_in_the_same_boot_does_not_rewrite_boot_id() {
+    use std::os::unix::fs::MetadataExt;
+    let mut d = Daemon::start(PLAIN);
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    let inode = |d: &Daemon| std::fs::metadata(d.path("state/boot_id")).unwrap().ino();
+    let before = inode(&d);
+    let path = d.path("state/boot_id");
+    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+    pause(20);
+    d.restart("-KILL");
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    assert_eq!(inode(&d), before);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+}

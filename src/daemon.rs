@@ -149,7 +149,8 @@ impl Daemon {
         let lock = lock_dir(&dir)?;
         let mut store = reconcile::open_store(&dir)?;
         let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap_or_default();
-        let rebooted = std::fs::read_to_string(dir.join("boot_id")).is_ok_and(|b| b != boot);
+        let noted = std::fs::read_to_string(dir.join("boot_id")).ok();
+        let rebooted = noted.as_ref().is_some_and(|b| *b != boot);
         if rebooted {
             store.new_boot()?;
         }
@@ -204,7 +205,7 @@ impl Daemon {
             servers,
             store,
             fault: None,
-            boot: Some(boot),
+            boot: (noted.as_ref() != Some(&boot)).then_some(boot),
             prune_at: Instant::now(),
             snapshot: Snapshot::default(),
             cards: BTreeMap::new(),
@@ -413,7 +414,10 @@ impl Daemon {
     /// A reboot is noted only once what it did to the jobs is on disk.
     fn note_boot(&self, inner: &mut Inner) -> bool {
         if let Some(boot) = &inner.boot {
-            match std::fs::write(self.dir.join("boot_id"), boot) {
+            // Never left half written: that would pass for another boot.
+            let new = self.dir.join("boot_id.new");
+            let write = std::fs::write(&new, boot);
+            match write.and_then(|()| std::fs::rename(new, self.dir.join("boot_id"))) {
                 Ok(()) => inner.boot = None,
                 Err(e) => inner.fault = Some(format!("boot_id: {e}")),
             }
