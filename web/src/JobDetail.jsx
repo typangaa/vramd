@@ -55,7 +55,7 @@ function Facts({ job }) {
     <dl className="facts card">
       {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       <div className="full"><dt>Command</dt><dd><code>{job.cmd.map(quote).join(' ') || '—'}</code></dd></div>
-      <div className="full"><dt>Directory</dt><dd><code>{job.cwd}</code></dd></div>
+      <div className="full"><dt>Directory</dt><dd><code>{job.cwd || '—'}</code></dd></div>
     </dl>
   )
 }

@@ -10,6 +10,9 @@ Where the daemon differs from the draft below:
 - Jobs that are not `submit` have no log (400). Unknown ids and other users' jobs are 404; a bad code is 401.
   A request that cannot be parsed (say `state=bogus`) gets 400 or 415 with a plain-text body.
 - A job that was given whole cards has `vram_mib` 0.
+- Usage dates are UTC days.
+- No `Origin` check is needed: nothing is sent automatically (no cookies) and no CORS header is ever set, so another
+  site can neither read an answer nor send the token. Foreign `Host` names get 403.
 - The code is created by `POST /v1/web/code` on the unix socket (`vramd web`), valid 5 minutes.
 
 ## Deliverable
