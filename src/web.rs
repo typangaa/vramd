@@ -46,6 +46,11 @@ pub(crate) fn random() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+fn done(result: Result<()>) -> Out {
+    result?;
+    Ok(Json(json!({})))
+}
+
 /// A daemon refusal as HTTP; a stranger's job is "no such job".
 pub(crate) struct Fail(StatusCode, String);
 
@@ -225,8 +230,7 @@ async fn detail(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
 }
 
 async fn cancel(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
-    d.cancel(&who.0.caller, id)?;
-    Ok(Json(json!({})))
+    done(d.cancel(&who.0.caller, id))
 }
 
 /// A piece of the log as text, cut where a character ends so that the next one
@@ -284,13 +288,11 @@ async fn usage(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
 
 async fn drain(State(d): App, who: Who, Path(gpu): Path<String>, Json(b): Json<Value>) -> Out {
     let why = b["reason"].as_str().unwrap_or_default();
-    d.set_drain(&who.0.caller, &gpu, Some(why.into()))?;
-    Ok(Json(json!({})))
+    done(d.set_drain(&who.0.caller, &gpu, Some(why.into())))
 }
 
 async fn resume(State(d): App, who: Who, Path(gpu): Path<String>) -> Out {
-    d.set_drain(&who.0.caller, &gpu, None)?;
-    Ok(Json(json!({})))
+    done(d.set_drain(&who.0.caller, &gpu, None))
 }
 
 /// The three embedded files, under their fixed names.
@@ -310,13 +312,7 @@ async fn assets(uri: axum::http::Uri) -> Response {
 
 /// A host name we answer to: this machine, the listen address, the public URL.
 fn host_ok(c: &crate::config::Daemon, host: &str) -> bool {
-    let port = |p: &&str| p.parse::<u16>().is_ok();
-    let bare = |h: &str| {
-        h.rsplit_once(':')
-            .filter(|p| port(&p.1))
-            .map_or(h, |p| p.0)
-            .to_lowercase()
-    };
+    let bare = |h: &str| crate::api::without_port(h).to_lowercase();
     let public = c.public_url.split_once("://").map_or("", |u| u.1);
     let name = bare(host);
     ["127.0.0.1", "localhost", "[::1]"].contains(&name.as_str())

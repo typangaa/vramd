@@ -407,11 +407,14 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let name = match host.rsplit_once(':') {
-        Some((n, port)) if port.parse::<u16>().is_ok() => n,
+    matches!(without_port(host), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+pub(crate) fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
         _ => host,
-    };
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
+    }
 }
 
 /// Bind everything, then schedule until SIGINT or SIGTERM.

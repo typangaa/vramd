@@ -15,14 +15,6 @@ pub struct Caller {
     pub admin: bool,
 }
 
-/// Someone about whom nothing is known.
-const NOBODY: Caller = Caller {
-    uid: u32::MAX,
-    gid: u32::MAX,
-    pid: None,
-    admin: false,
-};
-
 impl Caller {
     pub fn may(&self, owner: u32) -> bool {
         self.admin || self.uid == owner
@@ -30,7 +22,7 @@ impl Caller {
 }
 
 /// The third field of a `passwd` or `group` entry, or the first: id or name.
-fn entry(database: &str, key: &str, field: usize) -> Option<String> {
+pub(crate) fn entry(database: &str, key: &str, field: usize) -> Option<String> {
     let out = Command::new("getent").args([database, "--", key]).output();
     let line = String::from_utf8(out.ok()?.stdout).ok()?;
     line.trim().split(':').nth(field).map(str::to_string)
@@ -192,8 +184,10 @@ impl Daemon {
     /// Everything, for the metrics, which only count it.
     pub fn status(&self) -> Status {
         self.status_for(&Caller {
+            uid: u32::MAX,
+            gid: u32::MAX,
+            pid: None,
             admin: true,
-            ..NOBODY
         })
     }
 

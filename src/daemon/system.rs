@@ -15,9 +15,7 @@ const REAP_RETRY: Duration = Duration::from_secs(60);
 
 /// Whether process `pid` has been moved into `unit`.
 pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
-    let line = format!("0::/vramd.slice/{unit}");
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|c| c.lines().any(|l| l == line))
+    probe::cgroup_of(pid as u32) == format!("/vramd.slice/{unit}")
 }
 
 /// Whether a process with this cgroup path belongs to `unit`. In system mode

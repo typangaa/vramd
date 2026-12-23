@@ -121,14 +121,6 @@ async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
 }
 
 impl Runner {
-    pub fn detect(state_dir: &Path) -> Self {
-        if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() {
-            Runner::Direct(state_dir.to_path_buf())
-        } else {
-            Runner::Systemd
-        }
-    }
-
     pub async fn spawn(&self, job: &JobSpec<'_>) -> Result<()> {
         if let Runner::Helper(socket) = self {
             let start = Request::Start {

@@ -30,6 +30,7 @@ use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
 use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
+pub(crate) use access::entry;
 pub use access::{user_name, Caller};
 use jobs::{Job, LOG_OVER, PREEMPTED, TIMEOUT};
 use servers::{marker, shrunk_marker, Server};
@@ -126,7 +127,8 @@ impl Daemon {
         let admin_group = access::group_id(&config.daemon.admin_group)?;
         let runner = match system {
             true => Runner::Helper(Path::new(helper::RUN_DIR).join("sock")),
-            false => Runner::detect(&dir),
+            false if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() => Runner::Direct(dir.clone()),
+            false => Runner::Systemd,
         };
         let fake_users = !system
             && matches!(runner, Runner::Direct(_))
@@ -146,33 +148,33 @@ impl Daemon {
         let servers = config
             .services
             .iter()
-            .map(|cfg| (cfg, dir.join(marker(&cfg.name))))
-            .map(|(cfg, marker)| {
+            .map(|cfg| {
+                let marker = dir.join(marker(&cfg.name));
                 if rebooted {
                     let _ = std::fs::remove_file(&marker);
                     let _ = std::fs::remove_file(dir.join(shrunk_marker(&cfg.name)));
                 }
                 // Started before we restarted, so possibly still loading.
-                (cfg, marker.exists())
-            })
-            .map(|(cfg, up)| Server {
-                cfg: cfg.clone(),
-                handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
-                active: up,
-                busy: up,
-                drain_since: None,
-                retry_at: None,
-                detail: String::new(),
-                yielded_to: None,
-                keep_until: None,
-                failed_checks: 0,
-                stopped_by_us: false,
-                shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
-                    .ok()
-                    .and_then(|t| t.parse().ok()),
-                resizing: None,
-                rigid: false,
-                fails: 0,
+                let up = marker.exists();
+                Server {
+                    cfg: cfg.clone(),
+                    handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
+                    active: up,
+                    busy: up,
+                    drain_since: None,
+                    retry_at: None,
+                    detail: String::new(),
+                    yielded_to: None,
+                    keep_until: None,
+                    failed_checks: 0,
+                    stopped_by_us: false,
+                    shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
+                        .ok()
+                        .and_then(|t| t.parse().ok()),
+                    resizing: None,
+                    rigid: false,
+                    fails: 0,
+                }
             })
             .collect();
         let drained = store.drains()?.into_iter().map(|d| d.gpu_uuid).collect();
