@@ -87,7 +87,7 @@ eq status "$(unit_field 104 status)" 126
 job_log 104 | grep -q 'Permission denied' || fail "no permission error: $(job_log 104)"
 if job_log 104 | grep -q '^private'; then fail "read as root"; fi
 for i in 102 103 104; do ok "{\"verb\":\"reap\",\"id\":$i,\"kind\":\"job\"}"; done
-eq "units left" "$(helper '{"verb":"show"}')" '{"ok":true,"size":0,"offset":0,"len":0}'
+eq "units left" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 
 # Stopping takes the whole cgroup, including a child that ignores SIGTERM.
 ok "$(start_job 105 "$alice" /home/alice '[]' \

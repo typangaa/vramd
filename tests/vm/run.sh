@@ -95,6 +95,7 @@ wait_boot
 scp -q "${opts[@]}" -P "$ssh_port" -r "$here/lib.sh" "$here/setup.sh" "$here/before" "$here/after" \
     "$repo/packaging/vramd.service" \
     "$repo/packaging/system" "$run/deb" "$bin" root@127.0.0.1:/root/
+scp -q "${opts[@]}" -P "$ssh_port" "$here"/deb/*.sh root@127.0.0.1:/root/deb/
 vm "mv /root/$(basename "$bin") /root/vramd.bin && bash /root/setup.sh" || die "guest setup failed"
 
 passed=0 failed=0

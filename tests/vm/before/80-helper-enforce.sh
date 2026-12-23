@@ -18,7 +18,7 @@ devices() { helper "{\"verb\":\"devices\",\"cards\":$1}"; }
 acls() { python3 -c 'import os,sys; print([os.listxattr(p) for p in sys.argv[1:]])' $dev/*; }
 
 # Off: the verb changes nothing.
-eq "reply when off" "$(devices '{}')" '{"ok":true,"size":0,"offset":0,"len":0}'
+eq "reply when off" "$(devices '{}')" '{"ok":true,"offset":0,"len":0}'
 eq "modes when off" "$(stat -c %a $dev/* | sort -u)" 666
 eq "ACLs when off" "$(acls)" '[[], [], []]'
 
@@ -49,7 +49,7 @@ eq "always user next to it" "$(probe carol)" "$all"
 chmod 660 $dev/*
 eq "after chmod" "$(probe alice)" "$card_a"
 
-eq "release" "$(devices '{}')" '{"ok":true,"size":0,"offset":0,"len":0,"enforced":true}'
+eq "release" "$(devices '{}')" '{"ok":true,"offset":0,"len":0,"enforced":true}'
 eq "alice after the lease" "$(probe alice)" "$closed"
 eq "always user after it" "$(probe carol)" "$all"
 
