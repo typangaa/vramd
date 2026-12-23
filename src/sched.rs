@@ -20,7 +20,8 @@ use crate::policy::{self, Quota, Tally};
 /// stops a little above what it was asked for still makes room.
 pub const RESIZE_MARGIN_MIB: u64 = 256;
 
-/// Reservations per pass. Past this, nothing further back is considered.
+/// Reservations per pass. A waiter further back gets none, and claims nothing,
+/// until the queue ahead of it has shortened.
 const MAX_RESERVATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
@@ -186,7 +187,6 @@ pub fn schedule_elastic(
     let mut wanted: BTreeSet<u32> = BTreeSet::new();
     // Waiters with a claim or reservation, which count towards their quota.
     let mut claiming: Vec<&Waiter> = Vec::new();
-    let mut full = false;
 
     let mut queue: Vec<&Waiter> = waiters.iter().collect();
     queue.sort_by(|a, b| {
@@ -212,8 +212,7 @@ pub fn schedule_elastic(
         let refused = never_fits(host, room, &w.req)
             .or_else(|| w.held.clone())
             .or_else(|| drained(host, room, &w.req))
-            .or_else(|| over_limit(w, &plan.held, &mut claiming))
-            .or_else(|| full.then(|| "waiting behind earlier requests".into()));
+            .or_else(|| over_limit(w, &plan.held, &mut claiming));
         if let Some(reason) = refused {
             out.blocked.push((w.id, reason));
             continue;
@@ -259,16 +258,18 @@ pub fn schedule_elastic(
             ("waiting for others to make room".to_string(), gpus)
         } else {
             let reason = shortage(&plan, room, &now, &w.req);
+            // Past the limit, do not even look: it costs, and nothing is booked.
+            if plan.booked.len() >= MAX_RESERVATIONS {
+                claiming.push(w);
+                out.blocked.push((w.id, reason));
+                continue;
+            }
             if let Some((at, gpus)) = plan.earliest(room, w) {
                 claiming.push(w);
                 out.blocked.push((w.id, reason));
-                if plan.booked.len() < MAX_RESERVATIONS {
-                    let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
-                    plan.booked.push((at, granted(w, &gpus, ends)));
-                    out.starts_in.push((w.id, at));
-                } else {
-                    full = true;
-                }
+                let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
+                plan.booked.push((at, granted(w, &gpus, ends)));
+                out.starts_in.push((w.id, at));
                 continue;
             }
             (reason, likely_cards(host, room, &now, &w.req))

@@ -557,6 +557,19 @@ fn small_jobs_do_not_starve_their_owners_big_one() {
 }
 
 #[test]
+fn a_long_queue_holds_back_only_what_it_wants() {
+    let pinned = |id| waiter(id, GpuSelect::Pinned(vec![0]), CARD, Some(100));
+    let running = [holder(&pinned(900), vec![0], Some(1_000))];
+    for queued in [64, 65, 500] {
+        let mut queue: Vec<Waiter> = (1..=queued).map(pinned).collect();
+        queue.push(waiter(901, GpuSelect::None, 0, Some(5)));
+        queue.push(waiter(902, GpuSelect::Pinned(vec![1]), CARD, None));
+        let d = schedule(&host(2), &Headroom::default(), &running, &queue);
+        assert_eq!(d.grants, vec![(901, vec![]), (902, vec![1])], "{queued}");
+    }
+}
+
+#[test]
 fn a_thousand_queued_jobs_schedule_quickly() {
     let mut worst = std::time::Duration::ZERO;
     for seed in 0..50 {
