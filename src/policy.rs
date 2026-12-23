@@ -103,8 +103,7 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
 
 /// Why the quota rules `req` out even for someone who holds nothing.
 pub fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
-    let why = quota_block(quota, Tally::default(), req)?;
-    Some(why.replace("waiting: at", "never fits: above"))
+    quota_block(quota, Tally::default(), req).map(|w| w.replace("waiting: at", "never fits: above"))
 }
 
 /// Check a submission against its owner's limits. Returns the time limit to
@@ -142,9 +141,9 @@ pub fn admit(
     }
 }
 
-/// Why the user's card-hours are spent, if they are.
-pub fn hours_block(limits: &Limits, used_hours: f64) -> Option<String> {
-    (limits.gpu_hours > 0.0 && used_hours >= limits.gpu_hours).then(|| {
+/// Why spent card-hours hold a request: only one that asks for a card.
+pub fn hours_block(limits: &Limits, used_hours: f64, req: &Request) -> Option<String> {
+    (cards(req) > 0 && limits.gpu_hours > 0.0 && used_hours >= limits.gpu_hours).then(|| {
         format!(
             "waiting: {} card-hours per {} days used up",
             limits.gpu_hours, limits.window_days

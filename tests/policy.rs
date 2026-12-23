@@ -4,12 +4,16 @@ use std::collections::BTreeMap;
 
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::policy::{self, Quota};
-use vramd::sched::{schedule, schedule_elastic, Elastic, Gpu, Headroom, Holder, Host, Waiter};
+use vramd::sched::{schedule_elastic, Decision, Elastic, Gpu, Headroom, Holder, Host, Waiter};
 
 const CARD: u64 = 24_000;
 const RAM: u64 = 100_000;
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
+
+fn schedule(h: &Host, room: &Headroom, held: &[Holder], w: &[Waiter]) -> Decision {
+    schedule_elastic(h, room, held, w, &BTreeMap::new())
+}
 
 /// xorshift64*: seeded, so a failure names its case.
 struct Rng(u64);

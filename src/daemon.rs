@@ -80,7 +80,6 @@ struct Inner {
     charged: BTreeMap<u32, (f64, f64)>,
     charged_at: Option<Instant>,
     deps_dirty: bool,
-    /// Waiting jobs the last pass held back: no server waits for them.
     refused: BTreeSet<u64>,
     drained: BTreeSet<String>,
 }
@@ -563,8 +562,8 @@ impl Daemon {
                     GpuSelect::Any(_) => true,
                     GpuSelect::Pinned(ids) => ids.iter().any(|g| s.cfg.gpus.contains(g)),
                 };
-                let detail = j.rec.detail.as_str();
-                (wants_card || matches!(detail, "waiting for RAM" | "waiting for CPUs")) && !held(j)
+                let short = ["waiting for RAM", "waiting for CPUs"].contains(&&*j.rec.detail);
+                (wants_card || short) && !held(j)
             });
             if s.handle.waiting() > 0 || (s.cfg.resident && !job_waiting) {
                 waiters.push(Waiter {

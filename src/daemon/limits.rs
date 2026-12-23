@@ -17,11 +17,9 @@ pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '
     }
 }
 
-/// Spent card-hours hold only jobs that ask for a card.
 pub(super) fn hours_block(inner: &Inner, rec: &store::Job) -> Option<String> {
     let used = inner.charged.get(&rec.uid).map_or(0.0, |c| c.1);
-    let why = policy::hours_block(&inner.limits[&rec.uid], used);
-    why.filter(|_| policy::cards(&rec.ask.request) > 0)
+    policy::hours_block(&inner.limits[&rec.uid], used, &rec.ask.request)
 }
 
 impl Daemon {

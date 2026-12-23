@@ -151,20 +151,11 @@ struct Plan<'a> {
     elastic: BTreeMap<u64, Elastic>,
 }
 
-/// The machine at one moment.
-struct Moment<'a> {
-    host: Host,
-    held: Vec<&'a Holder>,
-}
+/// The machine and its holders at a time; valid while the plan and the departed
+/// stay the same.
+type Moments<'a> = BTreeMap<u64, (Host, Vec<&'a Holder>)>;
 
-/// Moments already built, valid while the plan and the departed stay the same.
-type Moments<'a> = BTreeMap<u64, Moment<'a>>;
-
-pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Waiter]) -> Decision {
-    schedule_elastic(host, room, holders, waiters, &BTreeMap::new())
-}
-
-/// [`schedule`], where the holders named in `elastic` are shrunk rather than
+/// One pass. The holders named in `elastic` are shrunk rather than
 /// stopped when that makes room, and grown back when no one wants their card.
 pub fn schedule_elastic(
     host: &Host,
@@ -188,6 +179,8 @@ pub fn schedule_elastic(
     // Waiters with a claim or reservation, which count towards their quota.
     let mut claiming: Vec<&Waiter> = Vec::new();
 
+    let mut open = host.clone();
+    open.gpus.retain(|g| !g.drained);
     let mut queue: Vec<&Waiter> = waiters.iter().collect();
     queue.sort_by(|a, b| {
         let key = |w: &Waiter| (w.class, std::cmp::Reverse(w.priority));
@@ -211,7 +204,7 @@ pub fn schedule_elastic(
         };
         let refused = never_fits(host, room, &w.req)
             .or_else(|| w.held.clone())
-            .or_else(|| drained(host, room, &w.req))
+            .or_else(|| never_fits(&open, room, &w.req).map(|_| "waiting: a GPU is drained".into()))
             .or_else(|| over_limit(w, &plan.held, &mut claiming));
         if let Some(reason) = refused {
             out.refused.insert(w.id);
@@ -248,7 +241,7 @@ pub fn schedule_elastic(
                     waiter: Some(w.id),
                 });
             }
-            ("waiting for others to make room".to_string(), gpus)
+            ("waiting for others to make room".to_string(), Some(gpus))
         } else if let Some((ids, gpus)) = plan.victims(room, w) {
             for h in plan.held.iter_mut().filter(|h| ids.contains(&h.id)) {
                 if !h.leaving {
@@ -256,28 +249,28 @@ pub fn schedule_elastic(
                     out.preempt.push((h.id, w.id));
                 }
             }
-            ("waiting for others to make room".to_string(), gpus)
+            ("waiting for others to make room".to_string(), Some(gpus))
         } else {
             let reason = shortage(&plan, room, &now, &w.req);
             // Past the limit, do not even look: it costs, and nothing is booked.
-            if plan.booked.len() >= MAX_RESERVATIONS {
-                claiming.push(w);
-                out.blocked.push((w.id, reason));
-                continue;
-            }
-            if let Some((at, gpus)) = plan.earliest(room, w) {
-                claiming.push(w);
-                out.blocked.push((w.id, reason));
-                let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
-                plan.booked.push((at, granted(w, &gpus, ends)));
-                continue;
-            }
-            (reason, likely_cards(host, room, &now, &w.req))
+            let look = plan.booked.len() < MAX_RESERVATIONS;
+            let strict = match look.then(|| plan.earliest(room, w)) {
+                None => None,
+                Some(Some((at, gpus))) => {
+                    let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
+                    plan.booked.push((at, granted(w, &gpus, ends)));
+                    None
+                }
+                Some(None) => Some(likely_cards(host, room, &now, &w.req)),
+            };
+            (reason, strict)
         };
         claiming.push(w);
-        plan.claims.gpus.extend(gpus);
-        plan.claims.ram_mib = plan.claims.ram_mib.saturating_add(w.req.ram_mib);
-        plan.claims.cpus = plan.claims.cpus.saturating_add(w.req.cpus);
+        if let Some(gpus) = gpus {
+            plan.claims.gpus.extend(gpus);
+            plan.claims.ram_mib = plan.claims.ram_mib.saturating_add(w.req.ram_mib);
+            plan.claims.cpus = plan.claims.cpus.saturating_add(w.req.cpus);
+        }
         out.blocked.push((w.id, reason));
     }
     // A later waiter may have had to stop what an earlier one would shrink.
@@ -315,19 +308,6 @@ fn over_limit<'a>(
     let why = policy::quota_block(&w.quota, used, &w.req)?;
     claiming.push(w);
     Some(why)
-}
-
-fn drained(host: &Host, room: &Headroom, req: &Request) -> Option<String> {
-    let usable = |g: &&Gpu| !g.drained && req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib;
-    let ok = match &req.gpus {
-        GpuSelect::None => true,
-        GpuSelect::Any(n) => host.gpus.iter().filter(usable).count() >= *n as usize,
-        GpuSelect::Pinned(ids) => !host
-            .gpus
-            .iter()
-            .any(|g| g.drained && ids.contains(&g.index)),
-    };
-    (!ok).then(|| "waiting: a GPU is drained".into())
 }
 
 fn granted(w: &Waiter, gpus: &[u32], ends_s: Option<u64>) -> Holder {
@@ -412,7 +392,7 @@ fn card_usable(gpu: &Gpu, room: &Headroom, held: &[&Holder], w: &Waiter) -> bool
 
 impl Plan<'_> {
     /// The machine at `t`, without the holders in `gone`.
-    fn moment(&self, t: u64, gone: &BTreeSet<u64>) -> Moment<'_> {
+    fn moment(&self, t: u64, gone: &BTreeSet<u64>) -> (Host, Vec<&Holder>) {
         let mut host = self.host.clone();
         let mut held = Vec::new();
         for h in &self.held {
@@ -436,7 +416,7 @@ impl Plan<'_> {
                 .filter(|(at, h)| *at <= t && h.ends_s.is_none_or(|end| end > t))
                 .map(|(_, h)| h),
         );
-        Moment { host, held }
+        (host, held)
     }
 
     /// Cards for `w` if it can start at `t` and run its whole time, best fit
@@ -462,29 +442,28 @@ impl Plan<'_> {
         let mut fit: Vec<usize> = (0..self.host.gpus.len()).collect();
         fit.retain(|&i| !claims.gpus.contains(&self.host.gpus[i].index));
         for at in starts {
-            let m = moments.entry(at).or_insert_with(|| self.moment(at, gone));
+            let (host, held) = moments.entry(at).or_insert_with(|| self.moment(at, gone));
             // A request for nothing must not be refused because the host is
             // already over.
             if req.ram_mib > 0
-                && req.ram_mib.saturating_add(claims.ram_mib)
-                    > ram_available(&m.host, room, &m.held)
+                && req.ram_mib.saturating_add(claims.ram_mib) > ram_available(host, room, held)
             {
                 return None;
             }
             if req.cpus > 0
-                && req.cpus.saturating_add(claims.cpus) > cpus_available(&m.host, room, &m.held)
+                && req.cpus.saturating_add(claims.cpus) > cpus_available(host, room, held)
             {
                 return None;
             }
             if req.gpus != GpuSelect::None {
-                fit.retain(|&i| card_usable(&m.host.gpus[i], room, &m.held, w));
+                fit.retain(|&i| card_usable(&host.gpus[i], room, held, w));
                 if fit.len() < needed {
                     return None;
                 }
             }
         }
-        let first = moments.get(&t)?;
-        let mut fit: Vec<&Gpu> = fit.iter().map(|&i| &first.host.gpus[i]).collect();
+        let (first, held) = moments.get(&t)?;
+        let mut fit: Vec<&Gpu> = fit.iter().map(|&i| &first.gpus[i]).collect();
         match &req.gpus {
             GpuSelect::None => Some(Vec::new()),
             GpuSelect::Pinned(ids) => ids
@@ -499,7 +478,7 @@ impl Plan<'_> {
                 } else if req.exclusive {
                     fit.sort_by_key(|g| (std::cmp::Reverse(g.free_mib), g.index));
                 } else {
-                    fit.sort_by_key(|g| (vram_available(g, room, &first.held), g.index));
+                    fit.sort_by_key(|g| (vram_available(g, room, held), g.index));
                 }
                 (fit.len() >= *n as usize).then(|| {
                     let mut ids: Vec<u32> = fit.iter().take(*n as usize).map(|g| g.index).collect();
@@ -820,6 +799,10 @@ mod tests {
         let mut h = host();
         h.gpus[0].free_mib = 1_000;
         h
+    }
+
+    fn schedule(h: &Host, room: &Headroom, held: &[Holder], w: &[Waiter]) -> Decision {
+        schedule_elastic(h, room, held, w, &BTreeMap::new())
     }
 
     fn run(h: &Host, holders: &[Holder], waiters: &[Waiter]) -> Decision {
