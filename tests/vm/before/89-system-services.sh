@@ -71,8 +71,8 @@ name = "sys"
 gpus = [0]
 vram = "20000M"
 min_vram = "4000M"
-resize = { path = "/v1/vram", body = '{"mib":{target_mib}}' }
-restore = { path = "/v1/vram/restore" }
+resize = { http = { path = "/v1/vram", body = '{"mib":{target_mib}}' } }
+restore = { http = { path = "/v1/vram/restore" } }
 listen = "127.0.0.1:8800"
 backend = "127.0.0.1:8801"
 idle_yield_s = 1
