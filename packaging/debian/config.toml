@@ -1,14 +1,13 @@
 # /etc/vramd/config.toml: configuration of the system-wide daemon.
 # Everything here is optional; the defaults apply to what is commented out.
 # After a change: systemctl restart vramd
-# See /usr/share/doc/vramd/examples/vramd.toml for every setting. `[[service]]`
-# is not supported in system mode.
+# See /usr/share/doc/vramd/examples/vramd.toml for every setting.
 
 [daemon]
 # Members of this group are admins besides root: they see all jobs, cancel
 # others' jobs, use --priority and `vramd admin backup`.
 # admin_group = "vramd-admin"
-# dashboard = "127.0.0.1:8787"   # read-only; "" disables
+# dashboard = "127.0.0.1:8787"   # web interface and metrics; "" disables
 # grace_s = 30
 # history_days = 30              # ended jobs and logs older than this go; 0 keeps them
 

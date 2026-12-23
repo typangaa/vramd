@@ -8,6 +8,8 @@ fi
 if [ "$1" = remove ]; then
     if command -v deb-systemd-helper >/dev/null 2>&1; then
         deb-systemd-helper disable vramd.service vramd-helper.service >/dev/null || true
+        # Forget that, or a reinstall would leave the units disabled.
+        deb-systemd-helper purge vramd.service vramd-helper.service >/dev/null || true
     elif [ -d /run/systemd/system ]; then
         systemctl disable vramd.service vramd-helper.service || true
     fi
