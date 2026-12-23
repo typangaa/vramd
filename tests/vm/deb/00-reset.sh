@@ -1,6 +1,8 @@
 # Start from a machine without the manual system-mode install of before/*.sh, so
 # that the units, binary and user come from the package alone.
 systemctl stop vramd vramd-helper || true
+# alice's own daemon holds the default web port, and the packaged config uses it.
+as alice systemctl --user disable --now vramd
 for unit in $(systemctl list-units --all --no-legend 'vramd-job-*' 'vramd-run-*' | cut -d' ' -f1); do
     systemctl stop "$unit" || true
 done
