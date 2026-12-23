@@ -220,8 +220,8 @@ async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
     reply(d.usage(&who, q.since))
 }
 
-async fn drains(State(d): App) -> Response {
-    reply(d.drains())
+async fn drains(State(d): App, who: Caller) -> Response {
+    reply(d.drains(&who))
 }
 
 /// `[card, reason]`.
@@ -407,6 +407,11 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
+    is_local_name(host)
+}
+
+/// Whether `host[:port]` names this machine.
+pub(crate) fn is_local_name(host: &str) -> bool {
     matches!(without_port(host), "127.0.0.1" | "localhost" | "[::1]")
 }
 

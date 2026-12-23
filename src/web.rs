@@ -13,6 +13,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::daemon::{now, user_name, Caller, Daemon, CHUNK};
+use crate::gate::hash_key;
 use crate::probe::GpuInfo;
 use crate::status::{ServiceStatus, Status};
 use crate::store::{self, Filter, State as Run};
@@ -21,6 +22,7 @@ const CODE_S: u64 = 300;
 const TOKEN_S: u64 = 12 * 3600;
 /// Codes and sessions held at once.
 const CAP: usize = 4096;
+pub(crate) const URANDOM: &str = "/dev/urandom";
 
 type App = State<Arc<Daemon>>;
 pub(crate) type Out = Result<Json<Value>, Fail>;
@@ -34,16 +36,17 @@ struct Sess {
     login: bool,
 }
 
-/// In memory only: a restart logs everyone out.
+/// In memory only: a restart logs everyone out. Keyed by the hash of the code
+/// or token, so that neither can be read out of our memory.
 static SESSIONS: Mutex<BTreeMap<String, Sess>> = Mutex::new(BTreeMap::new());
 
-/// 256 random bits as hex.
-pub(crate) fn random() -> String {
+/// 256 random bits as hex, read from `source`.
+pub(crate) fn random(source: &str) -> Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
-    let f = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    f.expect("/dev/urandom");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let f = std::fs::File::open(source).and_then(|mut f| f.read_exact(&mut bytes));
+    f.context("no randomness")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn done(result: Result<()>) -> Out {
@@ -82,9 +85,10 @@ impl FromRequestParts<Arc<Daemon>> for Who {
     async fn from_request_parts(p: &mut Parts, _: &Arc<Daemon>) -> Result<Self, Fail> {
         let auth = p.headers.get(header::AUTHORIZATION);
         let token = auth.and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
-        let sess = token.and_then(|t| SESSIONS.lock().unwrap().get(t).cloned());
+        let token = token.map(hash_key).unwrap_or_default();
+        let sess = SESSIONS.lock().unwrap().get(&token).cloned();
         match sess.filter(|s| !s.login && s.until > now()) {
-            Some(s) => Ok(Who(s, token.unwrap_or_default().into())),
+            Some(s) => Ok(Who(s, token)),
             None => Err(unauth("sign in again with `vramd web`")),
         }
     }
@@ -102,14 +106,14 @@ pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
             "the web interface is off or busy".into(),
         ));
     }
-    let code = random();
+    let code = random(URANDOM)?;
     let sess = Sess {
         caller,
         user,
         until: at + CODE_S,
         login: true,
     };
-    held.insert(code.clone(), sess);
+    held.insert(hash_key(&code), sess);
     let base = match c.public_url.as_str() {
         "" => format!("http://{}", c.dashboard),
         url => url.trim_end_matches('/').to_string(),
@@ -132,12 +136,12 @@ fn unauth(m: &str) -> Fail {
 async fn login(Json(c): Json<Value>) -> Out {
     let (at, mut held) = (now(), SESSIONS.lock().unwrap());
     let s = held
-        .remove(c["code"].as_str().unwrap_or_default())
+        .remove(&hash_key(c["code"].as_str().unwrap_or_default()))
         .filter(|s| s.login && s.until > at);
     let mut s = s.ok_or(unauth("the code is wrong, used or expired"))?;
     (s.until, s.login) = (at + TOKEN_S, false);
-    let token = random();
-    held.insert(token.clone(), s.clone());
+    let token = random(URANDOM)?;
+    held.insert(hash_key(&token), s.clone());
     Ok(session(&s, Some(&token)))
 }
 
@@ -162,7 +166,7 @@ async fn status(State(d): App, who: Who) -> Out {
         };
         users.extend(d.records(c, f)?.into_iter().map(|j| (j.id, j.user)));
     }
-    let drains = d.drains()?;
+    let drains = d.drains(c)?;
     let gpus: Vec<Value> = s.gpus.iter().map(|g| {
         let held = |j: &&crate::status::Job| {
             matches!(j.state.as_str(), "running" | "stopping") && j.gpus.contains(&g.index)
@@ -173,7 +177,7 @@ async fn status(State(d): App, who: Who) -> Out {
             None => json!({ "job_id": null, "user": null, "label": null, "vram_mib": j.vram_mib }),
         }).collect();
         let drained = drains.iter().find(|x| x.gpu_uuid == g.uuid);
-        let drained = drained.map(|x| json!({ "reason": x.reason, "by": user_name(x.by_uid), "at": x.since }));
+        let drained = drained.map(|x| json!({ "reason": x.reason, "by": x.by_uid.map_or("an admin".into(), user_name), "at": x.since }));
         json!({ "index": g.index, "name": g.name, "total_mib": g.total_mib, "free_mib": g.free_mib,
                 "util_pct": g.util_pct, "drained": drained, "allocations": allocations })
     }).collect();
@@ -533,20 +537,30 @@ mod tests {
         SESSIONS
             .lock()
             .unwrap()
-            .insert("old".into(), sess(now() - 1));
+            .insert(hash_key("old"), sess(now() - 1));
         assert!(login("old").await.is_err());
         SESSIONS
             .lock()
             .unwrap()
-            .insert("new".into(), sess(now() + 60));
+            .insert(hash_key("new"), sess(now() + 60));
         let token = login("new").await.ok().unwrap().0["token"]
             .as_str()
             .unwrap()
             .to_string();
         assert_eq!(token.len(), 64);
         assert!(login("new").await.is_err());
+        // Not kept as it was handed out.
+        let kept = |key: &str| SESSIONS.lock().unwrap().contains_key(key);
+        assert!(kept(&hash_key(&token)) && !kept(&token));
         // A session token is no login code.
         assert!(login(&token).await.is_err());
+    }
+
+    #[test]
+    fn missing_randomness_is_an_error_not_a_panic() {
+        assert!(random("/nonexistent").is_err());
+        assert!(random("/dev/null").is_err());
+        assert_eq!(random(URANDOM).unwrap().len(), 64);
     }
 
     #[test]

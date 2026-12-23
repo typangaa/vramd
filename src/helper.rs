@@ -389,13 +389,8 @@ impl Helper {
                 let devices = self.devices(&grant.gpus)?;
                 // Taken before the checks, to tell afterwards that the pid was not reused.
                 let handle = pidfd(pid)?;
-                let result = adopt(id, uid, pid, &grant, &devices).await;
-                if exited(&handle) {
-                    // On disk, so that a restarted helper still leaves the scope alone.
-                    std::fs::write(self.taint(id), b"").context("record taint")?;
-                    bail!("pid {pid} exited while it was being adopted");
-                }
-                result?;
+                let adoption = adopt(id, uid, pid, &grant, &devices);
+                self.marked(id, &handle, adoption).await?;
                 eprintln!("vramd helper: adopted pid {pid} of uid {uid} as {id}");
             }
             Request::Signal { id, kind, force } => {
@@ -576,6 +571,26 @@ impl Helper {
             }
         }
         Ok(())
+    }
+
+    /// Run `adoption` with the scope tainted, so that a helper that dies on the
+    /// way leaves it alone; the mark goes if the pid turns out to have lived.
+    async fn marked(
+        &self,
+        id: u64,
+        pid: &OwnedFd,
+        adoption: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
+        let was = self.is_tainted(id, UnitKind::Run);
+        std::fs::write(self.taint(id), b"").context("record taint")?;
+        let result = adoption.await;
+        if exited(pid) {
+            bail!("the process exited while it was being adopted");
+        }
+        if !was {
+            std::fs::remove_file(self.taint(id)).context("clear taint")?;
+        }
+        result
     }
 
     /// Marks a scope that may hold some other process than the one asked for.
@@ -1116,5 +1131,43 @@ mod tests {
         std::fs::write(make().taint(7), b"").unwrap();
         assert!(make().is_tainted(7, UnitKind::Run));
         assert!(!make().is_tainted(7, UnitKind::Job) && !make().is_tainted(8, UnitKind::Run));
+    }
+
+    #[tokio::test]
+    async fn an_adoption_is_tainted_until_it_is_seen_to_be_sound() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("spec")).unwrap();
+        let helper = Helper {
+            set: Settings {
+                run_dir: dir.path().into(),
+                log_dir: dir.path().into(),
+                gpu_proc: dir.path().into(),
+                dev: dir.path().into(),
+                enforce: None,
+            },
+            exe: PathBuf::new(),
+            allowed_uid: 0,
+            refused_gids: Vec::new(),
+            keep: None,
+            nodes: Default::default(),
+        };
+        // A helper that dies here has left the mark behind.
+        let adoption = async {
+            assert!(helper.is_tainted(7, UnitKind::Run));
+            Ok(())
+        };
+        let me = pidfd(std::process::id()).unwrap();
+        helper.marked(7, &me, adoption).await.unwrap();
+        assert!(!helper.is_tainted(7, UnitKind::Run));
+        // An older mark stays.
+        std::fs::write(helper.taint(7), b"").unwrap();
+        helper.marked(7, &me, async { Ok(()) }).await.unwrap();
+        assert!(helper.is_tainted(7, UnitKind::Run));
+        // So does the mark of a process that did not last.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = pidfd(child.id()).unwrap();
+        child.wait().unwrap();
+        assert!(helper.marked(8, &gone, async { Ok(()) }).await.is_err());
+        assert!(helper.is_tainted(8, UnitKind::Run));
     }
 }

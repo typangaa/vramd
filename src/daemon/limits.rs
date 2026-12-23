@@ -112,7 +112,7 @@ impl Daemon {
                 inner.store.drain(&store::Drain {
                     gpu_uuid: uuid.clone(),
                     reason,
-                    by_uid: who.uid,
+                    by_uid: Some(who.uid),
                     since,
                 })?;
                 inner.drained.insert(uuid);
@@ -125,8 +125,12 @@ impl Daemon {
         Ok(())
     }
 
-    pub fn drains(&self) -> Result<Vec<store::Drain>> {
-        self.lock().store.drains()
+    pub fn drains(&self, who: &Caller) -> Result<Vec<store::Drain>> {
+        let mut drains = self.lock().store.drains()?;
+        if !who.admin {
+            drains.iter_mut().for_each(|d| d.by_uid = None);
+        }
+        Ok(drains)
     }
 
     pub fn usage(&self, who: &Caller, since: u64) -> Result<Vec<store::DayUsage>> {

@@ -82,6 +82,8 @@ struct Inner {
     charged_at: Option<Instant>,
     deps_dirty: bool,
     drained: BTreeSet<String>,
+    /// Per uid: submits still allowed, and as of when.
+    buckets: BTreeMap<u32, (f64, Instant)>,
 }
 
 pub struct Daemon {
@@ -211,6 +213,7 @@ impl Daemon {
             charged_at: None,
             deps_dirty: true,
             drained,
+            buckets: BTreeMap::new(),
         };
         inner.sync();
         Ok(Arc::new(Self {

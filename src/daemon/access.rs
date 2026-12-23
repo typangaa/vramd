@@ -256,7 +256,7 @@ impl Daemon {
     }
 
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
-        let key = format!("vk_{}", crate::web::random());
+        let key = format!("vk_{}", crate::web::random(crate::web::URANDOM)?);
         let hash = crate::gate::hash_key(&key);
         let id = self.lock().store.add_key(&hash, who.uid)?;
         self.keys.write().expect("lock").insert(hash, who.uid);

@@ -33,8 +33,8 @@ Known limits:
   job. `--enforce-devices` puts ACLs on the NVIDIA device nodes; it needs the
   driver settings in `packaging/system/vramd-modprobe.conf`, and
   `/dev/nvidia-uvm*` may still return to mode `0666`. Check with `vramd doctor`.
-- No per-user log quota or submit rate limit: one user can fill the disk with
-  many jobs (each log is bounded by `max_log`) or load the daemon.
+- No per-user log quota: one user can slowly fill the disk with many jobs. Each
+  log is bounded by `max_log`, and submits are limited in rate and total size.
 - A user's supplementary groups for a job come from the user database, not from
   the submitting process. A primary group not found there is refused.
 - A job's environment, which may hold secrets, is kept in the database (readable

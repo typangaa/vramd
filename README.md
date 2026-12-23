@@ -220,7 +220,9 @@ share = 2
 | `share` | weight in fair share (default 1) |
 
 Without any of these set, there is no limit except that nobody may have more
-than 1000 unfinished jobs, array tasks included.
+than 1000 unfinished jobs (array tasks included) or 64 MiB of unfinished
+commands and environments, and may submit 200 times at once, then 5 times a
+second. The last two do not apply to admins.
 
 Within a class and priority, users who used less lately go first: each user's
 share of the machine (cards, CPUs or RAM, whichever is largest) is remembered
@@ -283,6 +285,8 @@ roughly half speed.
 `auth = "key"` makes the gate answer `401` without a valid
 `Authorization: Bearer KEY`, which OpenAI-style clients send; the header is not
 passed on. It is off by default in single-user mode and on in multi-user mode.
+Without keys the gate refuses browser requests from pages of other sites (by
+`Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
 
 ```sh
 vramd key new         # prints the key once; only its hash is stored

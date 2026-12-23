@@ -1162,6 +1162,17 @@ fn logs_follow_to_the_end_and_a_log_too_large_stops_the_job() {
     assert!(d.output(&["logs", &id.to_string()]).1.len() >= 1_500_000);
 }
 
+#[test]
+fn a_log_too_large_kills_at_once_a_job_that_ignores_sigterm() {
+    let d = Daemon::start("[daemon]\ndashboard = ''\ngrace_s = 60\nmax_log = '1M'\n");
+    let id = d.submit(
+        &["--no-gpu"],
+        "trap '' TERM; head -c 1500000 /dev/zero; sleep 90",
+    );
+    // Waits less than the grace period.
+    d.job_state(id, "failed");
+}
+
 // Enough of systemd: `run` starts a process group, `kill` signals it, `show`
 // fails while the file `broken` exists, and llm.service is always active.
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
@@ -2110,4 +2121,57 @@ fn a_big_queue_still_feeds_the_watchdog_in_time() {
     assert!(took < limit / 2, "{took:?}");
     let _ = hold.kill();
     let _ = hold.wait();
+}
+
+/// A queued job asked for by `uid`, with `env_kib` of environment.
+fn ask_as(d: &Daemon, uid: u32, env_kib: usize) -> String {
+    let env = vec![("E", "x".repeat(1024)); env_kib];
+    let body = serde_json::json!({ "kind": "submit", "name": "n", "class": "batch",
+        "cmd": ["true"], "cwd": "/", "env": env,
+        "request": { "gpus": { "pinned": [0] }, "vram_mib": 0, "ram_mib": 100, "cpus": 1, "exclusive": true } });
+    request(d, uid, "POST", "/v1/jobs", &body.to_string())
+}
+
+#[test]
+fn one_users_flood_of_submits_is_held_back() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..400)
+        .take_while(|_| ask_as(&d, ALICE, 0).contains("200 OK"))
+        .count();
+    assert!((200..300).contains(&taken), "{taken}");
+    let no = ask_as(&d, ALICE, 0);
+    assert!(
+        no.contains("200 OK") || no.contains("submitting too fast"),
+        "{no}"
+    );
+    assert!(ask_as(&d, BOB, 0).contains("200 OK"));
+    assert!(ask_as(&d, 0, 0).contains("200 OK"));
+}
+
+#[test]
+fn one_users_unfinished_specs_are_capped() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..100)
+        .take_while(|_| ask_as(&d, ALICE, 900).contains("200 OK"))
+        .count();
+    assert_eq!(taken, 72);
+    let no = ask_as(&d, ALICE, 900);
+    assert!(no.contains("at most 64 MiB"), "{no}");
+    assert!(ask_as(&d, BOB, 900).contains("200 OK"));
+}
+
+#[test]
+fn only_admins_see_who_drained_a_card() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let drained = request(&d, 0, "POST", "/v1/drains", r#"["0","fan"]"#);
+    assert!(drained.contains("200 OK"), "{drained}");
+    let admin = request(&d, 0, "GET", "/v1/drains", "");
+    assert!(admin.contains("by_uid") && admin.contains("fan"), "{admin}");
+    let user = request(&d, ALICE, "GET", "/v1/drains", "");
+    assert!(!user.contains("by_uid") && user.contains("fan"), "{user}");
 }

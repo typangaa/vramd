@@ -28,6 +28,17 @@ pub(super) const TIMEOUT: &str = "time limit";
 /// Also the answer about another user's job.
 pub(super) const NO_SUCH_JOB: &str = "no such job";
 
+/// Submits one user may make at once, and how many come back each second.
+const BURST: f64 = 200.0;
+const PER_SECOND: f64 = 5.0;
+/// Most bytes of specs one user may have unfinished, each array task counted.
+const SPEC_BYTES: usize = 64 << 20;
+
+fn spec_bytes(ask: &Ask) -> usize {
+    let env = ask.env.iter().map(|(k, v)| k.len() + v.len());
+    ask.cwd.len() + ask.cmd.iter().map(String::len).chain(env).sum::<usize>()
+}
+
 fn since(at: u64) -> Instant {
     let ago = Duration::from_secs(now().saturating_sub(at));
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
@@ -126,6 +137,17 @@ impl Job {
 }
 
 impl Inner {
+    /// Take one submit out of the user's bucket, if there is one.
+    fn may_submit(&mut self, uid: u32) -> bool {
+        let at = Instant::now();
+        let (left, then) = self.buckets.entry(uid).or_insert((BURST, at));
+        *left = BURST.min(*left + at.duration_since(*then).as_secs_f64() * PER_SECOND);
+        *then = at;
+        let ok = *left >= 1.0;
+        *left -= f64::from(u8::from(ok));
+        ok
+    }
+
     /// Write every job that differs from its row, and drop the ended ones.
     /// False when that cannot be done: then nothing new is accepted or started
     /// until a later call succeeds.
@@ -266,6 +288,20 @@ impl Daemon {
         if inner.fault.is_some() && !inner.sync() {
             let why = inner.fault.as_deref().unwrap_or_default();
             bail!("cannot record new jobs: {why}");
+        }
+        // Admins are trusted with both: scripts of theirs are not held back.
+        if !who.admin {
+            if !inner.may_submit(who.uid) {
+                bail!("submitting too fast: {BURST} at once, then {PER_SECOND} a second (an --array counts once)");
+            }
+            let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);
+            let held: usize = own.map(|j| spec_bytes(&j.rec.ask)).sum();
+            if held + spec_bytes(&ask) * tasks > SPEC_BYTES {
+                bail!(
+                    "at most {} MiB of unfinished commands and environments, array tasks included",
+                    SPEC_BYTES >> 20
+                );
+            }
         }
         inner.limits.insert(who.uid, limits.clone());
         let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);

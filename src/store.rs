@@ -221,7 +221,9 @@ type RunRow = (u32, u64, Option<u64>, u32, f64);
 pub struct Drain {
     pub gpu_uuid: String,
     pub reason: String,
-    pub by_uid: u32,
+    /// Told to admins only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_uid: Option<u32>,
     pub since: u64,
 }
 
@@ -1038,7 +1040,7 @@ mod tests {
         let mut d = Drain {
             gpu_uuid: "GPU-a".into(),
             reason: "fan".into(),
-            by_uid: 0,
+            by_uid: Some(0),
             since: 5,
         };
         s.drain(&d).unwrap();

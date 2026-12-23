@@ -243,3 +243,65 @@ async fn one_users_cap_leaves_the_others_alone() {
     let after = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
     assert!(after.starts_with("HTTP/1.1 200"), "{after}");
 }
+
+#[tokio::test]
+async fn no_spelling_reaches_a_reserved_path() {
+    let (backend, _finish) = backend().await;
+    let (addr, _h) = gate(backend, State::Running, Duration::from_secs(1)).await;
+    for path in [
+        "/v1/vram",
+        "//v1/vram",
+        "/v1//vram",
+        "/v1/./vram",
+        "/v1/x/../vram",
+        "/v1/%2e/vram",
+        "/v1/x/%2E%2e/vram",
+        "/v1/%76ram",
+        "/v1%2Fvram",
+        "/v1%2f%2fvram",
+        "/v1/%2576ram",
+        "/v1%5Cvram",
+        "/v1;a/vram",
+        "/V1/VRAM",
+        "http://localhost/v1/vram",
+        "http://localhost//v1/vram",
+    ] {
+        let answer = read_all(send(&addr, path).await).await;
+        let refused = answer.starts_with("HTTP/1.1 403") || answer.starts_with("HTTP/1.1 400");
+        assert!(refused, "{path}: {answer}");
+    }
+    for path in [
+        "/",
+        "/v1/chat/completions",
+        "/v1/models/",
+        "/v1/models/org%2Fmodel-1.5%3Alatest",
+        "/v1/files?path=//a/../b%25",
+    ] {
+        let answer = read_all(send(&addr, path).await).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{path}: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn without_keys_other_sites_are_refused() {
+    let (backend, _finish) = backend().await;
+    let (addr, _h) = gate(backend, State::Running, Duration::from_secs(1)).await;
+    for headers in [
+        "origin: https://evil.example\r\n",
+        "origin: null\r\n",
+        "origin: http://localhost.evil.example:80\r\n",
+        "sec-fetch-site: cross-site\r\n",
+    ] {
+        let answer = read_all(send_with(&addr, "/v1/chat", headers).await).await;
+        assert!(answer.starts_with("HTTP/1.1 403"), "{headers}: {answer}");
+    }
+    for headers in [
+        "",
+        "origin: http://localhost:3000\r\nsec-fetch-site: same-site\r\n",
+        "origin: http://127.0.0.1:3000\r\nsec-fetch-site: cross-site\r\n",
+        "sec-fetch-site: none\r\n",
+    ] {
+        let answer = read_all(send_with(&addr, "/v1/chat", headers).await).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{headers}: {answer}");
+    }
+}

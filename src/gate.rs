@@ -103,7 +103,9 @@ pub async fn serve(
         backend,
         handle,
         health_path,
-        reserved,
+        reserved: (reserved.into_iter())
+            .map(|r| canonical(&r).unwrap_or(r))
+            .collect(),
         max_hold,
         response_timeout,
         client,
@@ -118,6 +120,43 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// The path as a lenient server might route it: decoded and in lower case.
+/// `None` when that is anyone's guess (empty or dot segments, `\`, `;`,
+/// a bad or double escape, other than printable ASCII).
+fn canonical(path: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut bytes = path.bytes();
+    while let Some(mut b) = bytes.next() {
+        if b == b'%' {
+            let mut hex = || char::from(bytes.next()?).to_digit(16);
+            b = (hex()? * 16 + hex()?) as u8;
+        }
+        if !(b' '..0x7f).contains(&b) || matches!(b, b'%' | b'\\' | b';') {
+            return None;
+        }
+        out.push(b.to_ascii_lowercase().into());
+    }
+    let mut segments = out.strip_prefix('/')?.split('/').peekable();
+    while let Some(s) = segments.next() {
+        if matches!(s, "." | "..") || s.is_empty() && segments.peek().is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A browser sent this for a page that is neither the gate's nor this machine's.
+fn cross_site(headers: &HeaderMap) -> bool {
+    let get = |name| headers.get(name).map(|v| v.to_str().unwrap_or(""));
+    match get("origin") {
+        Some(origin) => {
+            let page = origin.split_once("://").map_or("", |o| o.1);
+            get("host") != Some(page) && !crate::api::is_local_name(page)
+        }
+        None => get("sec-fetch-site") == Some("cross-site"),
+    }
+}
+
 async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
     if gate.local_only && !crate::api::is_local_host(request.headers()) {
         return error(StatusCode::FORBIDDEN, "unexpected Host header");
@@ -128,9 +167,17 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             "protocol upgrades are not supported",
         );
     }
-    let path = request.uri().path();
-    if gate.reserved.iter().any(|r| path.starts_with(r.as_str())) {
-        return error(StatusCode::FORBIDDEN, "reserved for vramd");
+    // With keys a page has none to send; without, this is all that stops it.
+    if gate.access.keys.is_none() && cross_site(request.headers()) {
+        return error(StatusCode::FORBIDDEN, "cross-site browser request");
+    }
+    if !gate.reserved.is_empty() {
+        let Some(path) = canonical(request.uri().path()) else {
+            return error(StatusCode::BAD_REQUEST, "ambiguous path");
+        };
+        if gate.reserved.iter().any(|r| path.starts_with(r.as_str())) {
+            return error(StatusCode::FORBIDDEN, "reserved for vramd");
+        }
     }
     let health = matches!(*request.method(), Method::GET | Method::HEAD)
         && request.uri().path() == gate.health_path;
