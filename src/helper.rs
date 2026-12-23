@@ -76,6 +76,16 @@ impl UnitKind {
             UnitKind::Run => format!("vramd-run-{id}.scope"),
         }
     }
+
+    pub fn parse(unit: &str) -> Option<(u64, UnitKind)> {
+        let id = |prefix, suffix| {
+            let rest: &str = unit.strip_prefix(prefix)?;
+            rest.strip_suffix(suffix)?.parse().ok()
+        };
+        id("vramd-job-", ".service")
+            .map(|id| (id, UnitKind::Job))
+            .or_else(|| id("vramd-run-", ".scope").map(|id| (id, UnitKind::Run)))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -739,7 +749,7 @@ fn check_id(id: u64) -> Result<()> {
 }
 
 /// Not root, not a system account, not `nobody`, not a systemd dynamic user.
-fn ordinary(uid: u32) -> bool {
+pub(crate) fn ordinary(uid: u32) -> bool {
     uid >= MIN_UID && !(61184..=65535).contains(&uid) && uid < i32::MAX as u32
 }
 
@@ -939,12 +949,9 @@ fn parse_units(text: &str) -> Vec<Unit> {
                     .unwrap_or_default()
             };
             let name = get("Id");
-            let id = name
-                .strip_prefix("vramd-job-")
-                .and_then(|n| n.strip_suffix(".service"))
-                .or_else(|| name.strip_prefix("vramd-run-")?.strip_suffix(".scope"))?;
+            let (id, _) = UnitKind::parse(name)?;
             Some(Unit {
-                id: id.parse().ok()?,
+                id,
                 name: name.into(),
                 active: get("ActiveState").into(),
                 sub: get("SubState").into(),

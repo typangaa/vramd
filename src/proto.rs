@@ -63,6 +63,9 @@ pub enum Event {
         gpus: Vec<u32>,
         env: Vec<(String, String)>,
         limits: Limits,
+        /// System mode: the client is already in its limited scope.
+        #[serde(default)]
+        adopted: bool,
     },
     Revoke {
         grace_s: u64,

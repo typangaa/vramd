@@ -20,14 +20,16 @@ Add `before/NN-name.sh` or `after/NN-name.sh`. Each runs in the guest as root
 with `bash -euo pipefail`, has 120 s, and passes if it exits 0. Scripts run in
 name order on the same machine; to carry a value over the reboot, write it under
 `/root`. [`lib.sh`](lib.sh) has `as USER CMD...`, `eq`, `wait_for`, `submit`,
-`job` and `job_state`.
+`job` and `job_state`, and for system mode `sys USER ARGS...` (vramd), `ssubmit`,
+`sjob` and `swait`.
 
 Users: `alice` (runs vramd in user mode, set up by `setup.sh`), `bob`, `carol`
 (in `sudo`). The GPUs are a fake probe in `/etc/vramd/probe.json`.
 
 The `*-helper*` scripts cover system mode: they install the units from
 `packaging/system/`, talk to `vramd helper` as the `vramd` user, and use stand-in
-device nodes under `/dev/vramd-fake`.
+device nodes under `/dev/vramd-fake`. The `*-system*` scripts then run the daemon
+in system mode, with `carol` as admin through the group `vramd-admin`.
 
 ## Settings
 

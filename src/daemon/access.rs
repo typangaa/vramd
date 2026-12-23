@@ -1,0 +1,246 @@
+//! Who is asking, and what they may see: everyone their own jobs, admins all.
+//! Others' jobs are anonymous occupancy, and acting on one answers as if it did
+//! not exist. In user mode the socket lets in only the owner, who is an admin.
+
+use std::process::Command;
+
+use super::*;
+
+/// The process behind a request, as the kernel names it.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller {
+    pub uid: u32,
+    pub gid: u32,
+    pub pid: Option<i32>,
+    pub admin: bool,
+}
+
+/// Someone about whom nothing is known, such as a dashboard visitor.
+const NOBODY: Caller = Caller {
+    uid: u32::MAX,
+    gid: u32::MAX,
+    pid: None,
+    admin: false,
+};
+
+impl Caller {
+    pub fn may(&self, owner: u32) -> bool {
+        self.admin || self.uid == owner
+    }
+}
+
+/// The third field of a `passwd` or `group` entry, or the first: id or name.
+fn entry(database: &str, key: &str, field: usize) -> Option<String> {
+    let out = Command::new("getent").args([database, "--", key]).output();
+    let line = String::from_utf8(out.ok()?.stdout).ok()?;
+    line.trim().split(':').nth(field).map(str::to_string)
+}
+
+pub(super) fn user_name(uid: u32) -> String {
+    entry("passwd", &uid.to_string(), 0).unwrap_or_else(|| uid.to_string())
+}
+
+/// An unknown group is an error: a typo must not go unnoticed.
+pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let gid = entry("group", name, 2).and_then(|g| g.parse().ok());
+    Ok(Some(gid.with_context(|| format!("no group {name}"))?))
+}
+
+/// What others may know of a job that holds resources.
+fn anonymous(job: status::Job) -> status::Job {
+    status::Job {
+        id: 0,
+        name: String::new(),
+        kind: String::new(),
+        class: String::new(),
+        detail: String::new(),
+        age_s: 0,
+        log: None,
+        ..job
+    }
+}
+
+impl Daemon {
+    /// A caller of the control socket. `fake` stands in for another user in
+    /// tests: only a user-mode daemon without systemd honours it, and there the
+    /// socket's owner could do anything it allows.
+    pub fn caller(
+        &self,
+        uid: u32,
+        gid: u32,
+        pid: Option<i32>,
+        groups: &[u32],
+        fake: Option<u32>,
+    ) -> Caller {
+        if !self.system {
+            let fake = fake.filter(|_| self.fake_users);
+            return Caller {
+                uid: fake.unwrap_or(self.uid),
+                gid,
+                pid,
+                admin: fake.is_none_or(|u| u == 0),
+            };
+        }
+        let in_group = |g| gid == g || groups.contains(&g);
+        Caller {
+            uid,
+            gid,
+            pid,
+            admin: uid == 0 || self.admin_group.is_some_and(in_group),
+        }
+    }
+
+    /// A visitor of the TCP dashboard.
+    pub fn visitor(&self) -> Caller {
+        let admin = !self.system;
+        Caller { admin, ..NOBODY }
+    }
+
+    /// The status as `who` may see it.
+    pub fn status_for(&self, who: &Caller) -> Status {
+        let inner = self.lock();
+        let snap = &inner.snapshot;
+        let mut error = inner.error.clone();
+        let ended = match who.admin {
+            true => inner.store.recent(HISTORY),
+            false => inner.store.history(&Filter {
+                uid: Some(who.uid),
+                limit: HISTORY,
+                ..Filter::default()
+            }),
+        };
+        let mut jobs = BTreeMap::new();
+        match ended {
+            Ok(rows) => jobs.extend(rows.iter().map(|r| (r.id, self.entry(r)))),
+            Err(e) => error = Some(format!("cannot read the history: {e:#}")),
+        }
+        let mut others = Vec::new();
+        for (&id, j) in &inner.jobs {
+            if who.may(j.rec.uid) {
+                jobs.insert(id, self.entry(&j.rec));
+            } else if j.rec.state.holds() {
+                others.push(anonymous(self.entry(&j.rec)));
+            }
+        }
+        if let Some(fault) = &inner.fault {
+            error = Some(format!(
+                "cannot write the database, so nothing new is accepted or started: {fault}"
+            ));
+        }
+        others.extend(jobs.into_values());
+        let services = inner
+            .servers
+            .iter()
+            .map(|s| status::ServiceStatus {
+                name: s.cfg.name.clone(),
+                state: format!("{:?}", s.handle.state()).to_lowercase(),
+                gpus: s.cfg.gpus.clone(),
+                vram_mib: s.cfg.vram,
+                in_flight: s.handle.in_flight(),
+                waiting: s.handle.waiting(),
+                listen: s.cfg.listen.clone(),
+                detail: if who.admin {
+                    s.detail.clone()
+                } else {
+                    String::new()
+                },
+            })
+            .collect();
+        let reserved = inner
+            .jobs
+            .values()
+            .filter(|j| j.rec.state.holds())
+            .map(|j| j.rec.ask.request.cpus)
+            .chain(
+                inner
+                    .servers
+                    .iter()
+                    .filter(|s| s.active)
+                    .map(|s| s.cfg.cpus),
+            )
+            .fold(0, u32::saturating_add);
+        Status {
+            version: env!("CARGO_PKG_VERSION").into(),
+            gpus: snap.gpus.clone(),
+            ram_total_mib: snap.ram_total_mib,
+            ram_available_mib: snap.ram_available_mib,
+            cpus: snap.cpus,
+            cpus_reserved: reserved,
+            jobs: others,
+            services,
+            error,
+        }
+    }
+
+    /// Everything, for the metrics, which only count it.
+    pub fn status(&self) -> Status {
+        self.status_for(&Caller {
+            admin: true,
+            ..NOBODY
+        })
+    }
+
+    /// A job as `status` shows it, with the states of version 1.
+    fn entry(&self, r: &store::Job) -> status::Job {
+        let state = match r.state {
+            State::Queued => "queued",
+            State::Running => "running",
+            State::Stopping => "stopping",
+            State::Done => "done",
+            _ => "failed",
+        };
+        let path = !self.system && r.ask.kind == Kind::Submit;
+        status::Job {
+            id: r.id,
+            name: r.ask.name.clone(),
+            kind: r.ask.kind.as_str().into(),
+            class: format!("{:?}", r.ask.class).to_lowercase(),
+            state: state.into(),
+            gpus: r.gpus.clone(),
+            vram_mib: r.ask.request.vram_mib,
+            ram_mib: r.ask.request.ram_mib,
+            cpus: r.ask.request.cpus,
+            detail: r.detail.clone(),
+            age_s: now().saturating_sub(r.created),
+            log: path.then(|| self.log_path(r.id, r.uid).display().to_string()),
+        }
+    }
+
+    /// A page of jobs, newest first, each with its true state.
+    pub fn history(&self, who: &Caller, mut filter: Filter) -> Result<Vec<status::Past>> {
+        if !who.admin {
+            filter.uid = Some(who.uid);
+        }
+        let inner = self.lock();
+        let rows = inner.store.history(&filter)?;
+        let past = rows.iter().map(|row| {
+            // Unfinished ones are more current in memory.
+            let r = inner.jobs.get(&row.id).map_or(row, |j| &j.rec);
+            let mut job = self.entry(r);
+            job.state = format!("{:?}", r.state).to_lowercase();
+            status::Past {
+                job,
+                uid: r.uid,
+                user: r.user.clone(),
+                created: r.created,
+                started: row.started,
+                ended: row.ended,
+            }
+        });
+        Ok(past.collect())
+    }
+
+    /// A consistent copy of the database. The scheduler waits meanwhile.
+    pub fn backup(&self, who: &Caller, dest: &Path) -> Result<()> {
+        if !who.admin {
+            bail!("only an admin may do that");
+        }
+        if !dest.is_absolute() {
+            bail!("the backup needs an absolute path");
+        }
+        self.lock().store.backup(dest)
+    }
+}

@@ -48,15 +48,18 @@ pub(super) fn open_store(dir: &Path) -> Result<Store> {
 
 /// The unfinished jobs as they are now. `rebooted` says that the machine, and
 /// so every process, is new since they were recorded.
-pub(super) fn restore(store: &Store, dir: &Path, rebooted: bool) -> Result<BTreeMap<u64, Job>> {
+pub(super) fn restore(
+    store: &Store,
+    log: impl Fn(u64, u32) -> PathBuf,
+    rebooted: bool,
+) -> Result<BTreeMap<u64, Job>> {
     let jobs = store.live()?.into_iter().map(|rec| {
         let id = rec.id;
         let mut job = Job::new(rec, None);
         let rec = &mut job.rec;
         let submit = rec.ask.kind == Kind::Submit;
         // Recorded as started, but its output was never opened: it never ran.
-        let unstarted =
-            submit && rec.state == State::Running && !dir.join(format!("jobs/{id}.log")).exists();
+        let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
         if rebooted && !submit {
             rec.state = State::Failed;
@@ -117,7 +120,8 @@ impl Daemon {
                     if job.events.is_some() || away {
                         continue;
                     }
-                    if alive && !job.rec.ask.cmd.is_empty() {
+                    // A bare hold's scope, unlike a lease, may outlive its connection.
+                    if alive && (self.system || !job.rec.ask.cmd.is_empty()) {
                         // Its client died while we were away.
                         job.rec.state = State::Stopping;
                         job.stop_since = Some(Instant::now());
@@ -137,9 +141,17 @@ impl Daemon {
             if !job.spawned {
                 continue;
             }
+            let seen = usage.get(&job.unit());
             if self.alive(job, Some(usage)) {
+                let max = self.config.daemon.max_log;
+                let size = self.log_bytes(job, seen);
                 if overdue {
                     self.stop_unit(job, true);
+                } else if max > 0 && job.rec.state == State::Running && size > max << 20 {
+                    job.rec.state = State::Stopping;
+                    job.rec.detail = LOG_OVER.into();
+                    job.stop_since = Some(Instant::now());
+                    self.stop_unit(job, false);
                 }
                 continue;
             }
@@ -147,9 +159,11 @@ impl Daemon {
                 // Still `running` on disk, so queued again after the reboot.
                 continue;
             }
-            job.exit = std::fs::read_to_string(self.exit_path(job.rec.id))
-                .ok()
-                .and_then(|t| t.trim().parse().ok());
+            // The helper reports the end of a unit; otherwise the wrapper did.
+            job.exit = seen.and_then(|u| u.exit).or_else(|| {
+                let text = std::fs::read_to_string(self.exit_path(job.rec.id)).ok()?;
+                text.trim().parse().ok()
+            });
             job.spawned = false;
             job.stop_since = None;
             if job.preempted() && !job.rec.cancelled && job.rec.ask.requeue {
@@ -158,6 +172,11 @@ impl Daemon {
                 job.rec.detail = "preempted, queued again".into();
             } else {
                 job.settle();
+                if seen.is_some_and(|u| u.out_of_memory) && !job.rec.cancelled {
+                    job.rec.state = State::Failed;
+                    let limit = job.rec.limits.ram_mib;
+                    job.rec.detail = format!("out of memory (RAM limit {limit} MiB)");
+                }
             }
         }
     }

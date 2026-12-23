@@ -54,6 +54,44 @@ A request that can never fit on this machine, headroom included, is refused with
 exit code 2; sizes and counts of 0 are refused too. A job is `done` only if its
 command exited 0; otherwise `vramd status` says `failed` and why.
 
+## Multi-user (preview)
+
+**Preview: do not rely on it to keep users apart yet.** Device permissions are
+not enforced on the host, so a user can still reach any card from outside a job,
+and there are no quotas, fair share or time limits.
+
+In system mode one daemon serves every local user. It runs unprivileged as the
+`vramd` user; `vramd helper`, the only part running as root, starts each job as
+whoever submitted it. To install, as root:
+
+```sh
+install -m 755 vramd /usr/bin/vramd
+install -m 644 packaging/system/vramd.sysusers /usr/lib/sysusers.d/vramd.conf && systemd-sysusers
+install -m 644 packaging/system/*.service /etc/systemd/system/
+install -d /etc/vramd    # optional config.toml
+systemctl daemon-reload && systemctl enable --now vramd-helper vramd
+```
+
+The one switch is `vramd daemon --system` (set in `vramd.service`); without it
+nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
+(`--socket` or `VRAMD_SOCKET` picks another).
+
+- The kernel says who is asking (`SO_PEERCRED`). You see and act on your own
+  jobs only. Others' running jobs show as occupancy (cards, VRAM, RAM, CPUs,
+  state) without name, command, user or log, and acting on their id answers
+  `no such job`. The dashboard shows visitors the same.
+- Admins are root and the members of `admin_group` (in `[daemon]`, none by
+  default). Only they see everything, cancel others' jobs, use `--priority`
+  above 0 and `admin backup`. Root and system accounts cannot submit jobs.
+- A job runs with your uid and groups, your working directory and environment,
+  with only its granted cards, and in `vramd-job-N.service`. `run` and `hold`
+  move the client itself into `vramd-run-N.scope` first; a `hold` with a command
+  is limited by `[defaults]`.
+- Logs are kept in `/var/log/vramd` and read with `vramd logs`.
+- Leases and jobs outlive restarts of the daemon and the helper. While the
+  helper is down nothing starts, and `vramd status` says so.
+- `[[service]]` (LLM servers) is not supported yet in system mode.
+
 ## For agents
 
 [`skills/vramd/SKILL.md`](skills/vramd/SKILL.md) tells a coding agent when to
@@ -103,8 +141,8 @@ unix socket only your user can open.
 
 Please read before relying on it.
 
-- One machine, one user. No accounts, quotas or fair share. For a cluster or
-  several users, use Slurm.
+- One machine. No accounts, quotas or fair share; several users only in the
+  [preview](#multi-user-preview). For a cluster, use Slurm.
 - Set a server's `vram` to what it really uses (`nvidia-smi`), not the card's
   size: the driver keeps a few hundred MiB. If it cannot fit, `vramd status`
   says why.
@@ -117,6 +155,8 @@ Please read before relying on it.
   FILE` copies the database; to restore, stop vramd and put the copy in place of
   `vramd.db`, removing `vramd.db-wal` and `vramd.db-shm`. A damaged database is
   refused, never replaced by an empty one.
+- A submitted job whose log passes `max_log` (in `[daemon]`, default `1G`, `0`
+  for no limit) is stopped.
 - When the database cannot be written (full disk), new jobs are refused and
   nothing (LLM servers included) is started until it can; `vramd status` says so.
 - Coming from 1.x: finish or cancel all jobs before upgrading.
@@ -145,6 +185,8 @@ scripts/line-budget.sh
 Environment overrides: `VRAMD_CONFIG`, `VRAMD_STATE_DIR`, `VRAMD_SOCKET`,
 `VRAMD_NO_SYSTEMD=1` (plain processes: no limits, and a
 killed `run` client leaves its command running; for tests), `VRAMD_FAKE_PROBE=file.json`.
+With `VRAMD_NO_SYSTEMD`, a user-mode daemon given `VRAMD_FAKE_USERS=1` takes the
+caller's uid from an `x-vramd-uid` header (authorization tests).
 
 ## License
 

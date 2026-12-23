@@ -28,6 +28,17 @@ pub fn state_dir() -> PathBuf {
     })
 }
 
+/// Where the command line looks: the system daemon's socket, which only root
+/// can create, goes before the user's own.
+pub fn client_socket() -> PathBuf {
+    let system = PathBuf::from("/run/vramd/vramd.sock");
+    match env_path("VRAMD_SOCKET") {
+        None if system.exists() => system,
+        _ => socket(),
+    }
+}
+
+/// Where the daemon listens.
 pub fn socket() -> PathBuf {
     env_path("VRAMD_SOCKET").unwrap_or_else(|| {
         env_path("XDG_RUNTIME_DIR")
