@@ -118,7 +118,8 @@ nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
   default). Only they see everything, cancel others' jobs, use `--priority`
   above 0 and `admin backup`. Root and system accounts cannot submit jobs.
 - A job runs with your uid, the primary group you submitted with and your other
-  groups from the user database, your working directory and environment,
+  groups from the user database (all of them, even any you had dropped in the
+  submitting shell or sandbox), your working directory and environment,
   with only its granted cards, and in `vramd-job-N.service`. `run` and `hold`
   move the client itself into `vramd-run-N.scope` first; a `hold` with a command
   is limited by `[defaults]`.
@@ -249,7 +250,8 @@ nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
   default). Only they see everything, cancel others' jobs, use `--priority`
   above 0 and `admin backup`. Root and system accounts cannot submit jobs.
 - A job runs with your uid, the primary group you submitted with and your other
-  groups from the user database, your working directory and environment,
+  groups from the user database (all of them, even any you had dropped in the
+  submitting shell or sandbox), your working directory and environment,
   with only its granted cards, and in `vramd-job-N.service`. `run` and `hold`
   move the client itself into `vramd-run-N.scope` first; a `hold` with a command
   is limited by `[defaults]`.
