@@ -5,7 +5,9 @@
 //! the group is listed with `--refuse-group`.
 //!
 //! Adopting a process limits it from then on only: device files it opened before
-//! stay open. Closing that needs permissions on the device nodes themselves (M6).
+//! stay open. Unit device filters also do not reach processes outside a job
+//! (ssh, cron, `systemd-run --user`). `--enforce-devices` covers those: the
+//! `devices` verb keeps ACLs on the NVIDIA nodes, and no other file, in step.
 //!
 //! Wire format: one request per connection, one line of JSON tagged by `verb`,
 //! answered by one line of JSON ([`Reply`]). After a `log` reply, `len` raw
@@ -16,10 +18,11 @@
 //! a job's command, cwd and environment only go into a root-only file that
 //! `job-exec` reads after systemd has changed uid.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{fchown, DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{fchown, DirBuilderExt, FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,6 +44,13 @@ const USER: &str = "vramd";
 const MIN_UID: u32 = 1000;
 const MAX_LOG_CHUNK: u32 = 1 << 20;
 const TASKS_MAX: u64 = 16384;
+/// NVIDIA nodes that every card needs.
+const SHARED_NODES: [&str; 4] = [
+    "nvidiactl",
+    "nvidia-uvm",
+    "nvidia-uvm-tools",
+    "nvidia-modeset",
+];
 
 /// What a unit may use. Zero cpus or RAM means no limit, as in [`Limits`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +113,9 @@ pub enum Request {
         #[serde(default)]
         drop_log: Option<u32>,
     },
+    /// Who may open which card (by UUID): the complete state, so repeating it
+    /// repairs anything. Unnamed cards close; ignored unless enforcing.
+    Devices { cards: BTreeMap<String, Vec<u32>> },
     /// Every vramd unit systemd knows.
     Show {},
     /// Part of a job's log; without `offset`, its tail.
@@ -147,6 +160,9 @@ pub struct Reply {
     pub offset: u64,
     #[serde(default)]
     pub len: u64,
+    /// `devices`: whether the nodes were changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enforced: bool,
 }
 
 /// Fixed by root (unit file or command line), never by a request.
@@ -158,6 +174,8 @@ pub struct Settings {
     pub gpu_proc: PathBuf,
     /// `/dev`
     pub dev: PathBuf,
+    /// Enforce device access, always admitting these users.
+    pub enforce: Option<Vec<String>>,
 }
 
 struct Helper {
@@ -166,6 +184,10 @@ struct Helper {
     allowed_uid: u32,
     /// Members of these groups get no jobs.
     refused_gids: Vec<u32>,
+    /// Uids that may always open every card; `None` leaves the nodes alone.
+    keep: Option<BTreeSet<u32>>,
+    /// One `devices` change at a time.
+    nodes: std::sync::Mutex<()>,
     /// Scopes that may hold some other process than the one asked for.
     tainted: std::sync::Mutex<HashSet<u64>>,
 }
@@ -180,6 +202,17 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
             .with_context(|| format!("no group {name}"))?;
         refused_gids.push(line.split(':').nth(2).context("no gid")?.parse()?);
     }
+    let keep = match &set.enforce {
+        None => None,
+        Some(names) => {
+            // The daemon needs the cards for `nvidia-smi`.
+            let mut uids = BTreeSet::from([allowed_uid]);
+            for name in names {
+                uids.insert(passwd(name).await?.0);
+            }
+            Some(uids)
+        }
+    };
     let socket = set.run_dir.join("sock");
     match std::fs::DirBuilder::new()
         .mode(0o700)
@@ -197,8 +230,17 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
         exe: std::env::current_exe()?,
         allowed_uid,
         refused_gids,
+        keep,
+        nodes: Default::default(),
         tainted: Default::default(),
     });
+    // Close what a boot left open, or closed to `keep` too, before the daemon
+    // speaks. Closed nodes with an ACL keep their grants: jobs may be running.
+    if let Some(keep) = &helper.keep {
+        if let Err(e) = helper.set_access(keep, &BTreeMap::new(), true) {
+            eprintln!("vramd helper: devices: {e:#}");
+        }
+    }
     eprintln!("vramd helper: {} for uid {allowed_uid}", socket.display());
     serve(helper, listener).await
 }
@@ -357,6 +399,19 @@ impl Helper {
                 check_id(id)?;
                 self.reap(id, kind, drop_log).await?;
             }
+            Request::Devices { cards } => {
+                let uids = cards.values().flatten();
+                if cards.len() > MAX_CARDS as usize || uids.clone().count() > 1024 {
+                    bail!("too many cards or users");
+                }
+                if let Some(uid) = uids.copied().find(|u| !ordinary(*u)) {
+                    bail!("uid {uid} is not an ordinary user");
+                }
+                if let Some(keep) = &self.keep {
+                    self.set_access(keep, &cards, false)?;
+                    reply.enforced = true;
+                }
+            }
             Request::Show {} => {
                 let text = systemctl(&[
                     "show",
@@ -513,6 +568,47 @@ impl Helper {
         matches!(kind, UnitKind::Run) && self.tainted.lock().unwrap().contains(&id)
     }
 
+    /// `keep` may open every NVIDIA node, and each uid in `wanted` its cards
+    /// and the shared nodes. `keep_grants` leaves closed nodes with an ACL alone.
+    fn set_access(
+        &self,
+        keep: &BTreeSet<u32>,
+        wanted: &BTreeMap<String, Vec<u32>>,
+        keep_grants: bool,
+    ) -> Result<()> {
+        let _one = self.nodes.lock().unwrap();
+        // Without the driver's list no card can be named, so all of them close.
+        let found = cards(&self.set.gpu_proc);
+        let known = found.as_deref().unwrap_or_default();
+        let of = |minor: u32| {
+            let uuid = &known.iter().find(|c| c.1 == minor)?.0;
+            wanted.get(uuid)
+        };
+        let mut shared = keep.clone();
+        shared.extend(known.iter().filter_map(|c| of(c.1)).flatten());
+        let mut failed = None;
+        // One bad node must not keep the others from being revoked.
+        for (name, minor) in nvidia_nodes(&self.set.dev)? {
+            let uids = match minor {
+                Some(m) => keep
+                    .iter()
+                    .chain(of(m).into_iter().flatten())
+                    .copied()
+                    .collect(),
+                None => shared.clone(),
+            };
+            let node = self.set.dev.join(name);
+            if let Err(e) = restrict(&node, &uids, keep_grants) {
+                failed.get_or_insert(e);
+            }
+        }
+        match failed {
+            Some(e) => Err(e),
+            None if wanted.is_empty() => Ok(()),
+            None => found.map(drop),
+        }
+    }
+
     /// Device nodes a unit with these cards may open. None on a machine without
     /// NVIDIA devices; the policy stays closed there too.
     fn devices(&self, gpus: &[String]) -> Result<Vec<String>> {
@@ -520,16 +616,11 @@ impl Helper {
         if gpus.is_empty() || !dev.join("nvidiactl").exists() {
             return Ok(Vec::new());
         }
-        let mut nodes: Vec<PathBuf> = [
-            "nvidiactl",
-            "nvidia-uvm",
-            "nvidia-uvm-tools",
-            "nvidia-modeset",
-        ]
-        .iter()
-        .map(|n| dev.join(n))
-        .filter(|p| p.exists())
-        .collect();
+        let mut nodes: Vec<PathBuf> = SHARED_NODES
+            .iter()
+            .map(|n| dev.join(n))
+            .filter(|p| p.exists())
+            .collect();
         let cards = cards(&self.set.gpu_proc)?;
         for uuid in gpus {
             let (_, minor, bus) = cards
@@ -574,6 +665,70 @@ fn cards(proc: &Path) -> Result<Vec<(String, u32, String)>> {
         }
     }
     Ok(out)
+}
+
+/// The NVIDIA nodes under `dev`, with the card's minor for a per-card one.
+pub(crate) fn nvidia_nodes(dev: &Path) -> Result<Vec<(String, Option<u32>)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dev).with_context(|| dev.display().to_string())? {
+        let Ok(name) = entry?.file_name().into_string() else {
+            continue;
+        };
+        let minor = name.strip_prefix("nvidia").and_then(|n| n.parse().ok());
+        if minor.is_some() || SHARED_NODES.contains(&name.as_str()) {
+            out.push((name, minor));
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Set a node's ACL to: root and `uids` read and write, nobody else. Its mode
+/// then reads 0660 (the group bits show the mask), which `nvidia-modprobe`
+/// leaves alone if the driver is configured for 0660 root:root.
+fn restrict(node: &Path, uids: &BTreeSet<u32>, keep_grants: bool) -> Result<()> {
+    let meta = std::fs::symlink_metadata(node).with_context(|| node.display().to_string())?;
+    if !meta.file_type().is_char_device() {
+        bail!("{} is not a device node", node.display());
+    }
+    // The kernel's format: version 2, then (tag, permissions, id) in tag order.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    let mut entry = |tag: u16, perm: u16, id: u32| {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        acl.extend(id.to_le_bytes());
+    };
+    entry(0x01, 6, u32::MAX); // owner
+    for uid in uids {
+        entry(0x02, 6, *uid);
+    }
+    entry(0x04, 0, u32::MAX); // owning group
+    entry(0x10, 6, u32::MAX); // mask
+    entry(0x20, 0, u32::MAX); // others
+    let path = std::ffi::CString::new(node.as_os_str().as_bytes())?;
+    let name = c"system.posix_acl_access";
+    // SAFETY: two NUL-terminated strings; a size of 0 writes nothing.
+    let has_acl =
+        unsafe { libc::lgetxattr(path.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0) } > 0;
+    if keep_grants && has_acl && meta.permissions().mode() & 0o007 == 0 {
+        return Ok(());
+    }
+    // SAFETY: two NUL-terminated strings and a buffer of the given length, all
+    // alive during the call. `l`: a link put in the node's place is not followed.
+    let done = unsafe {
+        libc::lsetxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            acl.as_ptr().cast(),
+            acl.len(),
+            0,
+        )
+    };
+    if done != 0 {
+        let error = std::io::Error::last_os_error();
+        return Err(error).with_context(|| format!("set the ACL of {}", node.display()));
+    }
+    Ok(())
 }
 
 fn check_id(id: u64) -> Result<()> {
@@ -911,10 +1066,13 @@ mod tests {
                     log_dir: dir.path().into(),
                     gpu_proc: dir.path().into(),
                     dev: dir.path().into(),
+                    enforce: None,
                 },
                 exe: PathBuf::new(),
                 allowed_uid,
                 refused_gids: Vec::new(),
+                keep: None,
+                nodes: Default::default(),
                 tainted: Default::default(),
             });
             tokio::spawn(serve(helper, UnixListener::bind(&socket).unwrap()));

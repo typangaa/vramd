@@ -14,6 +14,12 @@ ExecStart=/usr/bin/vramd helper
 # start jobs as them. To start no job for such users, use this line instead
 # (every group named must exist):
 # ExecStart=/usr/bin/vramd helper --refuse-group docker --refuse-group lxd --refuse-group disk --refuse-group sudo
+# Device enforcement (off by default): only lease holders may open the NVIDIA
+# nodes, so ssh, cron and `systemd-run --user` cannot bypass the queue. First set
+# up vramd-modprobe.conf, then add to ExecStart, naming every user who must keep
+# access (desktop users, the login screen's gdm, nvidia-persistenced):
+# ExecStart=/usr/bin/vramd helper --enforce-devices --always gdm --always alice
+# Turning it off again leaves the ACLs in place until a reboot.
 Restart=on-failure
 RuntimeDirectory=vramd-helper
 RuntimeDirectoryMode=0750

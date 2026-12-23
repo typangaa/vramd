@@ -8,7 +8,7 @@ use vramd::config::{parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::proto::{Ask, Kind};
 use vramd::status::{Past, Status};
-use vramd::{api, client, daemon::Daemon, helper, job_exec, paths};
+use vramd::{api, client, daemon::Daemon, doctor, helper, job_exec, paths};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -89,6 +89,13 @@ enum Cmd {
         #[arg(long)]
         config: Option<PathBuf>,
     },
+    /// Explain what is unsafe or broken in this setup (changes nothing).
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long, default_value = "/dev", hide = true)]
+        dev: PathBuf,
+    },
     /// The root part of system mode (run by vramd-helper.service).
     #[command(hide = true)]
     Helper {
@@ -99,6 +106,12 @@ enum Cmd {
         /// Start no job for members of this group (repeatable).
         #[arg(long, value_name = "NAME")]
         refuse_group: Vec<String>,
+        /// Let only lease holders open the NVIDIA device nodes.
+        #[arg(long)]
+        enforce_devices: bool,
+        /// A user who may always open them, e.g. a desktop user (repeatable).
+        #[arg(long, value_name = "USER", requires = "enforce_devices")]
+        always: Vec<String>,
     },
     /// First process of a job; reads it from stdin.
     #[command(hide = true)]
@@ -363,16 +376,20 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let c = Config::load(&path)?;
             println!("{}: ok, {} service(s)", path.display(), c.services.len());
         }
+        Cmd::Doctor { config, dev } => return doctor::run(config, &dev).await,
         Cmd::Helper {
             gpu_proc,
             dev,
             refuse_group,
+            enforce_devices,
+            always,
         } => {
             let settings = helper::Settings {
                 run_dir: helper::RUN_DIR.into(),
                 log_dir: helper::LOG_DIR.into(),
                 gpu_proc,
                 dev,
+                enforce: enforce_devices.then_some(always),
             };
             helper::run(settings, &refuse_group).await?;
         }

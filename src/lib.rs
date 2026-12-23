@@ -2,6 +2,7 @@ pub mod api;
 pub mod client;
 pub mod config;
 pub mod daemon;
+pub mod doctor;
 pub mod gate;
 pub mod helper;
 pub mod job_exec;

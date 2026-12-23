@@ -12,6 +12,10 @@
   `vramd admin backup FILE`.
 - `[daemon] history_days` (default 30, 0 for ever): older jobs and their logs
   are deleted.
+- `vramd doctor`: read-only checks of an installation.
+- Root helper: optional host-wide device enforcement (`--enforce-devices`,
+  `--always USER`, off by default) through ACLs on the NVIDIA device nodes. The
+  daemon does not call it yet.
 
 ### Changed
 
