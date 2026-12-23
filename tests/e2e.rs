@@ -1934,3 +1934,40 @@ fn web_log_pieces_end_on_a_character_boundary() {
         (Some(65538), Some(true))
     );
 }
+
+/// The resident server is up, and card 1 is the only other card with room.
+fn resident(config: impl Fn(String) -> String) -> (Daemon, String) {
+    let (backend, listen) = (backend(), free_port());
+    let d = Daemon::start(&config(with_server(&backend, &listen)));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    (d, listen)
+}
+
+#[test]
+fn a_held_job_does_not_keep_the_server_down() {
+    let (d, _) = resident(|c| c);
+    let long = d.submit(&["--no-gpu"], "sleep 60");
+    let after = format!("ok:{long}");
+    let held = d.submit(&["--gpu", "0", "--vram", "1G", "--after", &after], "true");
+    let render = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    d.job_state(render, "done");
+    d.until("llm back", |s| {
+        s["services"][0]["state"] == "running" && job(s, held)["state"] == "queued"
+    });
+}
+
+#[test]
+fn a_server_that_yielded_to_a_job_then_held_still_serves() {
+    let (d, listen) = resident(|c| c.replace("cp down.json", "sleep 2; cp down.json"));
+    let both = d.submit(&["--gpu", "0,1", "--vram", "8G"], "true");
+    d.until("stopping", |s| s["services"][0]["state"] == "stopping");
+    // The other card is drained before the job could start.
+    assert_eq!(d.output(&["drain", "1"]).0, 0);
+    d.until("stopped", |s| s["services"][0]["state"] != "stopping");
+    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert_eq!(job(&d.status().unwrap(), both)["state"], "queued");
+}

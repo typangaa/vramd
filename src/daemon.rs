@@ -80,6 +80,8 @@ struct Inner {
     charged: BTreeMap<u32, (f64, f64)>,
     charged_at: Option<Instant>,
     deps_dirty: bool,
+    /// Waiting jobs the last pass held back: no server waits for them.
+    refused: BTreeSet<u64>,
     drained: BTreeSet<String>,
 }
 
@@ -201,6 +203,7 @@ impl Daemon {
             charged: BTreeMap::new(),
             charged_at: None,
             deps_dirty: true,
+            refused: BTreeSet::new(),
             drained,
         };
         inner.sync();
@@ -546,7 +549,8 @@ impl Daemon {
                 continue;
             }
             let owes = s.yielded_to.and_then(|id| inner.jobs.get(&id));
-            if owes.is_some_and(|j| j.rec.state == State::Queued) {
+            let held = |j: &Job| inner.refused.contains(&j.rec.id);
+            if owes.is_some_and(|j| j.rec.state == State::Queued && !held(j)) {
                 continue;
             }
             // A resident server comes back once no job is waiting for its cards,
@@ -558,8 +562,7 @@ impl Daemon {
                     GpuSelect::Pinned(ids) => ids.iter().any(|g| s.cfg.gpus.contains(g)),
                 };
                 let detail = j.rec.detail.as_str();
-                (wants_card || matches!(detail, "waiting for RAM" | "waiting for CPUs"))
-                    && !detail.starts_with("never fits")
+                (wants_card || matches!(detail, "waiting for RAM" | "waiting for CPUs")) && !held(j)
             });
             if s.handle.waiting() > 0 || (s.cfg.resident && !job_waiting) {
                 waiters.push(Waiter {
@@ -658,6 +661,7 @@ impl Daemon {
             }
         }
 
+        inner.refused = decision.refused;
         for (id, mut reason) in decision.blocked {
             // A card never read is not proof that it is missing.
             if snap_failed && reason.contains("cards of that size") {

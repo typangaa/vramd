@@ -126,6 +126,9 @@ pub struct Decision {
     pub preempt: Vec<(u64, u64)>,
     /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
+    /// The blocked waiters that could not start even on an idle machine: they
+    /// claim nothing of it.
+    pub refused: BTreeSet<u64>,
     /// Latest expected start of the waiters that hold a reservation.
     pub starts_in: Vec<(u64, u64)>,
 }
@@ -214,6 +217,7 @@ pub fn schedule_elastic(
             .or_else(|| drained(host, room, &w.req))
             .or_else(|| over_limit(w, &plan.held, &mut claiming));
         if let Some(reason) = refused {
+            out.refused.insert(w.id);
             out.blocked.push((w.id, reason));
             continue;
         }
