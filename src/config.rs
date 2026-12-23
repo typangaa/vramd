@@ -693,8 +693,15 @@ mod tests {
 
     #[test]
     fn example_config_parses() {
-        let c = Config::parse(include_str!("../examples/vramd.toml")).unwrap();
-        assert_eq!(c.services.len(), 1);
+        let text = include_str!("../examples/vramd.toml");
+        assert_eq!(Config::parse(text).unwrap().services.len(), 1);
+        // Also with every optional setting, written `#key`, turned on.
+        let on = text.lines().map(|l| match l.strip_prefix('#') {
+            Some(rest) if !rest.starts_with(' ') => rest,
+            _ => l,
+        });
+        let c = Config::parse(&on.collect::<Vec<_>>().join("\n")).unwrap();
+        assert!(c.services[0].resize.is_some() && c.services[0].auth.is_some());
     }
 
     #[test]

@@ -8,7 +8,7 @@
 # Members of this group are admins besides root: they see all jobs, cancel
 # others' jobs, use --priority and `vramd admin backup`.
 # admin_group = "vramd-admin"
-# dashboard = "127.0.0.1:8787"   # read-only; "" disables
+# dashboard = "127.0.0.1:8787"   # web interface and /metrics; "" disables
 # grace_s = 30
 # history_days = 30              # ended jobs and logs older than this go; 0 keeps them
 
