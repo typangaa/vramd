@@ -62,7 +62,7 @@ fn crash_child() {
     };
     let mut store = Store::open(Path::new(&path)).unwrap();
     ack("open".into());
-    for n in 0.. {
+    for n in 0..u32::MAX {
         let name = format!("{}-{n}", std::process::id());
         let tasks = if n % 5 == 0 { ARRAY } else { 1 };
         let ids = store.insert(&new_job(&name, tasks)).unwrap();
