@@ -15,11 +15,13 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::policy::After;
 use crate::proto::Ask;
 use crate::runner::Limits;
 
 /// One entry per schema version; only ever append.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
 CREATE TABLE spec(id INTEGER PRIMARY KEY, cmd TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL);
 CREATE TABLE job(
   id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
@@ -54,7 +56,9 @@ CREATE TABLE dep(
 CREATE INDEX dep_job ON dep(job_id);
 CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
   since INTEGER NOT NULL);
-"];
+",
+    "CREATE INDEX job_array ON job(array_id);",
+];
 
 const DAY: u64 = 86_400;
 /// Rows removed by one `prune` call.
@@ -95,13 +99,6 @@ impl State {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DepKind {
-    Ok,
-    Any,
-}
-
 /// A process, told apart from a later one with the same pid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -139,7 +136,7 @@ pub struct NewJob {
     pub time_limit_s: Option<u64>,
     /// Task indices and how many may run at once.
     pub array: Option<(Vec<u32>, u32)>,
-    pub after: Vec<(u64, DepKind)>,
+    pub after: Vec<(After, u64)>,
     pub created: u64,
 }
 
@@ -219,7 +216,7 @@ pub struct DayUsage {
 }
 
 /// A run: uid, start, end, cards and charge rate.
-pub type RunRow = (u32, u64, Option<u64>, u32, f64);
+type RunRow = (u32, u64, Option<u64>, u32, f64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
@@ -328,10 +325,12 @@ impl Store {
             if index.is_some() && ids.is_empty() {
                 tx.execute("UPDATE job SET array_id = id WHERE id = ?1", [id])?;
             }
-            for (on, kind) in &new.after {
-                // Only older jobs can be named, so there are no cycles.
+            for (kind, on) in &new.after {
+                // Only older jobs can be named, so there are no cycles. An
+                // array is every one of its tasks.
                 let n = tx.execute(
-                    "INSERT INTO dep SELECT ?1, id, ?3 FROM job WHERE id = ?2 AND spec_id != ?4",
+                    "INSERT INTO dep SELECT ?1, id, ?3 FROM job \
+                     WHERE (id = ?2 OR array_id = ?2) AND spec_id != ?4",
                     params![id, on, word(kind)?, spec],
                 )?;
                 if n == 0 {
@@ -481,14 +480,14 @@ impl Store {
     }
 
     /// The jobs `id` waits for.
-    pub fn deps(&self, id: u64) -> Result<Vec<(u64, DepKind)>> {
+    pub fn deps(&self, id: u64) -> Result<Vec<(After, u64)>> {
         let mut stmt = self
             .conn
             .prepare_cached("SELECT on_id, kind FROM dep WHERE job_id = ?1 ORDER BY on_id")?;
         let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| {
             let (on, kind) = r?;
-            Ok((on, parse(&kind)?))
+            Ok((parse(&kind)?, on))
         })
         .collect()
     }
@@ -521,7 +520,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Runs still open or ended after `since`.
     pub fn runs(&self, since: u64) -> Result<Vec<RunRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT job.uid, run.started, run.ended, run.cards, run.cost_rate FROM run \
@@ -757,6 +755,8 @@ fn read_job(r: &Row) -> Result<Job> {
             preemptible: wanted.preemptible,
             requeue: wanted.requeue,
             time_s: r.get("time_limit_s")?,
+            after: Vec::new(),
+            array: None,
             cmd: serde_json::from_str(&text("cmd")?)?,
             cwd: text("cwd")?,
             env: serde_json::from_str(&text("env")?)?,
@@ -810,6 +810,8 @@ mod tests {
                 preemptible: true,
                 requeue: true,
                 time_s: Some(60),
+                after: Vec::new(),
+                array: None,
                 cmd: vec!["python".into(), "x.py".into()],
                 cwd: "/home/alice".into(),
                 env: vec![("TOKEN".into(), "secret".into())],
@@ -906,6 +908,22 @@ mod tests {
     }
 
     #[test]
+    fn a_version_1_database_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vramd.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        drop(conn);
+        drop(Store::open(&path).unwrap());
+        let conn = Connection::open(&path).unwrap();
+        let v: usize = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, MIGRATIONS.len());
+    }
+
+    #[test]
     fn arrays_dependencies_and_paging() {
         let (_dir, mut s) = fresh();
         let mut array = new_job("arr");
@@ -914,13 +932,14 @@ mod tests {
         let task = s.job(ids[2]).unwrap().unwrap().array.unwrap();
         assert_eq!((task.id, task.index, task.limit), (ids[0], 5, 2));
         let mut next = new_job("next");
-        next.after = vec![(ids[0], DepKind::Ok)];
+        next.after = vec![(After::Ok, ids[0])];
         let next_id = s.insert(&next).unwrap()[0];
-        assert_eq!(s.deps(next_id).unwrap(), [(ids[0], DepKind::Ok)]);
+        let tasks: Vec<_> = ids.iter().map(|&id| (After::Ok, id)).collect();
+        assert_eq!(s.deps(next_id).unwrap(), tasks);
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, None);
         s.set_eligible(next_id, 50).unwrap();
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, Some(50));
-        next.after = vec![(999, DepKind::Any)];
+        next.after = vec![(After::Any, 999)];
         assert!(s.insert(&next).is_err());
         assert_eq!(s.live().unwrap().len(), 4);
 
@@ -957,7 +976,7 @@ mod tests {
         let id = s.insert(&new_job("a")).unwrap()[0];
         let needed = s.insert(&new_job("needed")).unwrap()[0];
         let mut waiting = new_job("waiting");
-        waiting.after = vec![(needed, DepKind::Ok)];
+        waiting.after = vec![(After::Ok, needed)];
         s.insert(&waiting).unwrap();
         for job in [id, needed] {
             s.transition(job, &to(State::Running, 20)).unwrap();

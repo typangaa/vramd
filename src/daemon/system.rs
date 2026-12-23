@@ -29,11 +29,16 @@ pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
 
 pub(super) fn grant_env(rec: &store::Job) -> Vec<(String, String)> {
     let list: Vec<String> = rec.gpus.iter().map(u32::to_string).collect();
-    vec![
+    let mut env = vec![
         ("VRAMD_JOB_ID".into(), rec.id.to_string()),
         ("VRAMD_GPUS".into(), list.join(",")),
         ("CUDA_VISIBLE_DEVICES".into(), rec.gpu_uuids.join(",")),
-    ]
+    ];
+    if let Some(a) = rec.array {
+        env.push(("VRAMD_ARRAY_ID".into(), a.id.to_string()));
+        env.push(("VRAMD_ARRAY_INDEX".into(), a.index.to_string()));
+    }
+    env
 }
 
 impl Daemon {

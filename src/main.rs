@@ -3,9 +3,11 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::Value;
 
-use vramd::config::{parse_duration, parse_mib, Config};
+use vramd::config::{parse_array, parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
+use vramd::policy;
 use vramd::proto::{Ask, Kind};
 use vramd::status::{Past, Status, Why};
 use vramd::store::DayUsage;
@@ -46,6 +48,12 @@ enum Cmd {
         /// Queue it again if it is preempted.
         #[arg(long)]
         requeue: bool,
+        /// Wait for jobs: ok:ID (it succeeded) or any:ID (it ended), comma-separated.
+        #[arg(long)]
+        after: Option<String>,
+        /// Run N tasks (0 to N-1) or A-B, with %L to run L at once; see VRAMD_ARRAY_INDEX.
+        #[arg(long)]
+        array: Option<String>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -83,21 +91,21 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Why a job waits, or how it ended.
-    Why {
-        id: u64,
-        #[arg(long)]
-        json: bool,
+    /// Give a card no new work (nothing running is stopped); without CARD, list them.
+    Drain {
+        /// Index or UUID.
+        gpu: Option<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
     },
+    /// Let a drained card take work again.
+    Undrain { gpu: String },
+    /// Why a job waits, or how it ended.
+    Why { id: u64 },
     /// What users reserved: GPU-hours and CPU-hours (admins see everyone).
     Usage {
         #[arg(long, default_value_t = 30)]
         days: u64,
-        /// Only this user.
-        #[arg(long)]
-        user: Option<String>,
-        #[arg(long)]
-        json: bool,
     },
     /// Manage the daemon's database.
     #[command(subcommand)]
@@ -175,12 +183,9 @@ struct JobArgs {
     ram: Option<String>,
     #[arg(long, default_value = "batch")]
     class: ClassArg,
-    /// Higher goes first within a class.
+    /// Higher goes first within a class; below 0 goes after the others.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i32,
-    /// Go after others of the same priority, by N.
-    #[arg(long, conflicts_with = "priority", value_parser = clap::value_parser!(i32).range(0..))]
-    nice: Option<i32>,
     /// Longest it may run, e.g. 2h; stopped with its grace after that.
     #[arg(long, value_parser = parse_duration)]
     time: Option<u64>,
@@ -214,7 +219,7 @@ impl JobArgs {
                 ClassArg::Interactive => Class::Interactive,
                 ClassArg::Batch => Class::Batch,
             },
-            priority: self.nice.map_or(self.priority, |n| -n),
+            priority: self.priority,
             request: Request {
                 exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
                 gpus,
@@ -225,6 +230,8 @@ impl JobArgs {
             preemptible: self.preemptible || requeue,
             requeue,
             time_s: self.time,
+            after: Vec::new(),
+            array: None,
             cmd,
             cwd: String::new(),
             env: Vec::new(),
@@ -296,8 +303,18 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Run { job, cmd } => {
             return client::lease(&socket, job.ask(Kind::Run, cmd, false)?).await;
         }
-        Cmd::Submit { job, requeue, cmd } => {
+        Cmd::Submit {
+            job,
+            requeue,
+            after,
+            array,
+            cmd,
+        } => {
             let mut ask = job.ask(Kind::Submit, cmd, requeue)?;
+            ask.after = after
+                .map_or(Ok(Vec::new()), |a| policy::parse_after(&a))
+                .map_err(anyhow::Error::msg)?;
+            ask.array = array.as_deref().map(parse_array).transpose()?;
             ask.cwd = std::env::current_dir()?.display().to_string();
             ask.env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
@@ -336,6 +353,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 preemptible: false,
                 requeue: false,
                 time_s: time,
+                after: Vec::new(),
+                array: None,
                 cmd,
                 cwd: String::new(),
                 env: Vec::new(),
@@ -378,47 +397,43 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Why { id, json } => {
+        Cmd::Drain { gpu: None, .. } => {
+            let list: Value = client::json(&socket, "GET", "/v1/drains", Vec::new()).await?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Cmd::Drain {
+            gpu: Some(gpu),
+            reason,
+        } => {
+            let body = serde_json::to_vec(&[gpu, reason])?;
+            client::call(&socket, "POST", "/v1/drains", body).await?;
+        }
+        Cmd::Undrain { gpu } => {
+            client::call(&socket, "DELETE", &format!("/v1/drains/{gpu}"), Vec::new()).await?;
+        }
+        Cmd::Why { id } => {
             let path = format!("/v1/jobs/{id}/why");
             let w: Why = client::json(&socket, "GET", &path, Vec::new()).await?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&w)?);
-                return Ok(0);
-            }
             println!("job {id}: {}, {}", w.state, w.detail);
             if let Some(s) = w.score {
                 println!(
-                    "score {:.2}: fair share {:.2} (you used {:.0}% of what is used, share {:.0}%), age {:.2}",
-                    s.total, s.fair, s.usage * 100.0, s.share * 100.0, s.age
+                    "score {:.2} (fair share {:.2}, waiting {:.2})",
+                    s.total, s.fair, s.age
                 );
             }
-            if let Some(t) = w.starts_in_s {
-                println!("expected to start in {t} s");
-            }
-            if let Some(t) = w.time_limit_s {
-                println!("time limit {t} s");
-            }
-            if w.card_hours.1 > 0.0 {
-                println!("card-hours {:.1} of {}", w.card_hours.0, w.card_hours.1);
-            }
         }
-        Cmd::Usage { days, user, json } => {
+        Cmd::Usage { days } => {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
             let since = now.as_secs().saturating_sub(days.saturating_mul(86_400));
             let path = format!("/v1/usage?since={since}");
-            let mut rows: Vec<DayUsage> = client::json(&socket, "GET", &path, Vec::new()).await?;
-            rows.retain(|r| user.as_ref().is_none_or(|u| *u == r.user));
-            if json {
-                println!("{}", serde_json::to_string_pretty(&rows)?);
-                return Ok(0);
-            }
+            let rows: Vec<DayUsage> = client::json(&socket, "GET", &path, Vec::new()).await?;
             let mut sums = std::collections::BTreeMap::<&str, (u64, u64)>::new();
             for r in &rows {
                 let sum = sums.entry(&r.user).or_default();
                 *sum = (sum.0 + r.gpu_s, sum.1 + r.cpu_s);
             }
+            let hours = |s: u64| s as f64 / 3600.0;
             for (user, (gpu, cpu)) in sums {
-                let hours = |s: u64| s as f64 / 3600.0;
                 println!(
                     "{user:<16} {:>9.1} GPU-h {:>9.1} CPU-h",
                     hours(gpu),

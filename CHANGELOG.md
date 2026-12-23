@@ -18,12 +18,16 @@
   daemon does not call it yet.
 
 - Per-user limits: `[limits]` with group and user overrides (cards, CPUs, RAM,
-  running and queued jobs, time limits, card-hours). `--time` and `--nice` for
+  running and queued jobs, time limits, card-hours). `--time` for
   `run`, `submit` and (`--time`) `hold`; a job past its limit is stopped and ends
   as `timeout`. At most 1000 unfinished jobs per user.
 - Fair share: waiting jobs of users who used less recently go first.
   `vramd why ID` and `vramd usage` (`GET /v1/jobs/{id}/why`, `GET /v1/usage`),
   both limited to your own jobs unless you are an admin.
+- `vramd submit --after ok:ID,any:ID` and `--array A-B%LIMIT` (tasks get
+  `VRAMD_ARRAY_INDEX`/`VRAMD_ARRAY_ID`); jobs that can never start fail with
+  `never runs`. `vramd drain CARD`, `vramd undrain CARD` (admin): a drained card
+  gets no new work, also after a restart.
 
 ### Changed
 

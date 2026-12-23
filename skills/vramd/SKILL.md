@@ -35,6 +35,8 @@ queued and running (`detail` says why a job waits or how it ended).
   hard limits: going over `--ram` gets the job killed.
 - `--gpus 2` for two cards, `--no-gpu` for CPU-only work, `--gpu 1` only if it
   must be that card.
+- `--after ok:ID` (submit) waits for a job of yours; `--array 0-9%2` runs tasks
+  (`$VRAMD_ARRAY_INDEX`) two at a time.
 - `--time 2h` sets a time limit; the job is stopped when it ends (state
   `timeout`). A user's limits may refuse a request: read the message.
 - `--requeue` (submit) for work that can restart from a checkpoint.

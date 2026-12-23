@@ -1460,3 +1460,88 @@ fn why_and_usage_are_for_your_own_jobs() {
         assert!(rows(uid).contains("\"uid\":2001"), "{}", rows(uid));
     }
 }
+
+#[test]
+fn dependencies_and_arrays_hold_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    let array = d.submit(
+        &["--no-gpu", "--array", "0-3%2"],
+        "echo i=$VRAMD_ARRAY_INDEX; sleep 2",
+    );
+    assert_eq!(array, 1);
+    let last = d.submit(&["--no-gpu", "--after", "ok:1"], "true");
+    d.job_state(1, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let s = d.status().unwrap();
+        let state = |i| job(&s, i)["state"].clone();
+        assert!(
+            (1..=4).filter(|&i| state(i) == "running").count() <= 2,
+            "{s}"
+        );
+        if (1..=4).all(|i| state(i) == "done") {
+            break;
+        }
+        // It waits for every task, not just the first.
+        assert_eq!(state(last), "queued", "{s}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{s}");
+        pause(100);
+    }
+    d.job_state(last, "done");
+    assert_eq!(d.output(&["logs", "4"]).1, "i=3\n");
+    let failed = d.submit(&["--no-gpu"], "exit 1");
+    let never = d.submit(&["--no-gpu", "--after", &format!("ok:{failed}")], "true");
+    let s = d.job_state(never, "failed");
+    assert!(
+        job(&s, never)["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("never runs"),
+        "{s}"
+    );
+    let any = d.submit(&["--no-gpu", "--after", &format!("any:{failed}")], "true");
+    d.job_state(any, "done");
+    // Nobody waits for, or sees, another user's job.
+    let body = ask(r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}"#);
+    let body = body.replace(r#""kind""#, r#""after":[["ok",1]],"kind""#);
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &body).contains("no such job"));
+    assert!(d.output(&["submit", "--array", "5-2", "--", "true"]).0 != 0);
+}
+
+#[test]
+fn a_drained_card_gets_no_new_work_and_stays_drained_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    probed(&d);
+    let running = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(running, "running");
+    assert_eq!(d.output(&["drain", "0", "--reason", "fan"]).0, 0);
+    let waiting = d.submit(&["--gpu", "0"], "true");
+    d.restart("-KILL");
+    assert!(d.output(&["drain"]).1.contains("GPU-0") && d.output(&["drain"]).1.contains("fan"));
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, running)["state"], "running", "{s}");
+    assert_eq!(job(&s, waiting)["state"], "queued", "{s}");
+    assert!(
+        job(&s, waiting)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("drained"),
+        "{s}"
+    );
+    let other = d.submit(&["--gpu", "1"], "true");
+    d.job_state(other, "done");
+    for (method, path, body) in [
+        ("POST", "/v1/drains", r#"["1","x"]"#),
+        ("DELETE", "/v1/drains/GPU-0", ""),
+    ] {
+        let answer = request(&d, BOB, method, path, body);
+        assert!(answer.contains("only an admin"), "{answer}");
+    }
+    assert_eq!(d.output(&["cancel", &running.to_string()]).0, 0);
+    pause(1000);
+    assert_eq!(job(&d.status().unwrap(), waiting)["state"], "queued");
+    assert_eq!(d.output(&["undrain", "GPU-0"]).0, 0);
+    d.job_state(waiting, "done");
+}

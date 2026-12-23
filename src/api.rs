@@ -199,11 +199,15 @@ async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Respon
     }
 }
 
-async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
-    match d.why(&who, id) {
-        Ok(why) => Json(why).into_response(),
+fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
         Err(e) => refuse(e),
     }
+}
+
+async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    reply(d.why(&who, id))
 }
 
 #[derive(serde::Deserialize)]
@@ -212,10 +216,20 @@ struct Since {
 }
 
 async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
-    match d.usage(&who, q.since) {
-        Ok(rows) => Json(rows).into_response(),
-        Err(e) => refuse(e),
-    }
+    reply(d.usage(&who, q.since))
+}
+
+async fn drains(State(d): App) -> Response {
+    reply(d.drains())
+}
+
+/// `[card, reason]`.
+async fn drain(State(d): App, who: Caller, Json((gpu, why)): Json<(String, String)>) -> Response {
+    reply(d.set_drain(&who, &gpu, Some(why)))
+}
+
+async fn undrain(State(d): App, who: Caller, UrlPath(gpu): UrlPath<String>) -> Response {
+    reply(d.set_drain(&who, &gpu, None))
 }
 
 #[derive(serde::Deserialize)]
@@ -368,6 +382,8 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs/{id}/exit", post(exit))
         .route("/v1/jobs/{id}/why", get(why))
         .route("/v1/usage", get(usage))
+        .route("/v1/drains", get(drains).post(drain))
+        .route("/v1/drains/{gpu}", delete(undrain))
         .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))

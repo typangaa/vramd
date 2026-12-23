@@ -10,10 +10,7 @@ pub(super) struct Job {
     pub saved: (State, bool),
     pub events: Option<mpsc::UnboundedSender<Event>>,
     pub stop_since: Option<Instant>,
-    /// When it was granted, for its time limit.
     pub run_since: Option<Instant>,
-    /// When the scheduler expects to start it, in seconds.
-    pub starts_in: Option<u64>,
     /// The unit has been started (submit only).
     pub spawned: bool,
     /// What the command returned, when known.
@@ -21,8 +18,6 @@ pub(super) struct Job {
     pub impossible_since: Option<Instant>,
 }
 
-/// Most unfinished jobs, array tasks included, one user may have.
-const QUEUE_CAP: usize = 1_000;
 /// The detail of a job told to leave for someone else.
 pub(super) const PREEMPTED: &str = "preempted";
 /// The detail of a job stopped for its output.
@@ -32,7 +27,6 @@ pub(super) const TIMEOUT: &str = "time limit";
 /// Also the answer about another user's job.
 pub(super) const NO_SUCH_JOB: &str = "no such job";
 
-/// The moment that Unix time `at` was.
 fn since(at: u64) -> Instant {
     let ago = Duration::from_secs(now().saturating_sub(at));
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
@@ -47,7 +41,6 @@ impl Job {
             events,
             stop_since,
             run_since,
-            starts_in: None,
             spawned: rec.state.holds(),
             saved: (rec.state, rec.cancelled),
             exit: None,
@@ -117,7 +110,9 @@ impl Inner {
             }
         }
         self.fault = result.err().map(|e| format!("{e:#}"));
+        let before = self.jobs.len();
         self.jobs.retain(|_, j| !j.saved.0.ended());
+        self.deps_dirty |= self.jobs.len() != before;
         self.fault.is_none()
     }
 
@@ -182,6 +177,13 @@ impl Daemon {
             bail!("the service class is for configured services");
         }
         ask.request.check()?;
+        let tasks = config::array_tasks(ask.array).context("bad array")?;
+        if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
+            bail!("only submit takes --array and --after");
+        }
+        if ask.after.len() > 8 {
+            bail!("at most 8 jobs to wait for");
+        }
         if ask.priority > 0 && !who.admin {
             bail!("a priority above 0 needs an admin");
         }
@@ -228,13 +230,17 @@ impl Daemon {
             bail!("cannot record new jobs: {why}");
         }
         let user = access::user_name(who.uid);
-        let limits = self.limits_of(&mut inner, who.uid, &user);
+        let resolve = || self.config.limits.resolve(&user, &access::groups(&user));
+        let limits = inner.limits.entry(who.uid).or_insert_with(resolve).clone();
         let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);
         let (unfinished, queued) = own.fold((0, 0), |(n, q), j| {
             (n + 1, q + usize::from(j.rec.state == State::Queued))
         });
-        if unfinished >= QUEUE_CAP {
-            bail!("you already have {QUEUE_CAP} unfinished jobs: wait for some to end");
+        if unfinished + tasks > QUEUE_CAP {
+            bail!("at most {QUEUE_CAP} unfinished jobs, array tasks included");
+        }
+        for &(_, on) in &ask.after {
+            inner.own(who, on)?;
         }
         let time_limit_s = policy::admit(
             &limits,
@@ -242,32 +248,35 @@ impl Daemon {
             ask.kind == Kind::Hold,
             &ask.request,
             ask.time_s,
-            u32::try_from(queued).unwrap_or(u32::MAX),
+            u32::try_from(queued + tasks - 1).unwrap_or(u32::MAX),
         )
         .map_err(anyhow::Error::msg)?;
         let new = NewJob {
             uid: who.uid,
             gid: who.gid,
             user,
-            ask,
             limits: Limits::default(),
             client,
             time_limit_s,
-            array: None,
-            after: Vec::new(),
+            array: ask.array.map(|(a, b, l)| ((a..=b).collect(), l)),
+            after: ask.after.clone(),
             created: now(),
+            ask,
         };
         // Acknowledged only once it is on disk.
-        let id = inner.store.insert(&new).inspect_err(|e| {
+        let ids = inner.store.insert(&new).inspect_err(|e| {
             inner.fault = Some(format!("{e:#}"));
-        })?[0];
-        let rec = inner.store.job(id)?.context("the new job is gone")?;
-        let job = Job::new(rec, events);
-        job.send(Event::Queued { id });
-        inner.jobs.insert(id, job);
+        })?;
+        for &id in &ids {
+            let rec = inner.store.job(id)?.context("the new job is gone")?;
+            let job = Job::new(rec, events.clone());
+            job.send(Event::Queued { id });
+            inner.jobs.insert(id, job);
+        }
+        inner.deps_dirty = true;
         drop(inner);
         self.kick.notify_one();
-        Ok(id)
+        Ok(ids[0])
     }
 
     /// An attached client says what its command returned, before it leaves.

@@ -40,14 +40,10 @@ pub(super) fn user_name(uid: u32) -> String {
     entry("passwd", &uid.to_string(), 0).unwrap_or_else(|| uid.to_string())
 }
 
-/// The names of the groups `user` is in, none if that cannot be told.
 pub(super) fn groups(user: &str) -> Vec<String> {
     let out = Command::new("id").args(["-Gn", "--", user]).output();
-    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    text.unwrap_or_default()
-        .split_whitespace()
-        .map(str::to_string)
-        .collect()
+    let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
+    text.split_whitespace().map(str::to_string).collect()
 }
 
 /// An unknown group is an error: a typo must not go unnoticed.
