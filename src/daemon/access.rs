@@ -15,7 +15,7 @@ pub struct Caller {
     pub admin: bool,
 }
 
-/// Someone about whom nothing is known, such as a dashboard visitor.
+/// Someone about whom nothing is known.
 const NOBODY: Caller = Caller {
     uid: u32::MAX,
     gid: u32::MAX,
@@ -38,14 +38,15 @@ fn entry(database: &str, key: &str, field: usize) -> Option<String> {
 
 /// Looked up at most once a minute, and never under the daemon's lock: a slow
 /// directory service must not stall everyone.
-pub(super) fn user_name(uid: u32) -> String {
+pub fn user_name(uid: u32) -> String {
     static NAMES: std::sync::Mutex<BTreeMap<u32, (Instant, String)>> =
         std::sync::Mutex::new(BTreeMap::new());
     let fresh = |t: &Instant| t.elapsed() < Duration::from_secs(60);
     if let Some((_, name)) = NAMES.lock().unwrap().get(&uid).filter(|(t, _)| fresh(t)) {
         return name.clone();
     }
-    let name = entry("passwd", &uid.to_string(), 0).unwrap_or_else(|| uid.to_string());
+    let name = entry("passwd", &uid.to_string(), 0).filter(|n| !n.is_empty());
+    let name = name.unwrap_or_else(|| uid.to_string());
     let mut names = NAMES.lock().unwrap();
     names.retain(|_, (t, _)| fresh(t));
     names.insert(uid, (Instant::now(), name.clone()));
@@ -109,12 +110,6 @@ impl Daemon {
             pid,
             admin: uid == 0 || self.admin_group.is_some_and(in_group),
         }
-    }
-
-    /// A visitor of the TCP dashboard.
-    pub fn visitor(&self) -> Caller {
-        let admin = !self.system;
-        Caller { admin, ..NOBODY }
     }
 
     /// The status as `who` may see it.
@@ -229,27 +224,34 @@ impl Daemon {
     }
 
     /// A page of jobs, newest first, each with its true state.
-    pub fn history(&self, who: &Caller, mut filter: Filter) -> Result<Vec<status::Past>> {
+    pub fn history(&self, who: &Caller, filter: Filter) -> Result<Vec<status::Past>> {
+        let past = self.records(who, filter)?.into_iter().map(|r| {
+            let mut job = self.entry(&r);
+            job.state = format!("{:?}", r.state).to_lowercase();
+            let (uid, user) = (r.uid, r.user);
+            status::Past {
+                job,
+                uid,
+                user,
+                created: r.created,
+                started: r.started,
+                ended: r.ended,
+            }
+        });
+        Ok(past.collect())
+    }
+
+    /// The jobs of `history` themselves; unfinished ones are more current in memory.
+    pub fn records(&self, who: &Caller, mut filter: Filter) -> Result<Vec<store::Job>> {
         if !who.admin {
             filter.uid = Some(who.uid);
         }
         let inner = self.lock();
         let rows = inner.store.history(&filter)?;
-        let past = rows.iter().map(|row| {
-            // Unfinished ones are more current in memory.
-            let r = inner.jobs.get(&row.id).map_or(row, |j| &j.rec);
-            let mut job = self.entry(r);
-            job.state = format!("{:?}", r.state).to_lowercase();
-            status::Past {
-                job,
-                uid: r.uid,
-                user: r.user.clone(),
-                created: r.created,
-                started: row.started,
-                ended: row.ended,
-            }
-        });
-        Ok(past.collect())
+        Ok(rows
+            .into_iter()
+            .map(|row| inner.jobs.get(&row.id).map_or(row, |j| j.rec.clone()))
+            .collect())
     }
 
     /// A consistent copy of the database. The scheduler waits meanwhile.

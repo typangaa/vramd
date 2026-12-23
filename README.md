@@ -9,7 +9,7 @@ afterwards, without its clients seeing more than a delay.
 - An HTTP gate in front of each LLM server: in-flight requests finish first,
   new ones are held while the server is away.
 - Priorities: a person at the keyboard, then servers, then batch jobs.
-- Read-only web dashboard and Prometheus metrics.
+- Web interface (log in with a one-time link) and Prometheus metrics.
 
 ## Requirements
 
@@ -101,7 +101,138 @@ nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
 - The kernel says who is asking (`SO_PEERCRED`). You see and act on your own
   jobs only. Others' running jobs show as occupancy (cards, VRAM, RAM, CPUs,
   state) without name, command, user or log, and acting on their id answers
-  `no such job`. The dashboard shows visitors the same.
+  `no such job`. The web interface applies the same rules to your login.
+- Admins are root and the members of `admin_group` (in `[daemon]`, none by
+  default). Only they see everything, cancel others' jobs, use `--priority`
+  above 0 and `admin backup`. Root and system accounts cannot submit jobs.
+- A job runs with your uid, the primary group you submitted with and your other
+  groups from the user database, your working directory and environment,
+  with only its granted cards, and in `vramd-job-N.service`. `run` and `hold`
+  move the client itself into `vramd-run-N.scope` first; a `hold` with a command
+  is limited by `[defaults]`.
+- Logs are kept in `/var/log/vramd` and read with `vramd logs`.
+- Leases and jobs outlive restarts of the daemon and the helper. While the
+  helper is down nothing starts, and `vramd status` says so.
+- `[[service]]` (LLM servers) is not supported yet in system mode.
+- `/proc` mounted with `hidepid=2` hides other users' processes from the daemon, so `run` and `hold` are refused.
+
+## For agents
+
+[`skills/vramd/SKILL.md`](skills/vramd/SKILL.md) tells a coding agent when to
+go through vramd, which command to use and how to check the result. For Claude
+Code, from a clone of this repository:
+
+```sh
+mkdir -p ~/.claude/skills
+cp -r skills/vramd ~/.claude/skills/
+```
+
+Other agents: point them at that file from `AGENTS.md`.
+
+## LLM servers
+
+Run the server on one port, tell vramd, and point clients at vramd's port. See
+[`examples/vramd.toml`](examples/vramd.toml).
+
+Who gets a card:
+
+| Holder | Gives way to interactive | to batch | to another server |
+|---|---|---|---|
+| `hold` | never | never | never |
+| LLM server | after draining | when idle for `idle_yield_s` | when idle and that one has requests |
+| batch job | only if `--preemptible` | never | never |
+
+Draining lets in-flight requests finish, up to `drain_timeout_s`; after that
+they are cut off.
+
+While the server is away, requests wait up to `max_hold_s`, then get `503` with
+`Retry-After`. A server that has not begun to answer after
+`response_timeout_s` gives `504`; streaming answers are not cut off. A
+`resident` server returns when no job is waiting for its cards;
+others start on the first request. A server that stops answering is stopped and
+started again.
+
+A job without `--vram` needs an empty card (at most `[headroom] idle` in use),
+whoever is using it. `hold` takes the card regardless.
+
+### Elastic servers
+
+With `min_vram`, `resize` and `restore` (see the example config), a server that
+can change its VRAM while running (Strata's `POST /v1/vram`) is shrunk to make
+room for a job instead of being stopped, under the same yield rules, and grown
+back when nobody waits. Requests are held during a resize. vramd checks the
+measured size; a server that refuses or does not get there is stopped instead.
+It must be a systemd unit on one card. `vramd status` shows current/full size.
+
+Sharing a card is not free: with a Strata server and a CUDA job both computing
+on one RTX 4090, each ran at roughly half speed (decode about 138 to 52 tok/s,
+matmul 109 to 50 per second).
+
+## Web interface
+
+`vramd web` prints a link such as `http://127.0.0.1:8787/#code=...` for you
+alone. Open it within 5 minutes: the code works once and is traded for a
+session token that lasts 12 hours (kept in the browser's `sessionStorage` and
+in the daemon's memory only; a restart logs everyone out). There are no
+cookies. You see and cancel your own jobs, read their logs and usage;
+admins also see everyone's, and drain or resume a card. Jobs cannot be
+submitted from the web. Every request goes through the same checks as the unix
+socket, so another user's job answers `404`. The API is in
+[docs/web-api.md](docs/web-api.md).
+
+`[daemon] dashboard = "127.0.0.1:8787"` is the listen address (empty turns the
+web interface and metrics off). Pages are served with a strict
+`Content-Security-Policy` and requests for any other `Host` are refused. A
+non-loopback address needs `public_url = "https://..."`, the address of a TLS
+proxy in front; otherwise it is a config error. Over the network prefer
+`ssh -L 8787:127.0.0.1:8787`. `/metrics` (machine totals, no names) answers on
+loopback only.
+
+## Limits
+
+`[limits]` in the config sets what each user may do; `[limits.group.NAME]` and
+`[limits.user.NAME]` override it per key (user first, then the first matching
+group in file order). Keys: `max_gpus`, `max_cpus`, `max_ram`, `max_running`
+(held at once; the rest wait), `max_queued`, `max_time`, `default_time`,
+`max_hold`, `gpu_hours` per `window_days` (default 30), `interactive`, `share`.
+A request above a limit it could never meet, a time limit above `max_time` or
+too many queued jobs is refused. Nobody may have more than 1000 unfinished jobs.
+Waiting jobs are ordered by class and priority, then by fair share: users who
+used less lately (usage decays with a 7-day half-life, weighted by `share`) go
+first, and long waits count a little. `vramd why ID` shows the score and what a
+job waits for; `vramd usage [--days 30] [--user NAME] [--json]` shows GPU-hours
+and CPU-hours per user (others' only for admins). `gpu_hours` counts whole cards
+inside the window and holds back a user who has used them up. You can wait only for your own jobs, for at most 8 at a time. Admins can
+`vramd drain CARD [--reason R]` a card (index or UUID): it gets no new work,
+nothing running is stopped, and it stays drained over restarts; `vramd drain`
+lists them and `vramd undrain CARD` ends it. Groups are read once per user until the daemon restarts. `history_days` must
+exceed `window_days` when `gpu_hours` is used. Admins are limited too.
+
+## Multi-user (preview)
+
+**Preview: do not rely on it to keep users apart yet.** Device permissions are
+not enforced on the host, so a user can still reach any card from outside a job.
+
+In system mode one daemon serves every local user. It runs unprivileged as the
+`vramd` user; `vramd helper`, the only part running as root, starts each job as
+whoever submitted it. To install, as root:
+
+```sh
+install -m 755 vramd /usr/bin/vramd
+install -m 644 packaging/system/vramd.sysusers /usr/lib/sysusers.d/vramd.conf && systemd-sysusers
+install -m 644 packaging/system/*.service /etc/systemd/system/
+install -d /etc/vramd    # optional config.toml
+systemctl daemon-reload && systemctl enable --now vramd-helper vramd
+```
+
+The one switch is `vramd daemon --system` (set in `vramd.service`); without it
+nothing changes. Commands use `/run/vramd/vramd.sock` whenever it exists
+(`--socket` or `VRAMD_SOCKET` picks another).
+
+- The kernel says who is asking (`SO_PEERCRED`). You see and act on your own
+  jobs only. Others' running jobs show as occupancy (cards, VRAM, RAM, CPUs,
+  state) without name, command, user or log, and acting on their id answers
+  `no such job`. The web interface applies the same rules to your login.
 - Admins are root and the members of `admin_group` (in `[daemon]`, none by
   default). Only they see everything, cancel others' jobs, use `--priority`
   above 0 and `admin backup`. Root and system accounts cannot submit jobs.

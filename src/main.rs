@@ -116,6 +116,8 @@ enum Cmd {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Print a one-time link that logs you in to the web interface.
+    Web,
     /// Check the configuration file.
     CheckConfig {
         #[arg(long)]
@@ -445,6 +447,12 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let path = std::env::current_dir()?.join(file);
             let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
             client::call(&socket, "POST", "/v1/admin/backup", body).await?;
+        }
+        Cmd::Web => {
+            let v: serde_json::Value =
+                client::json(&socket, "POST", "/v1/web/code", Vec::new()).await?;
+            eprintln!("Open this link in your browser within 5 minutes; it works once:");
+            println!("{}", v["url"].as_str().unwrap_or_default());
         }
         Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
         Cmd::CheckConfig { config } => {
