@@ -1155,6 +1155,17 @@ fn logs_follow_to_the_end_and_a_log_too_large_stops_the_job() {
     assert!(d.output(&["logs", &id.to_string()]).1.len() >= 1_500_000);
 }
 
+#[test]
+fn a_log_too_large_kills_at_once_a_job_that_ignores_sigterm() {
+    let d = Daemon::start("[daemon]\ndashboard = ''\ngrace_s = 60\nmax_log = '1M'\n");
+    let id = d.submit(
+        &["--no-gpu"],
+        "trap '' TERM; head -c 1500000 /dev/zero; sleep 90",
+    );
+    // Waits less than the grace period.
+    d.job_state(id, "failed");
+}
+
 // Enough of systemd: `run` starts a process group, `kill` signals it, `show`
 // fails while the file `broken` exists, and llm.service is always active.
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
