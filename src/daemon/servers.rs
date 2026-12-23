@@ -20,6 +20,12 @@ pub(super) struct Server {
     /// We stopped it. A health check that still answers (a slow shutdown) is
     /// then no reason to think it is back.
     pub stopped_by_us: bool,
+    /// The size it was last told to have; also on disk.
+    pub shrunk: Option<u64>,
+    /// The size a resize under way is heading for; `vram` restores.
+    pub resizing: Option<u64>,
+    /// A shrink failed: stop it instead until it has been restarted.
+    pub rigid: bool,
 }
 
 impl Server {
@@ -28,6 +34,34 @@ impl Server {
             Control::Systemd(u) => Some(u),
             Control::Command { .. } => None,
         }
+    }
+
+    pub fn measure(&self, snap: &Snapshot) -> Option<Measured> {
+        elastic::measure(snap, self.unit()?, *self.cfg.gpus.first()?)
+    }
+
+    /// What it is charged on its card: the measured size once shrunk.
+    pub fn size(&self, snap: &Snapshot) -> u64 {
+        let full = self.cfg.vram;
+        match self.shrunk {
+            Some(target) if self.resizing != Some(full) => self
+                .measure(snap)
+                .map_or(target, |m| m.server_mib.min(full)),
+            _ => full,
+        }
+    }
+
+    /// `None` unless it can be resized now.
+    pub fn elastic(&self) -> Option<Elastic> {
+        let full_mib = self.cfg.vram;
+        let min = self.cfg.min_vram?;
+        let waiting = self.resizing.is_none() && self.retry_at.is_some_and(|t| t > Instant::now());
+        (self.active && !waiting).then_some(Elastic {
+            // Still growable, but never shrunk again.
+            min_mib: if self.rigid { full_mib } else { min },
+            full_mib,
+            pending: self.resizing,
+        })
     }
 }
 
@@ -95,6 +129,8 @@ impl Daemon {
 
     fn server_stopped(&self, s: &mut Server) {
         let _ = std::fs::remove_file(self.dir.join(marker(&s.cfg.name)));
+        let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&s.cfg.name)));
+        (s.shrunk, s.rigid) = (None, false);
         s.active = false;
         s.stopped_by_us = true;
         s.handle.set_state(Svc::Stopped);
@@ -120,6 +156,103 @@ impl Daemon {
         }
         drop(inner);
         self.kick.notify_one();
+    }
+
+    /// Resize a running server to `target`; its full size restores it.
+    pub(super) fn begin_resize(
+        self: &Arc<Self>,
+        index: usize,
+        s: &mut Server,
+        target: u64,
+        waiter: Option<u64>,
+    ) {
+        if s.busy || s.handle.state() != Svc::Running {
+            return;
+        }
+        if target < s.cfg.vram {
+            // On disk first: we may die with the server small.
+            let marker = self.dir.join(shrunk_marker(&s.cfg.name));
+            if let Err(e) = std::fs::write(marker, target.to_string()) {
+                eprintln!("vramd: {}: cannot record the resize: {e}", s.cfg.name);
+                s.rigid = true;
+                return;
+            }
+            s.shrunk = Some(target);
+        }
+        (s.busy, s.resizing) = (true, Some(target));
+        s.handle.set_state(Svc::Draining);
+        tokio::spawn(self.clone().resize_server(index, target, waiter));
+    }
+
+    async fn resize_server(self: Arc<Self>, index: usize, target: u64, waiter: Option<u64>) {
+        let (cfg, handle) = {
+            let s = &self.lock().servers[index];
+            (s.cfg.clone(), s.handle.clone())
+        };
+        // Strata refuses while it decodes. Past the timeout, let it say so.
+        let deadline = Instant::now() + Duration::from_secs(cfg.drain_timeout_s);
+        while handle.in_flight() > 0 && Instant::now() < deadline {
+            tokio::time::sleep(DRAIN_POLL).await;
+        }
+        let full = target >= cfg.vram;
+        let hook = if full { &cfg.restore } else { &cfg.resize };
+        let measure = || async {
+            let snap = probe::snapshot().await?;
+            let s = &self.lock().servers[index];
+            s.measure(&snap).context("cannot measure the server")
+        };
+        let done = match hook {
+            Some(hook) => {
+                let target = (!full).then_some(target);
+                elastic::resize(&cfg.backend, hook, target, RESIZE_TIMEOUT, measure).await
+            }
+            None => Err(anyhow::anyhow!("not elastic")),
+        };
+        let mut inner = self.lock();
+        let s = &mut inner.servers[index];
+        (s.busy, s.resizing) = (false, None);
+        match done {
+            Ok(_) if full => {
+                let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&cfg.name)));
+                s.shrunk = None;
+                s.handle.resume();
+            }
+            Ok(_) => s.handle.resume(),
+            Err(e) => {
+                s.detail = format!("resize failed: {e:#}");
+                eprintln!("vramd: {}: {}", cfg.name, s.detail);
+                if full {
+                    s.retry_at = Some(Instant::now() + BACKOFF);
+                }
+                s.rigid |= !full;
+                match waiter {
+                    // Stop it instead: it stays drained.
+                    Some(w) => (s.drain_since, s.yielded_to) = (Some(Instant::now()), Some(w)),
+                    None => s.handle.resume(),
+                }
+            }
+        }
+        drop(inner);
+        self.kick.notify_one();
+    }
+
+    /// A restarted server has lost its setting: shrink it again if a job is
+    /// still beside it.
+    pub(super) fn reapply(self: &Arc<Self>, inner: &mut Inner) {
+        for (i, s) in inner.servers.iter_mut().enumerate() {
+            let Some(target) = s.shrunk.filter(|_| s.elastic().is_some() && !s.rigid) else {
+                continue;
+            };
+            let over = s
+                .measure(&inner.snapshot)
+                .is_some_and(|m| elastic::over(m.server_mib, target));
+            let mut jobs = inner.jobs.values().filter(|j| j.rec.state.holds());
+            if over && jobs.any(|j| j.rec.gpus.iter().any(|g| s.cfg.gpus.contains(g))) {
+                self.begin_resize(i, s, target, None);
+                // No more often than this, should it not stay.
+                s.retry_at = Some(Instant::now() + BACKOFF);
+            }
+        }
     }
 
     /// Notice servers that died, and ones that are up without us: still loading
@@ -237,6 +370,11 @@ impl Daemon {
         drop(inner);
         self.kick.notify_one();
     }
+}
+
+/// Holds the size a server was shrunk to.
+pub(super) fn shrunk_marker(service: &str) -> String {
+    format!("server-{service}.shrunk")
 }
 
 /// Exists while a command-controlled server has been started by us.

@@ -16,20 +16,24 @@ use serde::Deserialize;
 use tokio::sync::{mpsc, Notify};
 
 use crate::config::{Config, Control, Service};
+use crate::elastic::{self, Measured};
 use crate::model::{Class, GpuSelect, Request};
 use crate::probe::{self, Snapshot};
 use crate::proto::{Ask, Event, Kind};
 use crate::runner::{JobSpec, Limits, Runner, Usage};
-use crate::sched::{self, Gpu, Holder, Host, Waiter};
+use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
 use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
 use jobs::{Job, PREEMPTED};
-use servers::{marker, Server};
+use servers::{marker, shrunk_marker, Server};
 
 const TICK: Duration = Duration::from_millis(500);
 const BACKOFF: Duration = Duration::from_secs(30);
 const WATCH: Duration = Duration::from_secs(2);
+/// Longest a resize and its check may take.
+const RESIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAIN_POLL: Duration = Duration::from_millis(50);
 /// Failed health checks in a row before a server counts as dead.
 const UNHEALTHY: u32 = 5;
 /// Extra time a client has to stop its command before the daemon does it.
@@ -105,6 +109,7 @@ impl Daemon {
             .map(|(cfg, marker)| {
                 if rebooted {
                     let _ = std::fs::remove_file(&marker);
+                    let _ = std::fs::remove_file(dir.join(shrunk_marker(&cfg.name)));
                 }
                 // Started before we restarted, so possibly still loading.
                 (cfg, marker.exists())
@@ -121,6 +126,11 @@ impl Daemon {
                 keep_until: None,
                 failed_checks: 0,
                 stopped_by_us: false,
+                shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
+                    .ok()
+                    .and_then(|t| t.parse().ok()),
+                resizing: None,
+                rigid: false,
             })
             .collect();
         let mut inner = Inner {
@@ -375,7 +385,8 @@ impl Daemon {
             });
         }
         for (i, s) in inner.servers.iter().enumerate().filter(|(_, s)| s.active) {
-            let req = s.cfg.request();
+            let mut req = s.cfg.request();
+            req.vram_mib = s.size(snap);
             let state = s.handle.state();
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
             // A healthy server that cannot be attributed has what it asked for.
@@ -399,7 +410,7 @@ impl Daemon {
                 yields_to_lower: !kept
                     && state == Svc::Running
                     && s.handle.idle_for() >= Duration::from_secs(s.cfg.idle_yield_s),
-                leaving: matches!(state, Svc::Draining | Svc::Stopping),
+                leaving: matches!(state, Svc::Draining | Svc::Stopping) && s.resizing.is_none(),
                 user: u32::MAX,
                 array: None,
                 ends_s: None,
@@ -476,6 +487,7 @@ impl Daemon {
     }
 
     fn schedule(self: &Arc<Self>, inner: &mut Inner, usage: &HashMap<String, Usage>) {
+        self.reapply(inner);
         let snap = &inner.snapshot;
         let cards = inner.cards.iter().map(|(&index, &total_mib)| {
             let now = snap.gpus.iter().find(|g| g.index == index);
@@ -496,7 +508,11 @@ impl Daemon {
         let holders = self.holders(inner, usage);
         let waiters = self.waiters(inner);
         let room = self.config.headroom.headroom();
-        let decision = sched::schedule(&host, &room, &holders, &waiters);
+        let elastic = inner.servers.iter().enumerate();
+        let elastic = elastic
+            .filter_map(|(i, s)| Some((server_id(i), s.elastic()?)))
+            .collect();
+        let decision = sched::schedule_elastic(&host, &room, &holders, &waiters, &elastic);
         let servers = inner.servers.len();
         let server_of = |id: u64| {
             let index = (u64::MAX - id) as usize;
@@ -523,6 +539,12 @@ impl Daemon {
                     let (runner, unit) = (self.runner.clone(), job.unit());
                     tokio::spawn(async move { runner.stop(&unit, false).await });
                 }
+            }
+        }
+
+        for r in &decision.resize {
+            if let Some(i) = server_of(r.holder) {
+                self.begin_resize(i, &mut inner.servers[i], r.vram_mib, r.waiter);
             }
         }
 
@@ -734,6 +756,7 @@ impl Daemon {
                 state: format!("{:?}", s.handle.state()).to_lowercase(),
                 gpus: s.cfg.gpus.clone(),
                 vram_mib: s.cfg.vram,
+                current_mib: if s.active { s.size(snap) } else { 0 },
                 in_flight: s.handle.in_flight(),
                 waiting: s.handle.waiting(),
                 listen: s.cfg.listen.clone(),

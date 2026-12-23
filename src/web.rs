@@ -158,6 +158,7 @@ mod tests {
                 state: "running".into(),
                 gpus: vec![],
                 vram_mib: 0,
+                current_mib: 0,
                 in_flight: 3,
                 waiting: 2,
                 listen: String::new(),

@@ -1,14 +1,8 @@
 //! Change the VRAM of a running server, and check that it happened.
 //!
-//! What a caller owes:
-//! - Drain the server first and hold its new requests until the call returns.
-//!   Strata refuses (HTTP 400) while batch slots are decoding.
-//! - On any error, fall back to stopping the server and do not try to shrink it
-//!   again until it has restarted: what size it has is then unknown.
-//! - Charge the returned size. After a successful restore, charge the
-//!   configured `vram` again, or the scheduler keeps asking for the growth.
-//! - The setting is lost when the server restarts: resize again if the server
-//!   is then measured above its target (see `over`).
+//! The caller drains the server first (Strata refuses, HTTP 400, while batch
+//! slots are decoding), stops it instead on any error, and resizes again when
+//! a restarted server has lost the setting (see `over`).
 
 use std::future::Future;
 use std::process::Stdio;

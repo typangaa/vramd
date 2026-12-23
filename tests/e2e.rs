@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -512,33 +514,7 @@ fn a_failing_nvidia_smi_leaves_cpu_work_alone() {
 
 #[test]
 fn a_failing_systemctl_stops_neither_grants_nor_reaping_nor_sigkill() {
-    // Enough of systemd: `run` starts a process group, `kill` signals it, and
-    // `show` fails while the file `broken` exists.
-    let run = r#"#!/bin/sh
-dir=$(dirname "$0")
-for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
-while [ "$1" != -- ]; do shift; done; shift
-n=$#
-while [ $n -gt 0 ]; do
-  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
-done
-setsid "$@" >/dev/null 2>&1 &
-echo $! > "$dir/$unit.pid"
-"#;
-    let ctl = r#"#!/bin/sh
-dir=$(dirname "$0")
-case $2 in
-  show)
-    [ -e "$dir/broken" ] && exit 1
-    shift 8
-    for u; do
-      state=inactive
-      kill -0 "$(cat "$dir/$u.pid")" 2>/dev/null && state=active
-      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
-    done ;;
-  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
-esac
-"#;
+    let (run, ctl) = (SYSTEMD_RUN, SYSTEMCTL);
     let d = Daemon::start_with(PLAIN, &[("systemd-run", run), ("systemctl", ctl)]);
     std::fs::write(d.path("bin/broken"), "").unwrap();
     let quick = d.submit(&["--no-gpu"], "true");
@@ -1048,4 +1024,226 @@ fn version_1_state_is_set_aside_but_unfinished_jobs_are_not_dropped() {
     d.until("daemon up", |_| true);
     assert_eq!(d.submit(&["--no-gpu"], "true"), 42);
     assert!(state.join("jobs.json.v1").exists() && !state.join("jobs.json").exists());
+}
+
+// Enough of systemd: `run` starts a process group, `kill` signals it, `show`
+// fails while the file `broken` exists, and llm.service is always active.
+const SYSTEMD_RUN: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+while [ "$1" != -- ]; do shift; done; shift
+n=$#
+while [ $n -gt 0 ]; do
+  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
+done
+setsid "$@" >/dev/null 2>&1 &
+echo $! > "$dir/$unit.pid"
+"#;
+const SYSTEMCTL: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+case $2 in
+  start) rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
+  stop) touch "$dir/stopped"; echo stop >> "$dir/control.log"; cp "$dir/../down.json" "$dir/../probe.json" ;;
+  show)
+    [ -e "$dir/broken" ] && exit 1
+    shift 8
+    for u; do
+      state=inactive
+      [ "$u" = llm.service ] && [ ! -e "$dir/stopped" ] && state=active
+      kill -0 "$(cat "$dir/$u.pid" 2>/dev/null)" 2>/dev/null && state=active
+      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
+    done ;;
+  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
+esac
+"#;
+
+const FULL: u64 = 20_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mood {
+    Works,
+    Refuses,
+    Lies,
+}
+
+/// A fake elastic server on card 0 of the fake machine.
+#[derive(Clone)]
+struct Llm {
+    /// Where the fake probe is, once known.
+    dir: Arc<Mutex<PathBuf>>,
+    resizes: Arc<AtomicUsize>,
+}
+
+fn holding(size: u64) -> String {
+    let process = format!(
+        r#""processes":[{{"uuid":"GPU-0","pid":1,"used_mib":{size},"cgroup":"/x/llm.service"}}],"#
+    );
+    probe([24000 - size, 24000]).replacen('{', &format!("{{{process}"), 1)
+}
+
+impl Llm {
+    fn report(&self, size: u64) {
+        let dir = self.dir.lock().unwrap().clone();
+        std::fs::write(dir.join("probe.new"), holding(size)).unwrap();
+        std::fs::rename(dir.join("probe.new"), dir.join("probe.json")).unwrap();
+    }
+
+    /// `/slow` answers after three seconds.
+    fn serve(&self, mood: Mood, request: &str) -> &'static str {
+        if request.starts_with("POST /v1/vram") {
+            self.resizes.fetch_add(1, SeqCst);
+            match mood {
+                Mood::Refuses => return "400 Bad Request",
+                Mood::Lies => {}
+                Mood::Works => {
+                    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    let free = body["reserve_mib"].as_u64();
+                    self.report(free.map_or(FULL, |f| (24000 - f).min(FULL)));
+                }
+            }
+        }
+        if request.starts_with("GET /slow") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        "200 OK"
+    }
+}
+
+fn elastic(mood: Mood) -> (Daemon, Llm, String) {
+    use std::io::{Read, Write};
+    let llm = Llm {
+        dir: Arc::default(),
+        resizes: Arc::default(),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (backend, listen) = (listener.local_addr().unwrap().to_string(), free_port());
+    let server = llm.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n > 0 {
+                    let status = server.serve(mood, &String::from_utf8_lossy(&buf[..n]));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    );
+                }
+            });
+        }
+    });
+    let config = format!(
+        "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '{FULL}M'\nlisten = '{listen}'\n\
+         backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 30\n\
+         control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
+         resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
+         restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n"
+    );
+    let tools = [("systemd-run", SYSTEMD_RUN), ("systemctl", SYSTEMCTL)];
+    let d = Daemon::start_with(&config, &tools);
+    *llm.dir.lock().unwrap() = d.dir.path().to_path_buf();
+    std::fs::write(d.path("up.json"), holding(FULL)).unwrap();
+    std::fs::write(d.path("down.json"), probe([24000, 24000])).unwrap();
+    llm.report(FULL);
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    (d, llm, listen)
+}
+
+fn size(s: &Value) -> u64 {
+    s["services"][0]["current_mib"].as_u64().unwrap()
+}
+
+fn control_log(d: &Daemon) -> String {
+    std::fs::read_to_string(d.path("bin/control.log")).unwrap_or_default()
+}
+
+/// An 8 GiB job that will not wait for the server to be idle.
+fn job_beside(d: &Daemon, seconds: u32) -> u64 {
+    let flags = ["--gpu", "0", "--vram", "8G", "--class", "interactive"];
+    d.submit(&flags, &format!("sleep {seconds}"))
+}
+
+fn request(listen: &str, path: &'static str) -> std::thread::JoinHandle<String> {
+    use std::io::{Read, Write};
+    let listen = listen.to_string();
+    std::thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(listen).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    })
+}
+
+#[test]
+fn a_job_fits_by_shrinking_and_the_server_grows_back() {
+    let (d, _llm, listen) = elastic(Mood::Works);
+    let flying = request(&listen, "/slow");
+    d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+    let id = job_beside(&d, 3);
+    d.until("draining", |s| s["services"][0]["state"] == "draining");
+    let held = request(&listen, "/v1/x");
+    d.until("held", |s| s["services"][0]["waiting"] == 1);
+    for answer in [flying.join().unwrap(), held.join().unwrap()] {
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+    let s = d.job_state(id, "running");
+    assert!(size(&s) < 16_000, "{s}");
+    assert_eq!(s["services"][0]["vram_mib"], FULL);
+    d.until("grown back", |s| {
+        job(s, id)["state"] == "done" && size(s) == FULL
+    });
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn a_server_that_will_not_shrink_is_stopped_instead() {
+    for mood in [Mood::Refuses, Mood::Lies] {
+        let (d, llm, listen) = elastic(mood);
+        let flying = request(&listen, "/slow");
+        d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+        let id = job_beside(&d, 2);
+        d.until("draining", |s| s["services"][0]["state"] == "draining");
+        let held = request(&listen, "/v1/x");
+        for answer in [flying.join().unwrap(), held.join().unwrap()] {
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        d.job_state(id, "done");
+        assert_eq!(llm.resizes.load(SeqCst), 1);
+        assert_eq!(control_log(&d), "stop\nstart\n");
+    }
+}
+
+#[test]
+fn a_shrunk_server_is_known_after_restarts() {
+    let (mut d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 8);
+    let small = size(&d.job_state(id, "running"));
+    assert!(small < 16_000);
+    d.restart("-KILL");
+    d.until("still small", |s| {
+        s["services"][0]["state"] == "running" && size(s) == small
+    });
+    // The server restarts and forgets.
+    let before = llm.resizes.load(SeqCst);
+    llm.report(FULL);
+    d.until("shrunk again", |s| {
+        llm.resizes.load(SeqCst) > before && size(s) == small
+    });
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+    // Backed off after that, then restored.
+    let start = Instant::now();
+    while size(&d.status().unwrap()) != FULL {
+        assert!(start.elapsed() < Duration::from_secs(60), "not restored");
+        pause(500);
+    }
+    assert_eq!(control_log(&d), "");
 }

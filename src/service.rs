@@ -73,6 +73,11 @@ impl Handle {
         self.state.send_replace(state);
     }
 
+    /// Running again after a resize, which is no sign of use.
+    pub fn resume(&self) {
+        self.state.send_replace(State::Running);
+    }
+
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
     }

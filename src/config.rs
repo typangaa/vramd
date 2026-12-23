@@ -435,6 +435,9 @@ impl Service {
         match (self.min_vram, &self.resize, &self.restore) {
             (None, None, None) => Ok(()),
             (Some(min), Some(resize), Some(restore)) => {
+                if let Control::Command { .. } = self.control {
+                    bail!("min_vram needs systemd control: the size of a command-controlled server cannot be measured");
+                }
                 if min == 0 || min >= self.vram || self.gpus.len() != 1 {
                     bail!("elastic needs one card and min_vram between 0 and vram");
                 }
@@ -586,6 +589,7 @@ mod tests {
             ok.replace("/v1/vram", "v1/vram"),
             ok.replace("{free_mib}}", "{free_mib}"),
             ok.replace("gpus=[0]", "gpus=[0,1]"),
+            ok.replace("systemd='x.service'", "command={start=['a'],stop=['b']}"),
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
         }
