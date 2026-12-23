@@ -36,7 +36,10 @@ impl Daemon {
 
     /// `tools` are stand-ins put first in `PATH`, see [`command`].
     fn start_with(config: &str, tools: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), config, tools)
+    }
+
+    fn start_in(dir: tempfile::TempDir, config: &str, tools: &[(&str, &str)]) -> Self {
         for (name, script) in tools {
             use std::os::unix::fs::PermissionsExt;
             let bin = dir.path().join("bin");
@@ -121,6 +124,10 @@ fn command(dir: &Path) -> Command {
         .env("VRAMD_CONFIG", dir.join("config.toml"))
         .env("VRAMD_FAKE_USERS", "1")
         .current_dir(dir);
+    let notify = dir.join("notify");
+    if notify.exists() {
+        c.env("NOTIFY_SOCKET", notify);
+    }
     let bin = dir.join("bin");
     if bin.exists() {
         let path = std::env::var("PATH").unwrap_or_default();
@@ -2004,4 +2011,103 @@ async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
     assert!(runner.usage(&[]).await.is_err());
     assert!(runner.devices(Default::default()).await.is_err());
     assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+/// A daemon with a stand-in for systemd's notification socket.
+fn watched(tools: &[(&str, &str)]) -> (Daemon, std::os::unix::net::UnixDatagram) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    let mut d = Daemon::start_in(dir, PLAIN, tools);
+    let wait = Duration::from_secs(60);
+    socket.set_read_timeout(Some(wait)).unwrap();
+    assert_eq!(said(&socket).unwrap(), "READY=1");
+    assert!(d.child.try_wait().unwrap().is_none());
+    (d, socket)
+}
+
+fn said(socket: &std::os::unix::net::UnixDatagram) -> Option<String> {
+    let mut buf = [0; 64];
+    let n = socket.recv(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// `WatchdogSec` of a shipped unit.
+fn watchdog_of(unit: &str) -> Duration {
+    let line = unit.lines().find_map(|l| l.strip_prefix("WatchdogSec="));
+    Duration::from_secs(line.unwrap().parse().unwrap())
+}
+
+#[test]
+fn a_stuck_scheduling_loop_stops_feeding_the_watchdog() {
+    let (d, socket) = watched(&[]);
+    assert_eq!(said(&socket).unwrap(), "WATCHDOG=1");
+    // Reading a FIFO that nobody writes to never ends.
+    let fifo = d.path("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::rename(fifo, d.path("probe.json")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let start = Instant::now();
+    while said(&socket).is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still fed");
+    }
+    // The rest of the daemon is alive: only the loop is stuck.
+    assert!(d.status().is_some());
+}
+
+#[test]
+fn a_slow_loop_still_feeds_the_watchdog_in_time() {
+    // Both queries of every probe run into their 10 s limit.
+    let (_d, socket) = watched(&[("nvidia-smi", "#!/bin/sh\nexec sleep 30\n")]);
+    said(&socket).unwrap();
+    let start = Instant::now();
+    said(&socket).unwrap();
+    said(&socket).unwrap();
+    let step = start.elapsed();
+    assert!(step > Duration::from_secs(15), "not slow: {step:?}");
+    for unit in [
+        include_str!("../packaging/vramd.service"),
+        include_str!("../packaging/system/vramd.service"),
+    ] {
+        assert!(step < watchdog_of(unit) / 2, "{step:?}");
+    }
+}
+
+#[test]
+fn a_big_queue_still_feeds_the_watchdog_in_time() {
+    let (d, socket) = watched(&[]);
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0,1", "--", "sleep", "60"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    d.until("held", |s| job(s, 1)["state"] == "running");
+    for uid in 1001..1011 {
+        let ask = serde_json::json!({
+            "kind": "submit", "name": "q", "class": "batch", "priority": 0,
+            "request": {"gpus": {"any": 1}, "vram_mib": 1000, "ram_mib": 100, "cpus": 1, "exclusive": false},
+            "preemptible": false, "requeue": false, "array": [0, 999, 1000], "cmd": ["true"], "cwd": "/", "env": [],
+        });
+        let reply = request(&d, uid, "POST", "/v1/jobs", &ask.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    // Drop what was said before the queue was full.
+    socket.set_nonblocking(true).unwrap();
+    while said(&socket).is_some() {}
+    socket.set_nonblocking(false).unwrap();
+    let start = Instant::now();
+    for _ in 0..6 {
+        said(&socket).unwrap();
+    }
+    let took = start.elapsed();
+    let limit = watchdog_of(include_str!("../packaging/vramd.service"));
+    assert!(took < limit / 2, "{took:?}");
+    let _ = hold.kill();
+    let _ = hold.wait();
 }

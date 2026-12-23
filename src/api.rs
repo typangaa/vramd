@@ -485,6 +485,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     };
     tokio::spawn(async move { axum::serve(unix, app).await });
     eprintln!("vramd: control socket {}", socket.display());
+    crate::daemon::notify("READY=1");
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

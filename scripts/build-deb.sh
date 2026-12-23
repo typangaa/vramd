@@ -5,6 +5,8 @@
 # VRAMD_DEB_OUT is the output directory (default target), VRAMD_DEB_MAINTAINER.
 # Prints the path of the package.
 set -eu
+# Directory modes in the package must not depend on the builder's umask.
+umask 022
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bin=${1:-$root/target/release/vramd}
@@ -13,7 +15,7 @@ bin=${1:-$root/target/release/vramd}
 version=${VRAMD_DEB_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)}
 description=$(sed -n 's/^description = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 homepage=$(sed -n 's/^repository = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
-maintainer=${VRAMD_DEB_MAINTAINER:-vramd maintainers <noreply@users.noreply.github.com>}
+maintainer=${VRAMD_DEB_MAINTAINER:-vramd maintainers <$homepage/issues>}
 arch=$(dpkg --print-architecture)
 out=${VRAMD_DEB_OUT:-$root/target}
 mkdir -p "$out"
@@ -58,6 +60,8 @@ Section: admin
 Priority: optional
 Homepage: $homepage
 Description: $description
+ Installs the multi-user (system mode) daemon and its root helper, and enables
+ both services. Jobs keep running across upgrades.
 CONTROL
 
 deb=$out/vramd_${version}_$arch.deb

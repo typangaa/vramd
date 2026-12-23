@@ -9,6 +9,7 @@ mod servers;
 mod system;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -110,6 +111,13 @@ pub struct Daemon {
 /// Scheduler ids for services, well away from job ids.
 fn server_id(index: usize) -> u64 {
     u64::MAX - index as u64
+}
+
+/// Tell a systemd that asked (`Type=notify`) how we are.
+pub fn notify(state: &str) {
+    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+        let _ = UnixDatagram::unbound().and_then(|s| s.send_to(state.as_bytes(), socket));
+    }
 }
 
 pub(crate) fn now() -> u64 {
@@ -312,8 +320,12 @@ impl Daemon {
         self.check_servers().await;
         tokio::spawn(self.clone().watch());
         loop {
+            // The watchdog is fed only from here, after each step that ended:
+            // a stuck step stops it.
             self.tick().await;
+            notify("WATCHDOG=1");
             self.sync_devices().await;
+            notify("WATCHDOG=1");
             tokio::select! {
                 () = tokio::time::sleep(TICK) => {}
                 () = self.kick.notified() => {}

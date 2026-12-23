@@ -2,8 +2,11 @@
 # Stop and disable both units on removal; an upgrade is restarted by postinst.
 set -e
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+    # Jobs are units of their own and are never stopped here.
+    jobs=$(systemctl list-units --plain --no-legend 'vramd-job-*' 'vramd-run-*' | cut -d' ' -f1)
     # The daemon first: it would report the helper as missing.
     systemctl stop vramd.service vramd-helper.service || true
+    [ -z "$jobs" ] || echo "vramd: these jobs keep running, unmanaged:" $jobs >&2
 fi
 if [ "$1" = remove ]; then
     if command -v deb-systemd-helper >/dev/null 2>&1; then
