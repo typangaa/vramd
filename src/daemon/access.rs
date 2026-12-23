@@ -36,8 +36,20 @@ fn entry(database: &str, key: &str, field: usize) -> Option<String> {
     line.trim().split(':').nth(field).map(str::to_string)
 }
 
+/// Looked up at most once a minute, and never under the daemon's lock: a slow
+/// directory service must not stall everyone.
 pub(super) fn user_name(uid: u32) -> String {
-    entry("passwd", &uid.to_string(), 0).unwrap_or_else(|| uid.to_string())
+    static NAMES: std::sync::Mutex<BTreeMap<u32, (Instant, String)>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let fresh = |t: &Instant| t.elapsed() < Duration::from_secs(60);
+    if let Some((_, name)) = NAMES.lock().unwrap().get(&uid).filter(|(t, _)| fresh(t)) {
+        return name.clone();
+    }
+    let name = entry("passwd", &uid.to_string(), 0).unwrap_or_else(|| uid.to_string());
+    let mut names = NAMES.lock().unwrap();
+    names.retain(|_, (t, _)| fresh(t));
+    names.insert(uid, (Instant::now(), name.clone()));
+    name
 }
 
 /// An unknown group is an error: a typo must not go unnoticed.

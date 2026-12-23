@@ -392,8 +392,10 @@ impl Daemon {
         match inner.store.prune(before, &self.dir.join("jobs")) {
             Ok(gone) if !gone.is_empty() => {
                 if self.system {
-                    for (id, uid) in gone {
-                        self.spawn_reap(id, helper::UnitKind::Job, Some(uid));
+                    for (id, uid, _) in gone.into_iter().filter(|j| j.2) {
+                        if inner.reaping.insert(id) {
+                            self.spawn_reap(id, helper::UnitKind::Job, Some(uid));
+                        }
                     }
                 }
                 return;
@@ -409,7 +411,7 @@ impl Daemon {
         let vram_of = |unit: &str| {
             let mut used = BTreeMap::new();
             for p in &snap.processes {
-                if !p.cgroup.split('/').any(|part| part == unit) {
+                if !system::in_group(&p.cgroup, unit, self.system) {
                     continue;
                 }
                 if let Some(g) = snap.gpus.iter().find(|g| g.uuid == p.uuid) {
@@ -734,6 +736,7 @@ impl Daemon {
         let spec = JobSpec {
             id,
             uid: rec.uid,
+            gid: rec.gid,
             gpus: &rec.gpu_uuids,
             unit: &unit,
             cmd: &rec.ask.cmd,

@@ -58,7 +58,7 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
 
 const DAY: u64 = 86_400;
 /// Rows removed by one `prune` call.
-const PRUNE_BATCH: u32 = 200;
+const PRUNE_BATCH: u32 = 20;
 const SELECT: &str = "SELECT job.*, spec.cmd, spec.cwd, spec.env FROM job \
                       JOIN spec ON spec.id = job.spec_id";
 
@@ -551,16 +551,17 @@ impl Store {
     /// Delete jobs that ended before `ended_before`, their usage and their
     /// files in `logs`. Jobs that unfinished ones depend on stay. Works in
     /// batches: call again while it returns ids. Fsyncs, and unlinks files.
-    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<(u64, u32)>> {
-        let old: Vec<(u64, i64, u32)> = self
+    /// Returns (id, uid, whether it was submitted); only those have a log.
+    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<(u64, u32, bool)>> {
+        let old: Vec<(u64, i64, u32, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT id, spec_id, uid FROM job WHERE ended < ?1 AND id NOT IN \
+                "SELECT id, spec_id, uid, kind = 'submit' FROM job WHERE ended < ?1 AND id NOT IN \
                  (SELECT on_id FROM dep JOIN job w ON w.id = dep.job_id WHERE w.ended IS NULL) \
                  ORDER BY ended LIMIT ?2",
             )?
             .query_map(params![ended_before, PRUNE_BATCH], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         // Files go first: after a crash the row is still there to retry from.
@@ -576,7 +577,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
-        for (id, spec, _) in &old {
+        for (id, spec, ..) in &old {
             tx.execute("DELETE FROM job WHERE id = ?1", [id])?;
             tx.execute(
                 "DELETE FROM spec WHERE id = ?1 AND NOT EXISTS \
@@ -585,7 +586,10 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(old.into_iter().map(|(id, _, uid)| (id, uid)).collect())
+        Ok(old
+            .into_iter()
+            .map(|(id, _, uid, s)| (id, uid, s))
+            .collect())
     }
 
     /// Write a consistent copy to `dest`, which must not exist. Fsyncs, and
@@ -949,13 +953,16 @@ mod tests {
         let log = dir.path().join(format!("{id}.log"));
         std::fs::write(&log, "x").unwrap();
         assert!(s.prune(30, dir.path()).unwrap().is_empty());
-        assert_eq!(s.prune(31, dir.path()).unwrap(), [(id, 1000)]);
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [(id, 1000, true)]);
         assert!(!log.exists() && s.job(id).unwrap().is_none());
         assert!(s.job(needed).unwrap().is_some());
 
-        let last = s.insert(&new_job("b")).unwrap()[0];
+        let mut hold = new_job("b");
+        hold.ask.kind = Kind::Hold;
+        let last = s.insert(&hold).unwrap()[0];
         s.transition(last, &to(State::Cancelled, 1)).unwrap();
-        s.prune(31, dir.path()).unwrap();
+        // Only a submitted job has a log to remove.
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [(last, 1000, false)]);
         assert!(s.insert(&new_job("c")).unwrap()[0] > last);
         s.floor_id(1000).unwrap();
         s.floor_id(5).unwrap();

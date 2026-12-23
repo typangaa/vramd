@@ -1,7 +1,18 @@
 # Restarts and crashes of the daemon and the helper keep jobs and leases.
+# Whatever fails, leave no job or client behind for the scripts that follow.
+cleanup() {
+    set +e
+    rm -f /tmp/run-flag
+    pkill -f '^/usr/local/bin/vramd (hold|run)'
+    systemctl start vramd-helper vramd
+    systemctl stop 'vramd-job-*.service' 'vramd-run-*.scope'
+}
+trap cleanup EXIT
 job=$(ssubmit alice --gpu 0 -- sh -c 'echo up; exec sleep 715')
-short=$(ssubmit alice --no-gpu -- sh -c 'sleep 4; exit 5')
-sys alice run --no-gpu --cpus 1 --ram 200M -- sh -c 'sleep 12; exit 9' >/tmp/run 2>&1 &
+short=$(ssubmit alice --no-gpu -- sh -c 'sleep 8; exit 5')
+# The run ends when the flag file is removed, not after a time.
+touch /tmp/run-flag
+sys alice run --no-gpu --cpus 1 --ram 200M -- sh -c 'while [ -e /tmp/run-flag ]; do sleep 1; done; exit 9' >/tmp/run 2>&1 &
 runner=$!
 sys alice hold --gpu 1 >/tmp/hold 2>&1 &
 holder=$!
@@ -11,7 +22,8 @@ pid=$(pgrep -fx 'sleep 715')
 
 # Ends while the daemon is away; the unit keeps the result.
 systemctl stop vramd
-sleep 5
+ended() { ! unit_is "$short" running; }
+wait_for "the short job to end while the daemon is away" ended
 systemctl start vramd
 wait_for "daemon" sys alice status
 swait "$short" failed
@@ -37,6 +49,7 @@ running 3 || fail "a job was given up: $(sys carol status)"
 systemctl start vramd-helper
 swait "$waiting" done
 if degraded; then fail "still degraded"; fi
+rm /tmp/run-flag
 
 eq "same process" "$(pgrep -fx 'sleep 715')" "$pid"
 eq "log" "$(sys alice logs "$job")" up

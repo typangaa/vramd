@@ -10,10 +10,26 @@ use crate::runner::unreachable;
 /// One read of a log.
 pub const CHUNK: u32 = 1 << 16;
 
+const REAP_RETRY: Duration = Duration::from_secs(60);
+
 /// Whether process `pid` has been moved into `unit`.
 pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
+    let line = format!("0::/vramd.slice/{unit}");
     std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|c| c.trim_end().ends_with(&format!("/{unit}")))
+        .is_ok_and(|c| c.lines().any(|l| l == line))
+}
+
+/// Whether a process with this cgroup path belongs to `unit`. In system mode
+/// only the helper's own slice counts: a user manager could run a unit of the
+/// same name.
+pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
+    if !system {
+        return cgroup.split('/').any(|part| part == unit);
+    }
+    let rest = cgroup
+        .strip_prefix("/vramd.slice/")
+        .and_then(|r| r.strip_prefix(unit));
+    rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
 /// What a granted job is told about its cards. A CPU-only job must not see any.
@@ -123,6 +139,8 @@ impl Daemon {
         tokio::spawn(async move {
             if let Err(e) = daemon.runner.reap(id, kind, drop_log).await {
                 eprintln!("vramd: cannot reap job {id} yet: {e:#}");
+                // Each try costs the helper seconds: a stuck unit is not retried at once.
+                tokio::time::sleep(REAP_RETRY).await;
             }
             daemon.lock().reaping.remove(&id);
         });
@@ -159,5 +177,23 @@ impl Daemon {
         };
         let next = start + data.len() as u64;
         Ok((data, next, ended))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_group;
+
+    #[test]
+    fn only_the_helpers_slice_counts_in_system_mode() {
+        let unit = "vramd-job-5.service";
+        assert!(in_group("/vramd.slice/vramd-job-5.service", unit, true));
+        assert!(in_group("/vramd.slice/vramd-job-5.service/sub", unit, true));
+        // A user manager can run a unit of the same name.
+        let user = "/user.slice/user-1000.slice/user@1000.service/app.slice/vramd-job-5.service";
+        assert!(!in_group(user, unit, true));
+        assert!(in_group(user, unit, false));
+        assert!(!in_group("/vramd.slice/vramd-job-55.service", unit, true));
+        assert!(!in_group("/vramd.slice/x/vramd-job-5.service", unit, true));
     }
 }

@@ -83,6 +83,7 @@ pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
 pub struct JobSpec<'a> {
     pub id: u64,
     pub uid: u32,
+    pub gid: u32,
     /// Cards by UUID.
     pub gpus: &'a [String],
     pub unit: &'a str,
@@ -133,6 +134,7 @@ impl Runner {
             let start = Request::Start {
                 id: job.id,
                 uid: job.uid,
+                gid: job.gid,
                 grant: Grant {
                     class: job.class,
                     gpus: job.gpus.to_vec(),
@@ -232,7 +234,7 @@ impl Runner {
         let log = Request::Log {
             id,
             uid,
-            offset: Some(offset),
+            offset,
             max,
         };
         let (reply, data) = ask(socket, &log).await?;

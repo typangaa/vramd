@@ -52,8 +52,8 @@ refused() {
 }
 # start_job ID UID CWD GPUS-JSON ARGV-JSON [ENV-JSON]: prints the request.
 start_job() {
-    printf '{"verb":"start","id":%s,"uid":%s,"grace_s":5,"grant":{"class":"batch","gpus":%s,"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}},"spec":{"argv":%s,"cwd":"%s","env":%s}}' \
-        "$1" "$2" "$4" "$5" "$3" "${6:-[[\"PATH\",\"/usr/bin:/bin\"]]}"
+    printf '{"verb":"start","id":%s,"uid":%s,"gid":%s,"grace_s":5,"grant":{"class":"batch","gpus":%s,"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}},"spec":{"argv":%s,"cwd":"%s","env":%s}}' \
+        "$1" "$2" "$(id -g "$2")" "$4" "$5" "$3" "${6:-[[\"PATH\",\"/usr/bin:/bin\"]]}"
 }
 # unit_field ID FIELD, from the helper's show verb.
 unit_field() {
@@ -72,7 +72,7 @@ drop() { ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\",\"drop_log\":$(id -u 
 sys() {
     local user=$1
     shift
-    runuser -u "$user" -- env HOME="/home/$user" USER="$user" PATH=/usr/bin:/bin \
+    runuser -u "$user" -- env HOME="$(getent passwd "$user" | cut -d: -f6)" USER="$user" PATH=/usr/bin:/bin \
         sh -c 'cd && exec "$@"' sh /usr/local/bin/vramd "$@"
 }
 # sjob ID FIELD, as the admin sees it.
