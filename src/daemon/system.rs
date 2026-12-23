@@ -15,9 +15,7 @@ const REAP_RETRY: Duration = Duration::from_secs(60);
 
 /// Whether process `pid` has been moved into `unit`.
 pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
-    let line = format!("0::/vramd.slice/{unit}");
-    std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .is_ok_and(|c| c.lines().any(|l| l == line))
+    probe::cgroup_of(pid as u32) == format!("/vramd.slice/{unit}")
 }
 
 /// Whether a process with this cgroup path belongs to `unit`. In system mode
@@ -35,13 +33,13 @@ pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
 
 /// What a granted job is told about its cards. A CPU-only job must not see any.
 pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
-    Event::Granted {
+    Event::Granted(crate::proto::Grant {
         unit,
         gpus: rec.gpus.clone(),
         env: grant_env(rec),
         limits: rec.limits.clone(),
         adopted,
-    }
+    })
 }
 
 pub(super) fn grant_env(rec: &store::Job) -> Vec<(String, String)> {
@@ -130,17 +128,11 @@ impl Daemon {
         match result {
             Ok(()) => job.send(granted(&job.rec, unit, true)),
             Err(e) if unreachable(&e) => {
-                job.rec.state = State::Queued;
-                job.rec.gpus.clear();
-                job.rec.detail = "waiting: the helper is down".into();
+                job.requeue("waiting: the helper is down");
             }
             Err(e) => {
                 let reason = format!("could not confine the command: {e:#}");
-                job.rec.state = State::Failed;
-                job.rec.detail = reason.chars().take(500).collect();
-                job.send(Event::Waiting { reason });
-                job.send(Event::Revoke { grace_s: 0 });
-                job.events = None;
+                job.refuse(reason.chars().take(500).collect());
             }
         }
         inner.sync();
@@ -188,14 +180,7 @@ impl Daemon {
     /// The next piece of a submitted job's log from `offset`, where the one
     /// after starts, and whether the job had ended before this was read.
     pub async fn log(&self, who: &Caller, id: u64, offset: u64) -> Result<(Vec<u8>, u64, bool)> {
-        let rec = {
-            let mut inner = self.lock();
-            match inner.own(who, id)?.map(|j| j.rec.clone()) {
-                Some(rec) => Some(rec),
-                None => inner.store.job(id)?,
-            }
-        };
-        let rec = rec.context(jobs::NO_SUCH_JOB)?;
+        let rec = self.lock().record(who, id)?;
         if rec.ask.kind != Kind::Submit {
             bail!("only submitted jobs have logs");
         }

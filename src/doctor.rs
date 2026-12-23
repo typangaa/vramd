@@ -8,6 +8,7 @@ use anyhow::Result;
 use tokio::process::Command;
 
 use crate::config::Config;
+use crate::daemon::entry;
 use crate::{helper, paths, probe};
 
 #[derive(Default)]
@@ -190,11 +191,8 @@ async fn user_checks(r: &mut Report) {
         r.warn("/proc is mounted with hidepid: the vramd user needs its gid= group to tell whose GPU process is whose");
     }
     for group in ["docker", "lxd", "incus-admin", "disk"] {
-        let found = Command::new("getent").args(["group", group]).output().await;
-        let line = found.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let line = line.unwrap_or_default();
-        let members = line.trim().rsplit(':').next().unwrap_or_default();
-        if !members.is_empty() {
+        // The last field of the entry.
+        if let Some(members) = entry("group", group, 3).filter(|m| !m.is_empty()) {
             r.warn(format!(
                 "group {group} ({members}) can become root, past every limit"
             ));

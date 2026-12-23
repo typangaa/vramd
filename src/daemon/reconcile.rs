@@ -56,22 +56,20 @@ pub(super) fn restore(
     let jobs = store.live()?.into_iter().map(|rec| {
         let id = rec.id;
         let mut job = Job::new(rec, None);
-        let rec = &mut job.rec;
+        let rec = &job.rec;
         let submit = rec.ask.kind == Kind::Submit;
         // Recorded as started, but its output was never opened: it never ran.
         // (System mode also tells by the unit, in `reap`: a requeued job has a log.)
         let unstarted = submit && rec.state == State::Running && !log(id, rec.uid).exists();
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
         if rebooted && !submit {
-            rec.state = State::Failed;
-            rec.detail = "lost in a reboot".into();
+            job.rec.state = State::Failed;
+            job.rec.detail = "lost in a reboot".into();
         } else if unstarted || (interrupted && rec.ask.requeue) {
-            rec.state = State::Queued;
-            rec.gpus.clear();
-            rec.detail = match unstarted {
-                true => "queued again: it had not started".into(),
-                false => "queued again after a reboot".into(),
-            };
+            job.requeue(match unstarted {
+                true => "queued again: it had not started",
+                false => "queued again after a reboot",
+            });
             job.spawned = false;
             job.stop_since = None;
         }
@@ -88,7 +86,7 @@ impl Daemon {
         seen.unwrap_or_else(|| !self.exit_path(job.rec.id).exists())
     }
 
-    fn stop_unit(&self, job: &Job, force: bool) {
+    pub(super) fn stop_unit(&self, job: &Job, force: bool) {
         let (runner, unit) = (self.runner.clone(), job.unit());
         tokio::spawn(async move { runner.stop(&unit, force).await });
     }
@@ -113,9 +111,7 @@ impl Daemon {
             let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
             let started = job.rec.state == State::Running && (job.spawned || attached);
             if started && job.rec.time_limit_s.is_some_and(|t| ran > t) {
-                job.rec.state = State::Stopping;
-                job.rec.detail = TIMEOUT.into();
-                job.stop_since = Some(Instant::now());
+                job.stop(TIMEOUT);
                 job.send(Event::Revoke {
                     grace_s: grace.as_secs(),
                 });
@@ -163,9 +159,7 @@ impl Daemon {
                 if overdue {
                     self.stop_unit(job, true);
                 } else if max > 0 && job.rec.state == State::Running && size > max << 20 {
-                    job.rec.state = State::Stopping;
-                    job.rec.detail = LOG_OVER.into();
-                    job.stop_since = Some(Instant::now());
+                    job.stop(LOG_OVER);
                     // At once: a job that ignores SIGTERM would fill the disk meanwhile.
                     self.stop_unit(job, true);
                 }
@@ -187,12 +181,10 @@ impl Daemon {
             let unknown = self.system && seen.is_some_and(|u| u.exit.is_none());
             let requeue = job.rec.ask.requeue && !job.rec.cancelled;
             if requeue && (job.preempted() || unknown) {
-                job.rec.state = State::Queued;
-                job.rec.gpus.clear();
-                job.rec.detail = match unknown && !job.preempted() {
-                    true => "queued again: it had not started".into(),
-                    false => "preempted, queued again".into(),
-                };
+                job.requeue(match unknown && !job.preempted() {
+                    true => "queued again: it had not started",
+                    false => "preempted, queued again",
+                });
             } else {
                 job.settle();
                 if seen.is_some_and(|u| u.out_of_memory) && !job.rec.cancelled {

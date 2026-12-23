@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use axum::extract::{FromRequestParts, Path, Query, Request, State};
@@ -13,7 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
-use crate::daemon::{user_name, Caller, Daemon, CHUNK};
+use crate::daemon::{now, user_name, Caller, Daemon, CHUNK};
 use crate::probe::GpuInfo;
 use crate::status::{ServiceStatus, Status};
 use crate::store::{self, Filter, State as Run};
@@ -38,19 +37,18 @@ struct Sess {
 /// In memory only: a restart logs everyone out.
 static SESSIONS: Mutex<BTreeMap<String, Sess>> = Mutex::new(BTreeMap::new());
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |t| t.as_secs())
-}
-
 /// 256 random bits as hex.
-fn random() -> String {
+pub(crate) fn random() -> String {
     use std::io::Read;
     let mut bytes = [0u8; 32];
     let f = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
     f.expect("/dev/urandom");
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn done(result: Result<()>) -> Out {
+    result?;
+    Ok(Json(json!({})))
 }
 
 /// A daemon refusal as HTTP; a stranger's job is "no such job".
@@ -154,12 +152,16 @@ async fn logout(who: Who) -> Out {
 
 async fn status(State(d): App, who: Who) -> Out {
     let (c, s) = (&who.0.caller, d.status_for(&who.0.caller));
-    let f = Filter {
-        limit: 1000,
-        ..Filter::default()
-    };
-    let all = d.records(c, f)?;
-    let users: BTreeMap<_, _> = all.into_iter().map(|j| (j.id, j.user)).collect();
+    // Only unfinished jobs hold memory, however many ended after they started.
+    let mut users = BTreeMap::new();
+    for state in [Run::Running, Run::Stopping] {
+        let f = Filter {
+            state: Some(state),
+            limit: 1000,
+            ..Filter::default()
+        };
+        users.extend(d.records(c, f)?.into_iter().map(|j| (j.id, j.user)));
+    }
     let drains = d.drains()?;
     let gpus: Vec<Value> = s.gpus.iter().map(|g| {
         let held = |j: &&crate::status::Job| {
@@ -185,7 +187,7 @@ async fn status(State(d): App, who: Who) -> Out {
 fn job(r: &store::Job) -> Value {
     let (ask, q) = (&r.ask, &r.ask.request);
     json!({
-        "id": r.id.to_string(), "user": r.user, "name": ask.name, "kind": ask.kind.as_str(),
+        "id": r.id.to_string(), "user": r.user, "name": ask.name, "kind": ask.kind,
         "class": format!("{:?}", ask.class).to_lowercase(), "state": format!("{:?}", r.state).to_lowercase(),
         "gpus": r.gpus, "vram_mib": q.vram_mib, "ram_mib": q.ram_mib, "cpus": q.cpus, "detail": r.detail,
         "submitted_at": r.created, "started_at": r.started, "ended_at": r.ended,
@@ -232,23 +234,28 @@ async fn detail(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
 }
 
 async fn cancel(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
-    d.cancel(&who.0.caller, id)?;
-    Ok(Json(json!({})))
+    done(d.cancel(&who.0.caller, id))
 }
 
 /// A piece of the log as text, cut where a character ends so that the next one
-/// starts on a boundary. Without an offset, the last piece.
+/// starts on a boundary. Without an offset, the last 64 KiB.
 async fn log(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -> Out {
     let c = &who.0.caller;
     let mut at = q.offset.unwrap_or(0);
     let mut got = d.log(c, id, at).await?;
+    let mut before = Vec::new();
     while q.offset.is_none() && got.0.len() == CHUNK as usize {
         let more = d.log(c, id, got.1).await?;
         if more.0.is_empty() {
             break;
         }
-        (at, got) = (got.1, more);
+        at = got.1;
+        before = std::mem::replace(&mut got, more).0;
     }
+    // Top the last piece up with the end of the one before.
+    before.drain(..got.0.len().min(before.len()));
+    at -= before.len() as u64;
+    got.0.splice(0..0, before);
     let (bytes, _, ended) = got;
     let end = match std::str::from_utf8(&bytes) {
         Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -261,7 +268,7 @@ async fn log(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -
         .count()
         .min(end);
     let data = String::from_utf8_lossy(&bytes[skip..end]);
-    let eof = ended && bytes.len() < CHUNK as usize;
+    let eof = ended && (q.offset.is_none() || bytes.len() < CHUNK as usize);
     let next = at + end as u64;
     Ok(Json(
         json!({ "data": data, "next_offset": next, "eof": eof }),
@@ -291,13 +298,11 @@ async fn usage(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
 
 async fn drain(State(d): App, who: Who, Path(gpu): Path<String>, Json(b): Json<Value>) -> Out {
     let why = b["reason"].as_str().unwrap_or_default();
-    d.set_drain(&who.0.caller, &gpu, Some(why.into()))?;
-    Ok(Json(json!({})))
+    done(d.set_drain(&who.0.caller, &gpu, Some(why.into())))
 }
 
 async fn resume(State(d): App, who: Who, Path(gpu): Path<String>) -> Out {
-    d.set_drain(&who.0.caller, &gpu, None)?;
-    Ok(Json(json!({})))
+    done(d.set_drain(&who.0.caller, &gpu, None))
 }
 
 /// The three embedded files, under their fixed names.
@@ -317,13 +322,7 @@ async fn assets(uri: axum::http::Uri) -> Response {
 
 /// A host name we answer to: this machine, the listen address, the public URL.
 fn host_ok(c: &crate::config::Daemon, host: &str) -> bool {
-    let port = |p: &&str| p.parse::<u16>().is_ok();
-    let bare = |h: &str| {
-        h.rsplit_once(':')
-            .filter(|p| port(&p.1))
-            .map_or(h, |p| p.0)
-            .to_lowercase()
-    };
+    let bare = |h: &str| crate::api::without_port(h).to_lowercase();
     let public = c.public_url.split_once("://").map_or("", |u| u.1);
     let name = bare(host);
     ["127.0.0.1", "localhost", "[::1]"].contains(&name.as_str())

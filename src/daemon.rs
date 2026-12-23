@@ -31,6 +31,7 @@ use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
 use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
+pub(crate) use access::entry;
 pub use access::{user_name, Caller};
 use jobs::{Job, LOG_OVER, PREEMPTED, TIMEOUT};
 use servers::{marker, shrunk_marker, Server};
@@ -119,7 +120,7 @@ pub fn notify(state: &str) {
     }
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -134,7 +135,8 @@ impl Daemon {
         let admin_group = access::group_id(&config.daemon.admin_group)?;
         let runner = match system {
             true => Runner::Helper(Path::new(helper::RUN_DIR).join("sock")),
-            false => Runner::detect(&dir),
+            false if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() => Runner::Direct(dir.clone()),
+            false => Runner::Systemd,
         };
         let fake_users = !system
             && matches!(runner, Runner::Direct(_))
@@ -154,33 +156,33 @@ impl Daemon {
         let servers = config
             .services
             .iter()
-            .map(|cfg| (cfg, dir.join(marker(&cfg.name))))
-            .map(|(cfg, marker)| {
+            .map(|cfg| {
+                let marker = dir.join(marker(&cfg.name));
                 if rebooted {
                     let _ = std::fs::remove_file(&marker);
                     let _ = std::fs::remove_file(dir.join(shrunk_marker(&cfg.name)));
                 }
                 // Started before we restarted, so possibly still loading.
-                (cfg, marker.exists())
-            })
-            .map(|(cfg, up)| Server {
-                cfg: cfg.clone(),
-                handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
-                active: up,
-                busy: up,
-                drain_since: None,
-                retry_at: None,
-                detail: String::new(),
-                yielded_to: None,
-                keep_until: None,
-                failed_checks: 0,
-                stopped_by_us: false,
-                shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
-                    .ok()
-                    .and_then(|t| t.parse().ok()),
-                resizing: None,
-                rigid: false,
-                fails: 0,
+                let up = marker.exists();
+                Server {
+                    cfg: cfg.clone(),
+                    handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
+                    active: up,
+                    busy: up,
+                    drain_since: None,
+                    retry_at: None,
+                    detail: String::new(),
+                    yielded_to: None,
+                    keep_until: None,
+                    failed_checks: 0,
+                    stopped_by_us: false,
+                    shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
+                        .ok()
+                        .and_then(|t| t.parse().ok()),
+                    resizing: None,
+                    rigid: false,
+                    fails: 0,
+                }
             })
             .collect();
         let drained = store.drains()?.into_iter().map(|d| d.gpu_uuid).collect();
@@ -300,13 +302,7 @@ impl Daemon {
             {
                 continue;
             }
-            job.send(Event::Waiting {
-                reason: reason.clone(),
-            });
-            job.send(Event::Revoke { grace_s: 0 });
-            job.events = None;
-            job.rec.state = State::Failed;
-            job.rec.detail = reason;
+            job.refuse(reason);
         }
     }
 
@@ -505,7 +501,7 @@ impl Daemon {
                 .map_or(if settled { req.ram_mib } else { 0 }, |u| u.ram_mib);
             holders.push(Holder {
                 id: server_id(i),
-                class: s.cfg.class(),
+                class: Class::Service,
                 req,
                 gpus: s.cfg.gpus.clone(),
                 vram_used,
@@ -580,7 +576,7 @@ impl Daemon {
             if s.handle.waiting() > 0 || (s.cfg.resident && !job_waiting) {
                 waiters.push(Waiter {
                     id: server_id(i),
-                    class: s.cfg.class(),
+                    class: Class::Service,
                     // One with requests goes before one that is merely resident.
                     priority: i32::from(s.handle.waiting() > 0),
                     seq: i as u64,
@@ -643,15 +639,12 @@ impl Daemon {
                     s.handle.set_state(Svc::Draining);
                 }
             } else if let Some(job) = inner.jobs.get_mut(id) {
-                job.rec.state = State::Stopping;
-                job.rec.detail = PREEMPTED.into();
-                job.stop_since = Some(Instant::now());
+                job.stop(PREEMPTED);
                 job.send(Event::Revoke {
                     grace_s: self.config.daemon.grace_s,
                 });
                 if job.rec.ask.kind == Kind::Submit {
-                    let (runner, unit) = (self.runner.clone(), job.unit());
-                    tokio::spawn(async move { runner.stop(&unit, false).await });
+                    self.stop_unit(job, false);
                 }
             }
         }
@@ -663,8 +656,7 @@ impl Daemon {
         }
 
         for (id, gpus) in decision.grants {
-            let index = (u64::MAX - id) as usize;
-            if index < inner.servers.len() {
+            if let Some(index) = server_of(id) {
                 let s = &mut inner.servers[index];
                 s.active = true;
                 s.busy = true;
@@ -683,8 +675,7 @@ impl Daemon {
             if snap_failed && reason.contains("cards of that size") {
                 reason = "waiting: GPUs cannot be read".into();
             }
-            let index = (u64::MAX - id) as usize;
-            if let Some(s) = inner.servers.get_mut(index) {
+            if let Some(s) = server_of(id).map(|i| &mut inner.servers[i]) {
                 // Say why, or clients just wait with nothing to go on.
                 if s.detail != reason {
                     eprintln!("vramd: {} cannot start: {reason}", s.cfg.name);
@@ -832,9 +823,7 @@ impl Daemon {
         if let Some(job) = inner.jobs.get_mut(&id) {
             let Some(result) = result else {
                 if job.rec.state == State::Running {
-                    job.rec.state = State::Queued;
-                    job.rec.gpus.clear();
-                    job.rec.detail = why.into();
+                    job.requeue(why);
                 } else {
                     job.settle();
                 }
@@ -846,8 +835,7 @@ impl Daemon {
                     job.spawned = true;
                     // Cancelled while it was starting.
                     if job.rec.state != State::Running {
-                        let (runner, unit) = (self.runner.clone(), job.unit());
-                        tokio::spawn(async move { runner.stop(&unit, false).await });
+                        self.stop_unit(job, false);
                     }
                 }
                 Err(e) => {

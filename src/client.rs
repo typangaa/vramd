@@ -12,8 +12,8 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::proto::{Ask, Event, Kind};
-use crate::runner::{self, Limits};
+use crate::proto::{Ask, Event, Grant, Kind};
+use crate::runner::{self, Runner};
 
 /// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
@@ -95,15 +95,6 @@ impl Events {
     }
 }
 
-struct Grant {
-    id: u64,
-    unit: String,
-    gpus: Vec<u32>,
-    env: Vec<(String, String)>,
-    limits: Limits,
-    adopted: bool,
-}
-
 /// Print a submitted job's output, with `follow` until it ends.
 pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
     use std::io::Write;
@@ -141,22 +132,7 @@ async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Gra
                 eprintln!("vramd: job {id} queued");
             }
             Event::Waiting { reason } => eprintln!("vramd: {reason}"),
-            Event::Granted {
-                unit,
-                gpus,
-                env,
-                limits,
-                adopted,
-            } => {
-                return Ok(Some(Grant {
-                    id: *job,
-                    unit,
-                    gpus,
-                    env,
-                    limits,
-                    adopted,
-                }))
-            }
+            Event::Granted(grant) => return Ok(Some(grant)),
             Event::Revoke { .. } => bail!("cancelled"),
             Event::Ping => {}
         }
@@ -164,12 +140,12 @@ async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Gra
     Ok(None)
 }
 
-/// The grant, riding out a restart of the daemon.
-async fn granted(socket: &Path, events: &mut Events) -> Result<Grant> {
+/// The job's id and grant, riding out a restart of the daemon.
+async fn granted(socket: &Path, events: &mut Events) -> Result<(u64, Grant)> {
     let mut job = 0;
     loop {
         if let Some(grant) = wait_for_grant(events, &mut job).await? {
-            return Ok(grant);
+            return Ok((job, grant));
         }
         if job == 0 {
             bail!("lost the daemon while waiting");
@@ -189,7 +165,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let mut events = Events::new(res);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let grant = tokio::select! {
+    let (id, grant) = tokio::select! {
         g = granted(socket, &mut events) => g?,
         _ = interrupt.recv() => return Ok(130),
         _ = terminate.recv() => return Ok(143),
@@ -208,7 +184,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
                         eprintln!("vramd: lost the daemon; still holding");
                     }
                 },
-                again = reattach(socket, grant.id, false), if !connected => {
+                again = reattach(socket, id, false), if !connected => {
                     events = again?;
                     connected = true;
                 }
@@ -271,7 +247,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
                     eprintln!("vramd: lost the daemon; the command keeps running");
                 }
             },
-            again = reattach(socket, grant.id, false), if !connected && !refused => match again {
+            again = reattach(socket, id, false), if !connected && !refused => match again {
                 Ok(stream) => {
                     events = stream;
                     connected = true;
@@ -296,7 +272,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     // Tell the daemon while we still hold the lease: without this the job
     // counts as failed. It may be restarting, so try for a while.
     let report = async {
-        let path = format!("/v1/jobs/{}/exit", grant.id);
+        let path = format!("/v1/jobs/{id}/exit");
         let body = serde_json::to_vec(&serde_json::json!({ "code": code }))?;
         while let Err(e) = call(socket, "POST", &path, body.clone()).await {
             if e.to_string().starts_with('4') {
@@ -313,10 +289,8 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
 /// Signal the command: its whole unit or scope where there is one.
 async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     if systemd {
-        let _ = Command::new("systemctl")
-            .args(["--user", "kill", "-s", &sig.to_string(), &grant.unit])
-            .output()
-            .await;
+        let force = sig == libc::SIGKILL;
+        let _ = Runner::Systemd.stop(&grant.unit, force).await;
         return;
     }
     let peers = grant.adopted.then(|| scope_peers(&grant.unit)).flatten();

@@ -30,16 +30,18 @@ impl Spec {
         if !self.cwd.starts_with('/') || nul(&self.cwd) {
             bail!("cwd must be an absolute path");
         }
-        let name = |k: &str| {
-            !k.is_empty()
-                && !k.starts_with(|c: char| c.is_ascii_digit())
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        };
-        if self.env.iter().any(|(k, v)| !name(k) || nul(v)) {
+        if self.env.iter().any(|(k, v)| !env_name(k) || nul(v)) {
             bail!("bad environment");
         }
         Ok(())
     }
+}
+
+/// A name a shell would accept for a variable.
+pub fn env_name(k: &str) -> bool {
+    !k.is_empty()
+        && !k.starts_with(|c: char| c.is_ascii_digit())
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Only returns if the job could not be started: the exit code and why.

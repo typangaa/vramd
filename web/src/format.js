@@ -2,6 +2,9 @@ export const ENDED = ['done', 'failed', 'cancelled', 'timeout']
 export const STATES = ['queued', 'running', 'stopping', ...ENDED]
 export const canCancel = (job) => job.state === 'queued' || job.state === 'running'
 
+// A job that asks for cards without a VRAM amount gets them whole.
+export const vram = (job) => (job.vram_mib ? size(job.vram_mib) : job.gpus.length ? 'whole card' : '—')
+
 export const size = (mib) => (mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`)
 
 export const time = (s) => (s == null ? '—' : new Date(s * 1000).toLocaleString(undefined, {

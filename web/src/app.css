@@ -64,7 +64,7 @@ progress::-moz-progress-bar { background: var(--accent); }
 
 .badge { display: inline-block; border: 1px solid currentcolor; border-radius: 99px; padding: 0 .55rem; font-size: .8rem; font-weight: 600; white-space: nowrap; color: var(--muted); }
 .badge-running, .badge-done, .badge-available { color: var(--ok); }
-.badge-queued, .badge-starting { color: var(--accent); }
+.badge-queued, .badge-starting, .badge-resizing { color: var(--accent); }
 .badge-stopping, .badge-draining, .badge-drained, .badge-timeout { color: var(--warn); }
 .badge-failed { color: var(--danger); }
 
@@ -80,7 +80,6 @@ th, td { text-align: left; padding: .4rem .6rem; border-bottom: 1px solid var(--
 pre { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: .75rem; height: 24rem; overflow: auto; white-space: pre-wrap; margin: 0; }
 
 .field { display: flex; flex-direction: column; margin-bottom: .75rem; }
-.check { display: flex; gap: .5rem; align-items: center; margin-bottom: .75rem; }
 
 /* The job list turns into one card per job on narrow screens. */
 @media (max-width: 52rem) {

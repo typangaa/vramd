@@ -860,11 +860,7 @@ async fn adopt(id: u64, uid: u32, pid: u32, grant: &Grant, devices: &[String]) -
     childless(pid)?;
     let unit = UnitKind::Run.unit(id);
     let l = &grant.limits;
-    let weight = match grant.class {
-        Class::Interactive => 1000,
-        Class::Service => 500,
-        Class::Batch => 100,
-    };
+    let weight = runner::cpu_weight(grant.class);
     let mut props: Vec<Vec<String>> = Vec::new();
     let mut prop = |name: &str, signature: &str, values: &[String]| {
         let mut p = vec![name.to_string(), signature.to_string()];

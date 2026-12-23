@@ -152,14 +152,14 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             Err(r) => return r,
         };
         match gate.handle.enter(gate.max_hold).await {
-            Ok(guard) => Some((guard, slot)),
-            Err(busy) => {
+            Some(guard) => Some((guard, slot)),
+            None => {
                 let mut r = error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "the server is busy elsewhere",
                 );
                 r.headers_mut()
-                    .insert(header::RETRY_AFTER, busy.retry_after_s.into());
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("30"));
                 return r;
             }
         }

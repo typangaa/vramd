@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 use vramd::config::{parse_array, parse_duration, parse_mib, Config};
@@ -171,12 +171,6 @@ enum Admin {
     Backup { file: PathBuf },
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum ClassArg {
-    Interactive,
-    Batch,
-}
-
 #[derive(Args)]
 struct JobArgs {
     /// VRAM per card, e.g. 8G. Without it the job gets whole cards.
@@ -197,7 +191,7 @@ struct JobArgs {
     #[arg(long)]
     ram: Option<String>,
     #[arg(long, default_value = "batch")]
-    class: ClassArg,
+    class: Class,
     /// Higher goes first within a class; below 0 goes after the others.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i32,
@@ -221,19 +215,13 @@ impl JobArgs {
         } else {
             GpuSelect::Any(self.gpus.unwrap_or(1))
         };
-        let name = self.name.unwrap_or_else(|| {
-            let first = cmd.first().map(String::as_str).unwrap_or("job");
-            short(first.rsplit('/').next().unwrap_or(first))
-        });
+        let name = self.name.unwrap_or_else(|| name_of(&cmd, "job"));
         let vram_mib = self.vram.as_deref().map(size).transpose()?;
         let ram_mib = self.ram.as_deref().map(size).transpose()?;
         Ok(Ask {
             kind,
             name,
-            class: match self.class {
-                ClassArg::Interactive => Class::Interactive,
-                ClassArg::Batch => Class::Batch,
-            },
+            class: self.class,
             priority: self.priority,
             request: Request {
                 exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
@@ -255,7 +243,9 @@ impl JobArgs {
 }
 
 /// A name taken from a command, cut to what the daemon accepts.
-fn short(name: &str) -> String {
+fn name_of(cmd: &[String], unnamed: &str) -> String {
+    let first = cmd.first().map_or(unnamed, String::as_str);
+    let name = first.rsplit('/').next().unwrap_or(first);
     name.chars().filter(|c| !c.is_control()).take(32).collect()
 }
 
@@ -333,8 +323,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             ask.cwd = std::env::current_dir()?.display().to_string();
             ask.env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-                .filter(|(k, _)| !k.starts_with(|c: char| c.is_ascii_digit()))
+                .filter(|(k, _)| job_exec::env_name(k))
                 .collect();
             let body = serde_json::to_vec(&ask)?;
             let reply: serde_json::Value = client::json(&socket, "POST", "/v1/jobs", body).await?;
@@ -352,10 +341,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
             let ask = Ask {
                 kind: Kind::Hold,
-                name: cmd.first().map_or_else(
-                    || "hold".into(),
-                    |c| short(c.rsplit('/').next().unwrap_or(c)),
-                ),
+                name: name_of(&cmd, "hold"),
                 class: Class::Interactive,
                 priority: 0,
                 request: Request {

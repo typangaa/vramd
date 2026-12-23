@@ -15,14 +15,6 @@ pub struct Caller {
     pub admin: bool,
 }
 
-/// Someone about whom nothing is known.
-const NOBODY: Caller = Caller {
-    uid: u32::MAX,
-    gid: u32::MAX,
-    pid: None,
-    admin: false,
-};
-
 impl Caller {
     pub fn may(&self, owner: u32) -> bool {
         self.admin || self.uid == owner
@@ -30,7 +22,7 @@ impl Caller {
 }
 
 /// The third field of a `passwd` or `group` entry, or the first: id or name.
-fn entry(database: &str, key: &str, field: usize) -> Option<String> {
+pub(crate) fn entry(database: &str, key: &str, field: usize) -> Option<String> {
     let out = Command::new("getent").args([database, "--", key]).output();
     let line = String::from_utf8(out.ok()?.stdout).ok()?;
     line.trim().split(':').nth(field).map(str::to_string)
@@ -192,8 +184,10 @@ impl Daemon {
     /// Everything, for the metrics, which only count it.
     pub fn status(&self) -> Status {
         self.status_for(&Caller {
+            uid: u32::MAX,
+            gid: u32::MAX,
+            pid: None,
             admin: true,
-            ..NOBODY
         })
     }
 
@@ -210,7 +204,7 @@ impl Daemon {
         status::Job {
             id: r.id,
             name: r.ask.name.clone(),
-            kind: r.ask.kind.as_str().into(),
+            kind: format!("{:?}", r.ask.kind).to_lowercase(),
             class: format!("{:?}", r.ask.class).to_lowercase(),
             state: state.into(),
             gpus: r.gpus.clone(),
@@ -250,14 +244,19 @@ impl Daemon {
         let rows = inner.store.history(&filter)?;
         Ok(rows
             .into_iter()
-            .map(|row| inner.jobs.get(&row.id).map_or(row, |j| j.rec.clone()))
+            .map(|row| match inner.jobs.get(&row.id) {
+                // The start time is only written to the database.
+                Some(j) => store::Job {
+                    started: row.started,
+                    ..j.rec.clone()
+                },
+                None => row,
+            })
             .collect())
     }
 
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
-        let mut raw = [0u8; 32];
-        std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut raw)?;
-        let key = format!("vk_{}", raw.map(|b| format!("{b:02x}")).concat());
+        let key = format!("vk_{}", crate::web::random());
         let hash = crate::gate::hash_key(&key);
         let id = self.lock().store.add_key(&hash, who.uid)?;
         self.keys.write().expect("lock").insert(hash, who.uid);
