@@ -287,9 +287,15 @@ impl Store {
         Ok(Store { conn, _lock: lock })
     }
 
-    /// Record a submission; acknowledge it only if this returns `Ok`. All
-    /// tasks of an array are stored or none. Fsyncs once.
+    /// [`Store::add`], for those who need only the ids.
     pub fn insert(&mut self, new: &NewJob) -> Result<Vec<u64>> {
+        Ok(self.add(new)?.iter().map(|j| j.id).collect())
+    }
+
+    /// Record a submission; acknowledge it only if this returns `Ok`. All
+    /// tasks of an array are stored or none, and read back before the commit:
+    /// nothing can fail once they are in. Fsyncs once.
+    pub fn add(&mut self, new: &NewJob) -> Result<Vec<Job>> {
         let ask = &new.ask;
         let tasks: Vec<Option<u32>> = match &new.array {
             None => vec![None],
@@ -352,8 +358,13 @@ impl Store {
                 bail!("dependency on unknown job {on}");
             }
         }
+        let sql = format!("{SELECT} WHERE spec_id = ?1 ORDER BY job.id");
+        let jobs = tx
+            .prepare(&sql)?
+            .query_and_then([spec], read_job)?
+            .collect::<Result<_>>()?;
         tx.commit()?;
-        Ok(ids)
+        Ok(jobs)
     }
 
     /// Move a job to another state, or fail without changing anything if that
@@ -1028,6 +1039,18 @@ mod tests {
         assert_eq!(s.deps(task).unwrap(), [(After::Ok, first)]);
         s.transition(first, &to(State::Failed, 1)).unwrap();
         assert_eq!(s.outcome(first).unwrap(), Some(Outcome::Failing));
+    }
+
+    #[test]
+    fn a_submission_that_cannot_be_read_back_is_not_stored() {
+        let (_dir, mut s) = fresh();
+        let spoil = "CREATE TRIGGER t AFTER INSERT ON job BEGIN \
+                     UPDATE job SET request = 'x' WHERE id = new.id; END";
+        s.conn.execute_batch(spoil).unwrap();
+        assert!(s.insert(&new_job("a")).is_err());
+        let count = "SELECT count(*) FROM job";
+        let jobs: u64 = s.conn.query_row(count, [], |r| r.get(0)).unwrap();
+        assert_eq!(jobs, 0);
     }
 
     #[test]

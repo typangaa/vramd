@@ -317,11 +317,12 @@ impl Daemon {
             ask,
         };
         // Acknowledged only once it is on disk.
-        let ids = inner.store.insert(&new).inspect_err(|e| {
+        let added = inner.store.add(&new).inspect_err(|e| {
             inner.fault = Some(format!("{e:#}"));
         })?;
-        for &id in &ids {
-            let rec = inner.store.job(id)?.context("the new job is gone")?;
+        let first = added[0].id;
+        for rec in added {
+            let id = rec.id;
             let job = Job::new(rec, events.clone());
             job.send(Event::Queued { id });
             inner.jobs.insert(id, job);
@@ -329,7 +330,7 @@ impl Daemon {
         inner.deps_dirty = true;
         drop(inner);
         self.kick.notify_one();
-        Ok(ids[0])
+        Ok(first)
     }
 
     /// An attached client says what its command returned, before it leaves.
