@@ -1,7 +1,13 @@
+pub mod api;
+pub mod client;
 pub mod config;
+pub mod daemon;
 pub mod gate;
 pub mod model;
+pub mod paths;
 pub mod probe;
+pub mod proto;
+pub mod runner;
 pub mod sched;
 pub mod service;
 pub mod status;
