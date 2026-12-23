@@ -101,6 +101,12 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
     }
 }
 
+/// Why the quota rules `req` out even for someone who holds nothing.
+pub fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
+    let why = quota_block(quota, Tally::default(), req)?;
+    Some(why.replace("waiting: at", "never fits: above"))
+}
+
 /// Check a submission against its owner's limits. Returns the time limit to
 /// give the job, or why it could never run. `queued` counts the user's
 /// unfinished queued jobs.
@@ -118,8 +124,8 @@ pub fn admit(
     if let Some(n) = limits.max_queued.filter(|&n| queued >= n) {
         return Err(format!("you already have {n} jobs queued"));
     }
-    if let Some(why) = quota_block(&limits.quota, Tally::default(), req) {
-        return Err(why.replace("waiting: at", "never fits: above"));
+    if let Some(why) = above_quota(&limits.quota, req) {
+        return Err(why);
     }
     let held = hold || class == Class::Interactive;
     let cap = [limits.max_time_s, limits.max_hold_s.filter(|_| held)]

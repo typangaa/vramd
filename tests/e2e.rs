@@ -1971,3 +1971,17 @@ fn a_server_that_yielded_to_a_job_then_held_still_serves() {
     assert!(get(&listen).starts_with("HTTP/1.1 200"));
     assert_eq!(job(&d.status().unwrap(), both)["state"], "queued");
 }
+
+#[test]
+fn a_queued_job_above_a_lowered_quota_fails() {
+    let mut d = Daemon::start(PLAIN);
+    let block = d.submit(&["--gpu", "0"], "sleep 2");
+    d.job_state(block, "running");
+    let two = d.submit(&["--gpus", "2"], "true");
+    let lower = format!("{PLAIN}[limits]\nmax_gpus = 1\n");
+    std::fs::write(d.path("config.toml"), lower).unwrap();
+    d.restart("-KILL");
+    let status = d.job_state(two, "failed");
+    let detail = job(&status, two)["detail"].clone();
+    assert_eq!(detail, "never fits: above your limit of 1 cards");
+}

@@ -273,13 +273,17 @@ impl Daemon {
     }
 
     /// Fail queued jobs that got in before the machine was known, or that it
-    /// has since become too small for.
+    /// or their owner's quota has since become too small for.
     fn refuse_impossible(&self, inner: &mut Inner) {
         let verdicts: Vec<(u64, Option<String>)> = inner
             .jobs
             .values()
             .filter(|j| j.rec.state == State::Queued)
-            .map(|j| (j.rec.id, self.impossible(inner, &j.rec.ask.request)))
+            .map(|j| {
+                let (quota, req) = (&inner.limits[&j.rec.uid].quota, &j.rec.ask.request);
+                let why = self.impossible(inner, req);
+                (j.rec.id, why.or_else(|| policy::above_quota(quota, req)))
+            })
             .collect();
         for (id, verdict) in verdicts {
             let Some(job) = inner.jobs.get_mut(&id) else {
