@@ -9,19 +9,26 @@ fi
 
 # Like debhelper's snippets: deb-systemd-helper/-invoke honour policy-rc.d and
 # the admin's choice to disable a unit; plain systemctl otherwise.
+units="vramd-helper.service vramd.service"
 if command -v deb-systemd-helper >/dev/null 2>&1; then
-    deb-systemd-helper unmask vramd-helper.service vramd.service >/dev/null || true
-    deb-systemd-helper enable vramd-helper.service vramd.service >/dev/null || true
+    for unit in $units; do
+        deb-systemd-helper unmask "$unit" >/dev/null || true
+        # Only on the first install, so a unit the admin disabled stays so.
+        deb-systemd-helper --quiet was-enabled "$unit" || deb-systemd-helper enable "$unit" >/dev/null || true
+    done
+elif [ -d /run/systemd/system ] && [ -z "$2" ]; then
+    systemctl enable $units || true
 fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    # The helper goes first; the daemon only Wants it.
-    if [ -z "$2" ]; then action=start; else action=try-restart; fi
-    for unit in vramd-helper vramd; do
+    # The helper goes first; the daemon only Wants it. restart also starts a
+    # stopped unit, which covers a reinstall after remove; skip disabled ones.
+    for unit in $units; do
+        systemctl --quiet is-enabled "$unit" || continue
         if command -v deb-systemd-invoke >/dev/null 2>&1; then
-            deb-systemd-invoke "$action" "$unit.service" || echo "vramd: could not $action $unit" >&2
+            deb-systemd-invoke restart "$unit" || echo "vramd: could not start $unit" >&2
         else
-            systemctl "$action" "$unit.service" || echo "vramd: could not $action $unit" >&2
+            systemctl restart "$unit" || echo "vramd: could not start $unit" >&2
         fi
     done
 fi
