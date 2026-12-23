@@ -91,6 +91,15 @@ impl Job {
         self.rec.detail = detail;
     }
 
+    /// It has to leave, or could not stay, before its command ever ran.
+    pub fn never_ran(&mut self) {
+        if self.preempted() && self.rec.ask.requeue && !self.rec.cancelled {
+            self.requeue("preempted, queued again");
+        } else {
+            self.settle();
+        }
+    }
+
     /// Tell it to leave; grace runs from now.
     pub fn stop(&mut self, why: &str) {
         self.rec.state = State::Stopping;

@@ -780,8 +780,18 @@ impl Daemon {
     }
 
     async fn spawn_job(self: Arc<Self>, id: u64) {
-        let Some((rec, unit)) = self.lock().jobs.get(&id).map(|j| (j.rec.clone(), j.unit())) else {
-            return;
+        let (rec, unit) = {
+            let mut inner = self.lock();
+            let Some(job) = inner.jobs.get_mut(&id) else {
+                return;
+            };
+            // Cancelled or preempted since it was granted: do not start it.
+            if job.rec.state != State::Running {
+                job.never_ran();
+                inner.sync();
+                return;
+            }
+            (job.rec.clone(), job.unit())
         };
         let grant_env = system::grant_env(&rec);
         let mut env: Vec<(String, String)> = rec
@@ -829,7 +839,7 @@ impl Daemon {
                 if job.rec.state == State::Running {
                     job.requeue(why);
                 } else {
-                    job.settle();
+                    job.never_ran();
                 }
                 inner.sync();
                 return;
@@ -842,11 +852,12 @@ impl Daemon {
                         self.stop_unit(job, false);
                     }
                 }
-                Err(e) => {
+                Err(e) if job.rec.state == State::Running => {
                     job.rec.state = State::Failed;
                     let detail = format!("could not start: {e:#}");
                     job.rec.detail = detail.chars().take(500).collect();
                 }
+                Err(_) => job.never_ran(),
             }
             inner.sync();
         }
@@ -863,4 +874,62 @@ fn lock_dir(dir: &std::path::Path) -> Result<std::fs::File> {
         bail!("another vramd is using {} ({e})", dir.display());
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that is not running: the test decides when anything happens.
+    fn idle(dir: &Path) -> (Arc<Daemon>, Caller, Ask) {
+        let mut daemon = Daemon::new(Config::default(), dir.into(), false).unwrap();
+        Arc::get_mut(&mut daemon).unwrap().runner = Runner::Direct(dir.into());
+        let who = Caller {
+            uid: daemon.uid,
+            gid: 0,
+            pid: None,
+            admin: false,
+        };
+        let ask = serde_json::from_value(serde_json::json!({
+            "kind": "submit", "name": "t", "class": "batch", "requeue": true,
+            "request": {"gpus": "none", "vram_mib": 0, "ram_mib": 1, "cpus": 1},
+            "cmd": ["true"], "cwd": "/",
+        }));
+        (daemon, who, ask.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_job_told_to_leave_right_after_its_grant_is_never_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        for (cancel, after) in [(true, State::Cancelled), (false, State::Queued)] {
+            let id = daemon.submit(&who, ask.clone(), None).unwrap();
+            // The start runs only once this task yields.
+            daemon.grant(&mut daemon.lock(), id, Vec::new());
+            match cancel {
+                true => daemon.cancel(&who, id).unwrap(),
+                false => daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED),
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!daemon.log_path(id, who.uid).exists(), "it was started");
+            let rec = daemon.lock().record(&who, id).unwrap();
+            assert_eq!(rec.state, after);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_preempted_while_its_start_fails_is_queued_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, mut ask) = idle(dir.path());
+        ask.cwd = "/nonexistent".into();
+        let id = daemon.submit(&who, ask, None).unwrap();
+        let held = daemon.devices.lock().await; // the start waits here
+        daemon.grant(&mut daemon.lock(), id, Vec::new());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED);
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let rec = daemon.lock().record(&who, id).unwrap();
+        assert_eq!(rec.state, State::Queued, "{}", rec.detail);
+    }
 }
