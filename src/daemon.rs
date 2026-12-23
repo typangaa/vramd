@@ -763,6 +763,7 @@ impl Daemon {
         }
         job.saved.0 = State::Running;
         job.rec.state = State::Running;
+        job.rec.started = Some(start.at);
         job.run_since = Some(Instant::now());
         job.rec.detail.clear();
         job.exit = None;

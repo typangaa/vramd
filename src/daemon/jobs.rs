@@ -102,6 +102,7 @@ impl Job {
     pub fn requeue(&mut self, why: &str) {
         self.rec.state = State::Queued;
         self.rec.gpus.clear();
+        self.rec.started = None;
         self.rec.detail = why.into();
     }
 

@@ -245,11 +245,7 @@ impl Daemon {
         Ok(rows
             .into_iter()
             .map(|row| match inner.jobs.get(&row.id) {
-                // The start time is only written to the database.
-                Some(j) => store::Job {
-                    started: row.started,
-                    ..j.rec.clone()
-                },
+                Some(j) => j.rec.clone(),
                 None => row,
             })
             .collect())

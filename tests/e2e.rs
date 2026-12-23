@@ -1986,3 +1986,23 @@ fn suspended_time_counts_neither_against_a_time_limit_nor_as_usage() {
     assert!(cpu_h.parse::<f64>().unwrap() < 0.1, "{usage}");
     d.output(&["cancel", &id.to_string()]);
 }
+
+#[test]
+fn a_requeued_job_has_no_start_time_in_history() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--gpu", "0", "--requeue"], "sleep 30");
+    d.job_state(id, "running");
+    let started = |d: &Daemon| history(d, &[]).pop().unwrap()["started"].clone();
+    assert!(started(&d).as_u64().is_some());
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0", "--", "sleep", "3"])
+        .spawn()
+        .unwrap();
+    d.job_state(id, "queued");
+    assert_eq!(history(&d, &[]).last().unwrap()["id"], id);
+    let row = history(&d, &[]).pop().unwrap();
+    assert!(row["started"].is_null(), "{row}");
+    hold.wait().unwrap();
+    d.output(&["cancel", &id.to_string()]);
+}
