@@ -133,6 +133,33 @@ started again.
 A job without `--vram` needs an empty card (at most `[headroom] idle` in use),
 whoever is using it. `hold` takes the card regardless.
 
+### Gate keys and per-user caps
+
+`auth = "key"` (the default in system mode; `"none"` in single-user mode) makes
+the gate answer `401` unless the request has `Authorization: Bearer KEY`, as
+OpenAI-style clients send it. The gate removes that header before forwarding.
+Each user makes their own keys (an admin sees and revokes all):
+
+```sh
+vramd key new         # prints the key once; only its SHA-256 is stored
+vramd key list
+vramd key revoke 3    # stops working at once
+```
+
+In system mode `auth = "none"` needs a loopback `listen`. Per key owner, at most
+`max_in_flight` (8) requests are served and `max_held` (32) are held for the
+server; more get `429` while other users carry on. `/health` needs no key.
+
+`backend_key_file = "/etc/vramd/llm.key"` makes the gate send that file's
+contents to the server as `Authorization: Bearer`; start the server with the
+same key. **Without it any local user can talk to the backend port directly and
+bypass the gate**, its keys, caps and draining.
+
+In system mode a service is `control = { systemd = "llm.service", user = "alice" }`
+(`systemctl --user --machine=alice@.host`; without `user`, a system unit).
+Command controls are not supported there. The vramd user needs permission to
+manage that unit (polkit). Services exist only in the admin's config.
+
 ### Elastic servers
 
 With `min_vram`, `resize` and `restore` (see the example config), a server that

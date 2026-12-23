@@ -1421,3 +1421,32 @@ fn a_server_that_cannot_be_shrunk_again_beside_a_job_is_stopped() {
     });
     assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
 }
+
+#[test]
+fn keys_are_each_users_own() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let made = request(&d, ALICE, "POST", "/v1/keys", "");
+    assert!(
+        made.starts_with("HTTP/1.1 200") && made.contains("\"vk_"),
+        "{made}"
+    );
+    let id = made
+        .split("\"id\":")
+        .nth(1)
+        .unwrap()
+        .split([',', '}'])
+        .next()
+        .unwrap();
+    assert!(!request(&d, BOB, "GET", "/v1/keys", "").contains("vk_"));
+    assert!(request(&d, BOB, "GET", "/v1/keys", "").contains("[]"));
+    assert!(request(&d, ALICE, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    let path = format!("/v1/keys/{id}");
+    assert!(request(&d, BOB, "DELETE", &path, "").starts_with("HTTP/1.1 400"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    assert!(request(&d, ALICE, "DELETE", &path, "").starts_with("HTTP/1.1 200"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains("[]"));
+    // The CLI prints the key once.
+    let (code, out) = d.output(&["key", "new"]);
+    assert!(code == 0 && out.trim().starts_with("vk_"), "{out}");
+}

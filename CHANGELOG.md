@@ -4,6 +4,12 @@
 
 ### Added
 
+- LLM gate keys: `auth = "none" | "key"` per service (default `key` in system
+  mode), `vramd key new|list|revoke`, keys stored only as SHA-256, `401` without
+  a valid key, the header is stripped; `backend_key_file`; per-user
+  `max_in_flight` (8) and `max_held` (32) with `429`.
+- `[[service]]` works in system mode: `control = { systemd = "x.service", user =
+  "alice" }`. Command controls are refused there.
 - Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
   acknowledged only once it is on disk. If the database cannot be written (full
   disk), new jobs are refused and nothing is started, running jobs are still

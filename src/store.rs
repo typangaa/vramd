@@ -19,6 +19,7 @@ use crate::proto::Ask;
 use crate::runner::Limits;
 
 /// One entry per schema version; only ever append.
+#[rustfmt::skip]
 const MIGRATIONS: &[&str] = &["
 CREATE TABLE spec(id INTEGER PRIMARY KEY, cmd TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL);
 CREATE TABLE job(
@@ -54,6 +55,9 @@ CREATE TABLE dep(
 CREATE INDEX dep_job ON dep(job_id);
 CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
   since INTEGER NOT NULL);
+", "
+CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE,
+  uid INTEGER NOT NULL, user TEXT NOT NULL, created INTEGER NOT NULL);
 "];
 
 const DAY: u64 = 86_400;
@@ -441,6 +445,37 @@ impl Store {
     pub fn job(&self, id: u64) -> Result<Option<Job>> {
         let sql = format!("{SELECT} WHERE job.id = ?1");
         Ok(self.jobs(&sql, [id])?.pop())
+    }
+
+    /// Remember the hash of a new gate key; returns its id.
+    pub fn add_key(&self, hash: &str, uid: u32, user: &str, now: u64) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO gate_key(hash, uid, user, created) VALUES (?1, ?2, ?3, ?4)",
+            params![hash, uid, user, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// `(id, uid, user, created)` of a user's keys, or of all when `uid` is `None`.
+    pub fn keys(&self, uid: Option<u32>) -> Result<Vec<(i64, u32, String, u64)>> {
+        let mut q = self.conn.prepare(
+            "SELECT id, uid, user, created FROM gate_key WHERE ?1 IS NULL OR uid = ?1 ORDER BY id",
+        )?;
+        let rows = q.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Whether a key was removed.
+    pub fn revoke_key(&self, id: i64, uid: Option<u32>) -> Result<bool> {
+        let sql = "DELETE FROM gate_key WHERE id = ?1 AND (?2 IS NULL OR uid = ?2)";
+        Ok(self.conn.execute(sql, params![id, uid])? > 0)
+    }
+
+    /// `(hash, uid)` of every key.
+    pub fn key_hashes(&self) -> Result<Vec<(String, u32)>> {
+        let mut q = self.conn.prepare("SELECT hash, uid FROM gate_key")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Every unfinished job, oldest first: what to restore at start.

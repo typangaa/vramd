@@ -32,6 +32,11 @@ idle_yield_s = 60              # quiet for this long: batch jobs may take the ca
 max_hold_s = 300               # held longer than this: 503 + Retry-After
 drain_timeout_s = 600
 start_timeout_s = 600
+# auth = "key"                # "none" | "key"; default "key" in system mode, else "none"
+# backend_key_file = "/etc/vramd/llm.key"  # sent to the server; else local users bypass the gate
+# max_in_flight = 8           # per key owner; more gets 429
+# max_held = 32
+# System mode: control = { systemd = "llama.service", user = "alice" } (no command controls)
 # response_timeout_s = 600  # wait for response headers, then 504
 # Elastic (optional, all three or none; one card only): shrink it beside a job
 # instead of stopping it (systemd control only). This is Strata started with "vram_elastic": true.

@@ -72,3 +72,5 @@ after the server has been quiet for `idle_yield_s`.
 - While the job holds the card your next request waits, and gets `503` after
   `max_hold_s`. For longer jobs, submit and end your turn.
 - Never stop or restart the LLM server yourself; vramd does it.
+- A gate may need a key: `vramd key new` (shown once), sent as
+  `Authorization: Bearer`. Keep it secret; `vramd key revoke ID` removes it.

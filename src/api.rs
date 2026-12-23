@@ -23,6 +23,7 @@ use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
+use crate::config::Auth;
 use crate::daemon::{Caller, Daemon, CHUNK};
 use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Event, Kind};
@@ -211,6 +212,25 @@ async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response 
     }
 }
 
+fn reply<T: serde::Serialize>(r: Result<T>) -> Response {
+    r.map_or_else(refuse, |v| Json(v).into_response())
+}
+
+async fn key_new(State(d): App, who: Caller) -> Response {
+    reply(
+        d.new_key(&who)
+            .map(|(id, key)| serde_json::json!({ "id": id, "key": key })),
+    )
+}
+
+async fn key_list(State(d): App, who: Caller) -> Response {
+    reply(d.list_keys(&who))
+}
+
+async fn key_revoke(State(d): App, who: Caller, UrlPath(id): UrlPath<i64>) -> Response {
+    reply(d.revoke_key(&who, id))
+}
+
 #[derive(serde::Deserialize)]
 struct Exit {
     code: i32,
@@ -350,6 +370,8 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs/{id}/log", get(log))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
+        .route("/v1/keys", post(key_new).get(key_list))
+        .route("/v1/keys/{id}", delete(key_revoke))
         // A job must fit one request to the helper.
         .layer(DefaultBodyLimit::max(MAX_SPEC as usize - 65536))
         .with_state(d)
@@ -424,6 +446,16 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             .await
             .with_context(|| format!("service {}: {}", cfg.name, cfg.listen))?;
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
+        let key_file = |f: &std::path::PathBuf| {
+            let key = std::fs::read_to_string(f).with_context(|| format!("{}", f.display()))?;
+            anyhow::Ok(key.trim().to_string())
+        };
+        let access = crate::gate::Access {
+            keys: (cfg.auth(daemon.system()) == Auth::Key).then(|| daemon.keys.clone()),
+            backend_key: cfg.backend_key_file.as_ref().map(key_file).transpose()?,
+            max_in_flight: cfg.max_in_flight.unwrap_or(8),
+            max_held: cfg.max_held.unwrap_or(32),
+        };
         tokio::spawn(crate::gate::serve(
             listener,
             cfg.backend,
@@ -436,6 +468,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
                 .collect(),
             Duration::from_secs(cfg.max_hold_s),
             Duration::from_secs(cfg.response_timeout_s),
+            access,
         ));
     }
 
