@@ -16,6 +16,8 @@ pub struct Gpu {
     pub total_mib: u64,
     /// Free memory as reported by the driver, so unmanaged processes count.
     pub free_mib: u64,
+    /// False when the card cannot be read: it exists but takes nothing new.
+    pub online: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -128,8 +130,8 @@ pub fn schedule(host: &Host, room: &Headroom, holders: &[Holder], waiters: &[Wai
             ),
         };
         claims.gpus.extend(gpus);
-        claims.ram_mib += w.req.ram_mib;
-        claims.cpus += w.req.cpus;
+        claims.ram_mib = claims.ram_mib.saturating_add(w.req.ram_mib);
+        claims.cpus = claims.cpus.saturating_add(w.req.cpus);
         out.blocked.push((w.id, reason));
     }
     out
@@ -149,9 +151,9 @@ fn granted(w: &Waiter, gpus: &[u32]) -> Holder {
     }
 }
 
-fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String> {
+pub fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String> {
     let cards = |idx: &u32| host.gpus.iter().find(|g| g.index == *idx);
-    let big_enough = |g: &Gpu| req.vram_mib + room.vram_mib <= g.total_mib;
+    let big_enough = |g: &Gpu| req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib;
     let ok = match &req.gpus {
         GpuSelect::None => true,
         GpuSelect::Any(n) => host.gpus.iter().filter(|g| big_enough(g)).count() >= *n as usize,
@@ -160,42 +162,47 @@ fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String> {
     if !ok {
         return Some("never fits: not enough cards of that size".into());
     }
-    if req.ram_mib + room.ram_mib > host.ram_total_mib {
+    if req.ram_mib.saturating_add(room.ram_mib) > host.ram_total_mib {
         return Some("never fits: more RAM than the machine has".into());
     }
-    if req.cpus + room.cpus > host.cpus {
+    if req.cpus.saturating_add(room.cpus) > host.cpus {
         return Some("never fits: more CPUs than the machine has".into());
     }
     None
 }
 
 fn vram_available(gpu: &Gpu, room: &Headroom, held: &[Holder]) -> u64 {
-    let reserved: u64 = held
+    let reserved = held
         .iter()
         .filter(|h| h.gpus.contains(&gpu.index))
         .map(|h| {
             let used = h.vram_used.get(&gpu.index).copied().unwrap_or(0);
             h.req.vram_mib.saturating_sub(used)
         })
-        .sum();
-    gpu.free_mib.saturating_sub(room.vram_mib + reserved)
+        .fold(room.vram_mib, u64::saturating_add);
+    gpu.free_mib.saturating_sub(reserved)
 }
 
 fn ram_available(host: &Host, room: &Headroom, held: &[Holder]) -> u64 {
-    let reserved: u64 = held
+    let reserved = held
         .iter()
         .map(|h| h.req.ram_mib.saturating_sub(h.ram_used_mib))
-        .sum();
-    host.ram_available_mib
-        .saturating_sub(room.ram_mib + reserved)
+        .fold(room.ram_mib, u64::saturating_add);
+    host.ram_available_mib.saturating_sub(reserved)
 }
 
 fn cpus_available(host: &Host, room: &Headroom, held: &[Holder]) -> u32 {
-    let used: u32 = held.iter().map(|h| h.req.cpus).sum();
-    host.cpus.saturating_sub(room.cpus + used)
+    let used = held
+        .iter()
+        .map(|h| h.req.cpus)
+        .fold(room.cpus, u32::saturating_add);
+    host.cpus.saturating_sub(used)
 }
 
 fn card_usable(gpu: &Gpu, room: &Headroom, held: &[Holder], w: &Waiter) -> bool {
+    if !gpu.online {
+        return false;
+    }
     let req = &w.req;
     let mut on_card = held.iter().filter(|h| h.gpus.contains(&gpu.index));
     if req.exclusive {
@@ -217,10 +224,12 @@ fn place(
 ) -> Option<Vec<u32>> {
     let req = &w.req;
     // A request for nothing must not be refused because the host is already over.
-    if req.ram_mib > 0 && req.ram_mib + claims.ram_mib > ram_available(host, room, held) {
+    if req.ram_mib > 0
+        && req.ram_mib.saturating_add(claims.ram_mib) > ram_available(host, room, held)
+    {
         return None;
     }
-    if req.cpus > 0 && req.cpus + claims.cpus > cpus_available(host, room, held) {
+    if req.cpus > 0 && req.cpus.saturating_add(claims.cpus) > cpus_available(host, room, held) {
         return None;
     }
     let usable = |g: &&Gpu| !claims.gpus.contains(&g.index) && card_usable(g, room, held, w);
@@ -272,9 +281,12 @@ fn without(host: &Host, held: &[Holder], gone: &BTreeSet<u64>) -> (Host, Vec<Hol
         }
         for g in &mut host.gpus {
             let used = h.vram_used.get(&g.index).copied().unwrap_or(0);
-            g.free_mib = (g.free_mib + used).min(g.total_mib);
+            g.free_mib = g.free_mib.saturating_add(used).min(g.total_mib);
         }
-        host.ram_available_mib = (host.ram_available_mib + h.ram_used_mib).min(host.ram_total_mib);
+        host.ram_available_mib = host
+            .ram_available_mib
+            .saturating_add(h.ram_used_mib)
+            .min(host.ram_total_mib);
     }
     (host, rest)
 }
@@ -331,7 +343,7 @@ fn likely_cards(host: &Host, room: &Headroom, held: &[Holder], req: &Request) ->
             let mut all: Vec<&Gpu> = host
                 .gpus
                 .iter()
-                .filter(|g| req.vram_mib + room.vram_mib <= g.total_mib)
+                .filter(|g| req.vram_mib.saturating_add(room.vram_mib) <= g.total_mib)
                 .collect();
             all.sort_by_key(|g| (std::cmp::Reverse(vram_available(g, room, held)), g.index));
             all.iter().take(*n as usize).map(|g| g.index).collect()
@@ -346,10 +358,25 @@ fn shortage(
     claims: &Claims,
     req: &Request,
 ) -> String {
-    if req.ram_mib > 0 && req.ram_mib + claims.ram_mib > ram_available(host, room, held) {
+    let offline = |g: &Gpu| !g.online;
+    let unreadable = match &req.gpus {
+        GpuSelect::None => false,
+        GpuSelect::Pinned(ids) => host
+            .gpus
+            .iter()
+            .any(|g| offline(g) && ids.contains(&g.index)),
+        GpuSelect::Any(n) => host.gpus.iter().filter(|g| g.online).count() < *n as usize,
+    };
+    if req.ram_mib > 0
+        && req.ram_mib.saturating_add(claims.ram_mib) > ram_available(host, room, held)
+    {
         "waiting for RAM".into()
-    } else if req.cpus > 0 && req.cpus + claims.cpus > cpus_available(host, room, held) {
+    } else if req.cpus > 0
+        && req.cpus.saturating_add(claims.cpus) > cpus_available(host, room, held)
+    {
         "waiting for CPUs".into()
+    } else if unreadable {
+        "waiting: a GPU cannot be read".into()
     } else if !claims.gpus.is_empty() {
         "waiting behind an earlier request".into()
     } else {
@@ -368,6 +395,7 @@ mod tests {
                     index,
                     total_mib: 24_000,
                     free_mib: 24_000,
+                    online: true,
                 })
                 .collect(),
             ram_total_mib: 256_000,
@@ -582,6 +610,36 @@ mod tests {
         assert_eq!(schedule(&h, &room, &[], &[server]).grants.len(), 1);
         let job = waiter(1, Class::Batch, want);
         assert!(schedule(&h, &room, &[], &[job]).grants.is_empty());
+    }
+
+    #[test]
+    fn absurd_sizes_neither_panic_nor_wrap() {
+        let mut huge = req(GpuSelect::Any(1), u64::MAX);
+        huge.ram_mib = u64::MAX - 100;
+        huge.cpus = u32::MAX;
+        let room = Headroom {
+            vram_mib: 512,
+            ram_mib: 4_000,
+            cpus: 2,
+            idle_mib: 0,
+        };
+        let w = [
+            waiter(1, Class::Batch, huge),
+            waiter(2, Class::Batch, req(GpuSelect::Any(1), 1_000)),
+        ];
+        let d = schedule(&host(), &room, &[], &w);
+        assert!(d.blocked[0].1.starts_with("never fits"), "{d:?}");
+        assert_eq!(d.grants.len(), 1);
+    }
+
+    #[test]
+    fn an_unreadable_card_takes_nothing_new() {
+        let mut h = host();
+        h.gpus[0].online = false;
+        let mut whole = req(GpuSelect::Pinned(vec![0]), 0);
+        whole.exclusive = true;
+        let d = run(&h, &[], &[waiter(1, Class::Interactive, whole)]);
+        assert_eq!(d.blocked[0].1, "waiting: a GPU cannot be read");
     }
 
     #[test]

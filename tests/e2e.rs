@@ -29,7 +29,20 @@ struct Daemon {
 
 impl Daemon {
     fn start(config: &str) -> Self {
+        Self::start_with(config, &[])
+    }
+
+    /// `tools` are stand-ins put first in `PATH`, see [`command`].
+    fn start_with(config: &str, tools: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
+        for (name, script) in tools {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join(name), script).unwrap();
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(bin.join(name), mode).unwrap();
+        }
         std::fs::write(dir.path().join("probe.json"), probe([24000, 24000])).unwrap();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
         let child = spawn(dir.path());
@@ -105,6 +118,18 @@ fn command(dir: &Path) -> Command {
         .env("VRAMD_SOCKET", dir.join("sock"))
         .env("VRAMD_CONFIG", dir.join("config.toml"))
         .current_dir(dir);
+    let bin = dir.join("bin");
+    if bin.exists() {
+        let path = std::env::var("PATH").unwrap_or_default();
+        c.env("PATH", format!("{}:{path}", bin.display()));
+    }
+    // A stand-in tool means: go through the real code that calls it.
+    if bin.join("nvidia-smi").exists() {
+        c.env_remove("VRAMD_FAKE_PROBE");
+    }
+    if bin.join("systemctl").exists() {
+        c.env_remove("VRAMD_NO_SYSTEMD");
+    }
     c
 }
 
@@ -268,4 +293,274 @@ fn llm_makes_room_for_a_render_and_comes_back() {
     d.job_state(render, "done");
     let log = std::fs::read_to_string(d.path("control.log")).unwrap();
     assert_eq!(log, "down\nup\n");
+}
+
+/// One raw request on the control socket, past the checks of the command line.
+fn post(d: &Daemon, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(d.path("sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: vramd\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    s.write_all(body.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+fn ask(request: &str) -> String {
+    format!(
+        r#"{{"kind":"submit","name":"x","class":"batch","cmd":["true"],"cwd":"/","request":{request}}}"#
+    )
+}
+
+fn probed(d: &Daemon) {
+    d.until("probed", |s| s["gpus"].as_array().unwrap().len() == 2);
+}
+
+fn jobs(status: &Value) -> usize {
+    status["jobs"].as_array().unwrap().len()
+}
+
+#[test]
+fn absurd_and_empty_requests_are_refused_by_the_daemon() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let max = u64::MAX;
+    for bad in [
+        format!(r#"{{"gpus":"none","vram_mib":0,"ram_mib":{max},"cpus":1}}"#),
+        format!(r#"{{"gpus":{{"any":1}},"vram_mib":{max},"ram_mib":100,"cpus":1}}"#),
+        r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":4294967295}"#.into(),
+        r#"{"gpus":{"any":1},"vram_mib":0,"ram_mib":100,"cpus":1}"#.into(),
+        r#"{"gpus":"none","vram_mib":0,"ram_mib":0,"cpus":1}"#.into(),
+        r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":0}"#.into(),
+    ] {
+        let answer = post(&d, "/v1/jobs", &ask(&bad));
+        assert!(answer.starts_with("HTTP/1.1 400"), "{bad}: {answer}");
+    }
+    assert_eq!(jobs(&d.status().unwrap()), 0);
+}
+
+#[test]
+fn zero_and_absurd_flags_are_refused() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    for args in [
+        &["submit", "--vram", "0", "--", "true"][..],
+        &["submit", "--no-gpu", "--ram", "0", "--", "true"],
+        &["submit", "--no-gpu", "--cpus", "0", "--", "true"],
+        &["submit", "--no-gpu", "--ram", "1e30G", "--", "true"],
+        &["run", "--vram", "0", "--", "true"],
+        &["hold", "--gpu", "0", "--ram", "0", "--", "true"],
+        &["hold", "--gpu", "0", "--cpus", "0", "--", "true"],
+    ] {
+        assert_eq!(d.output(args).0, 2, "{args:?}");
+    }
+    assert_eq!(jobs(&d.status().unwrap()), 0);
+}
+
+#[test]
+fn a_failed_run_is_not_done() {
+    let d = Daemon::start(PLAIN);
+    assert_eq!(
+        d.output(&["run", "--vram", "1G", "--", "sh", "-c", "exit 7"])
+            .0,
+        7
+    );
+    let s = d.job_state(1, "failed");
+    assert_eq!(job(&s, 1)["detail"], "exit 7");
+    assert_eq!(d.output(&["run", "--no-gpu", "--", "true"]).0, 0);
+    d.job_state(2, "done");
+}
+
+#[test]
+fn a_preempted_run_is_not_done() {
+    let d = Daemon::start(PLAIN);
+    let mut run = d
+        .command()
+        .args(["run", "--gpu", "0", "--preemptible", "--", "sleep", "30"])
+        .spawn()
+        .unwrap();
+    d.job_state(1, "running");
+    assert_eq!(d.output(&["hold", "--gpu", "0", "--", "true"]).0, 0);
+    assert_eq!(run.wait().unwrap().code(), Some(143));
+    let s = d.job_state(1, "failed");
+    assert_eq!(job(&s, 1)["detail"], "preempted, exit 143");
+}
+
+#[test]
+fn a_queued_job_whose_client_leaves_is_not_done() {
+    let d = Daemon::start(PLAIN);
+    let first = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(first, "running");
+    let mut waiting = d
+        .command()
+        .args(["run", "--gpu", "0", "--", "true"])
+        .spawn()
+        .unwrap();
+    d.job_state(2, "queued");
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    let s = d.job_state(2, "failed");
+    assert_eq!(job(&s, 2)["detail"], "client went away before it started");
+    d.output(&["cancel", &first.to_string()]);
+    d.job_state(first, "failed");
+}
+
+#[test]
+fn a_request_that_can_never_fit_is_rejected() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    for args in [
+        &["submit", "--vram", "100G", "--", "true"][..],
+        &["submit", "--gpu", "7", "--", "true"],
+        &["submit", "--gpus", "3", "--", "true"],
+        &["submit", "--no-gpu", "--ram", "100G", "--", "true"],
+        &["run", "--no-gpu", "--cpus", "64", "--", "true"],
+        &["hold", "--gpu", "7", "--", "true"],
+    ] {
+        let out = d.command().args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {err}");
+        assert!(err.contains("never fits"), "{args:?}: {err}");
+    }
+    assert_eq!(jobs(&d.status().unwrap()), 0);
+}
+
+#[test]
+fn a_failing_probe_rejects_nothing_that_fits() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    std::fs::write(d.path("probe.json"), "nonsense").unwrap();
+    d.until("probe failing", |s| s["error"].is_string());
+    let gpu = d.submit(&["--gpu", "1", "--vram", "20G"], "true");
+    // CPU-only work does not wait for the cards.
+    let cpu = d.submit(&["--no-gpu"], "true");
+    d.job_state(cpu, "done");
+    d.job_state(gpu, "queued");
+    std::fs::write(d.path("probe.json"), probe([24000, 24000])).unwrap();
+    d.job_state(gpu, "done");
+}
+
+#[test]
+fn a_queued_job_that_stops_fitting_fails() {
+    let mut d = Daemon::start(PLAIN);
+    probed(&d);
+    let first = d.submit(&["--gpu", "0"], "sleep 1");
+    let second = d.submit(&["--gpu", "0", "--vram", "20G"], "true");
+    d.job_state(first, "running");
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    let smaller = probe([8000, 8000]).replace("24000", "8000");
+    std::fs::write(d.path("probe.json"), smaller).unwrap();
+    d.child = spawn(d.dir.path());
+    let s = d.job_state(second, "failed");
+    let detail = job(&s, second)["detail"].to_string();
+    assert!(detail.contains("never fits"), "{detail}");
+}
+
+#[test]
+fn a_second_daemon_on_the_same_state_is_refused() {
+    let d = Daemon::start(PLAIN);
+    let mut second = d
+        .command()
+        .args(["daemon"])
+        .env("VRAMD_SOCKET", d.path("other.sock"))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while second.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let still_running = second.try_wait().unwrap().is_none();
+    let _ = second.kill();
+    let out = second.wait_with_output().unwrap();
+    assert!(!still_running, "a second daemon started");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("another vramd"), "{err}");
+}
+
+#[test]
+fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
+    let smi = "#!/bin/sh\ncase $1 in --query-gpu=*)\n\
+        echo '0, GPU-0, fake, [N/A], [N/A], 0'\n\
+        echo '1, GPU-1, fake, 0, 24000, 0' ;;\nesac\n";
+    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
+    let cpu = d.submit(&["--no-gpu"], "true");
+    d.job_state(cpu, "done");
+    let good = d.submit(&["--gpu", "1", "--vram", "1G"], "true");
+    d.job_state(good, "done");
+    let s = d.status().unwrap();
+    assert_eq!(s["gpus"].as_array().unwrap().len(), 1);
+    assert!(s["error"].is_string(), "{s}");
+}
+
+#[test]
+fn a_failing_nvidia_smi_leaves_cpu_work_alone() {
+    let smi = "#!/bin/sh\necho 'driver mismatch'\nexit 9\n";
+    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
+    let gpu = d.submit(&["--gpu", "0"], "true");
+    let cpu = d.submit(&["--no-gpu"], "true");
+    d.job_state(cpu, "done");
+    d.job_state(gpu, "queued");
+}
+
+#[test]
+fn a_failing_systemctl_stops_neither_grants_nor_reaping_nor_sigkill() {
+    // Enough of systemd: `run` starts a process group, `kill` signals it, and
+    // `show` fails while the file `broken` exists.
+    let run = r#"#!/bin/sh
+dir=$(dirname "$0")
+for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+while [ "$1" != -- ]; do shift; done; shift
+n=$#
+while [ $n -gt 0 ]; do
+  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
+done
+setsid "$@" >/dev/null 2>&1 &
+echo $! > "$dir/$unit.pid"
+"#;
+    let ctl = r#"#!/bin/sh
+dir=$(dirname "$0")
+case $2 in
+  show)
+    [ -e "$dir/broken" ] && exit 1
+    shift 8
+    for u; do
+      state=inactive
+      kill -0 "$(cat "$dir/$u.pid")" 2>/dev/null && state=active
+      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
+    done ;;
+  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
+esac
+"#;
+    let d = Daemon::start_with(PLAIN, &[("systemd-run", run), ("systemctl", ctl)]);
+    std::fs::write(d.path("bin/broken"), "").unwrap();
+    let quick = d.submit(&["--no-gpu"], "true");
+    d.job_state(quick, "done");
+    let stubborn = d.submit(&["--no-gpu"], "trap '' TERM; sleep 30");
+    d.job_state(stubborn, "running");
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(d.output(&["cancel", &stubborn.to_string()]).0, 0);
+    let pid = std::fs::read_to_string(d.path(&format!("bin/vramd-job-{stubborn}.service.pid")));
+    let pid = pid.unwrap().trim().to_string();
+    let start = Instant::now();
+    let gone = || {
+        let kill = Command::new("sh")
+            .args(["-c", &format!("kill -0 -- -{pid}")])
+            .stderr(Stdio::null())
+            .status();
+        !kill.unwrap().success()
+    };
+    while !gone() {
+        assert!(start.elapsed() < Duration::from_secs(10), "not killed");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::remove_file(d.path("bin/broken")).unwrap();
+    d.job_state(stubborn, "failed");
 }

@@ -171,7 +171,11 @@ impl Runner {
                     "ControlGroup",
                 ])
                 .args(units);
-                let out = c.output().await.context("systemctl show")?;
+                c.kill_on_drop(true);
+                let out = tokio::time::timeout(Duration::from_secs(10), c.output())
+                    .await
+                    .context("systemctl show timed out")?
+                    .context("systemctl show")?;
                 if !out.status.success() {
                     bail!("systemctl: {}", String::from_utf8_lossy(&out.stderr).trim());
                 }
