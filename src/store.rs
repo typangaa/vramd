@@ -1,0 +1,985 @@
+//! Persistent queue, history and drains in SQLite (design 4.5).
+//!
+//! Every change is one transaction. With WAL and `synchronous=FULL` it is on
+//! disk when the call returns, so methods marked "fsyncs" may take
+//! milliseconds (more on a busy disk); the others only read. No method panics
+//! on an I/O error: it returns it, nothing is half written, and the store stays
+//! usable. All times are Unix seconds, passed in by the caller.
+
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+
+use crate::proto::Ask;
+use crate::runner::Limits;
+
+/// One entry per schema version; only ever append.
+const MIGRATIONS: &[&str] = &["
+CREATE TABLE spec(id INTEGER PRIMARY KEY, cmd TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL);
+CREATE TABLE job(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
+  user TEXT NOT NULL, name TEXT NOT NULL, kind TEXT NOT NULL, class TEXT NOT NULL,
+  nice INTEGER NOT NULL, state TEXT NOT NULL, detail TEXT NOT NULL DEFAULT '',
+  cancelled INTEGER NOT NULL DEFAULT 0, request TEXT NOT NULL,
+  spec_id INTEGER NOT NULL REFERENCES spec(id),
+  array_id INTEGER, array_index INTEGER, array_limit INTEGER, time_limit_s INTEGER,
+  created INTEGER NOT NULL, eligible INTEGER, started INTEGER, stopping INTEGER, ended INTEGER,
+  exit INTEGER, signal INTEGER, gpu_uuids TEXT NOT NULL DEFAULT '[]',
+  cost_rate REAL NOT NULL DEFAULT 0, cpu_s REAL, ram_peak INTEGER, vram_peak INTEGER);
+CREATE INDEX job_state ON job(state);
+CREATE INDEX job_uid ON job(uid, id);
+CREATE INDEX job_ended ON job(ended);
+CREATE INDEX job_spec ON job(spec_id);
+-- One row per start, so a requeued job keeps what it already used.
+CREATE TABLE run(
+  job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
+  started INTEGER NOT NULL, ended INTEGER,
+  cards INTEGER NOT NULL, cpus INTEGER NOT NULL, cost_rate REAL NOT NULL);
+CREATE INDEX run_job ON run(job_id);
+CREATE INDEX run_ended ON run(ended);
+CREATE TABLE dep(
+  job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
+  on_id INTEGER NOT NULL, kind TEXT NOT NULL);
+CREATE INDEX dep_job ON dep(job_id);
+CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
+  since INTEGER NOT NULL);
+"];
+
+const DAY: u64 = 86_400;
+/// Rows removed by one `prune` call.
+const PRUNE_BATCH: u32 = 200;
+const SELECT: &str = "SELECT job.*, spec.cmd, spec.cwd, spec.env FROM job \
+                      JOIN spec ON spec.id = job.spec_id";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    #[default]
+    Queued,
+    Running,
+    Stopping,
+    Done,
+    Failed,
+    Cancelled,
+    Timeout,
+}
+
+impl State {
+    pub fn ended(self) -> bool {
+        !matches!(self, State::Queued | State::Running | State::Stopping)
+    }
+
+    fn may_become(self, to: State) -> bool {
+        match self {
+            State::Queued => matches!(to, State::Running | State::Failed | State::Cancelled),
+            State::Running => to != State::Running,
+            State::Stopping => !matches!(to, State::Running | State::Stopping),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DepKind {
+    Ok,
+    Any,
+}
+
+/// A submission. An array becomes one job per index, all sharing one spec.
+#[derive(Debug, Clone)]
+pub struct NewJob {
+    pub uid: u32,
+    pub gid: u32,
+    pub user: String,
+    pub ask: Ask,
+    pub limits: Limits,
+    pub time_limit_s: Option<u64>,
+    /// Task indices and how many may run at once.
+    pub array: Option<(Vec<u32>, u32)>,
+    pub after: Vec<(u64, DepKind)>,
+    pub created: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArrayTask {
+    /// The id of the first task.
+    pub id: u64,
+    pub index: u32,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: u64,
+    pub uid: u32,
+    pub gid: u32,
+    pub user: String,
+    /// `env` is emptied once no job sharing it is unfinished.
+    pub ask: Ask,
+    pub limits: Limits,
+    pub state: State,
+    pub detail: String,
+    /// Cancellation was asked for, so do not requeue.
+    pub cancelled: bool,
+    pub time_limit_s: Option<u64>,
+    pub array: Option<ArrayTask>,
+    pub created: u64,
+    pub eligible: Option<u64>,
+    pub started: Option<u64>,
+    /// When it was told to stop: grace periods survive a restart.
+    pub stopping: Option<u64>,
+    pub ended: Option<u64>,
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    pub gpu_uuids: Vec<String>,
+    pub cost_rate: f64,
+}
+
+/// A state transition. `gpu_uuids` and `cost_rate` count only when starting.
+#[derive(Debug, Clone, Default)]
+pub struct Change {
+    pub state: State,
+    pub detail: String,
+    pub at: u64,
+    pub gpu_uuids: Vec<String>,
+    pub cost_rate: f64,
+    pub exit: Option<i32>,
+    pub signal: Option<i32>,
+    /// Sticky: once set it stays.
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    pub uid: Option<u32>,
+    pub state: Option<State>,
+    /// Only ids below this one.
+    pub before: Option<u64>,
+    pub limit: u32,
+}
+
+/// What one user reserved on one UTC day.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayUsage {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    pub uid: u32,
+    pub user: String,
+    pub gpu_s: u64,
+    pub cpu_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drain {
+    pub gpu_uuid: String,
+    pub reason: String,
+    pub by_uid: u32,
+    pub since: u64,
+}
+
+/// What the `request` column holds.
+#[derive(Serialize, Deserialize)]
+struct Wanted {
+    request: crate::model::Request,
+    preemptible: bool,
+    requeue: bool,
+    limits: Limits,
+}
+
+pub struct Store {
+    conn: Connection,
+    /// Held for as long as we live: one `Store` per database.
+    _lock: File,
+}
+
+impl Store {
+    /// Open or create the database, check it and migrate it. A damaged, newer
+    /// or foreign file is an error; it is never replaced. Fsyncs; also reads
+    /// the whole database, so call it once at start.
+    pub fn open(path: &Path) -> Result<Self> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(suffixed(path, ".lock"))
+            .with_context(|| format!("create the lock for {}", path.display()))?;
+        // SAFETY: flock on a descriptor we own; no memory is involved.
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let e = std::io::Error::last_os_error();
+            bail!("{} is in use by another vramd: {e}", path.display());
+        }
+        if !path.try_exists()? {
+            create(path)?;
+        }
+        let conn = check(path).with_context(|| {
+            format!(
+                "cannot use {0}; it is left as it is. Upgrade vramd, or move {0}, {0}-wal and \
+                 {0}-shm away and restore a backup",
+                path.display()
+            )
+        })?;
+        Ok(Store { conn, _lock: lock })
+    }
+
+    /// Record a submission; acknowledge it only if this returns `Ok`. All
+    /// tasks of an array are stored or none. Fsyncs once.
+    pub fn insert(&mut self, new: &NewJob) -> Result<Vec<u64>> {
+        let ask = &new.ask;
+        let tasks: Vec<Option<u32>> = match &new.array {
+            None => vec![None],
+            Some((ids, _)) if ids.is_empty() => bail!("empty array"),
+            Some((ids, _)) => ids.iter().copied().map(Some).collect(),
+        };
+        let wanted = json(&Wanted {
+            request: ask.request.clone(),
+            preemptible: ask.preemptible,
+            requeue: ask.requeue,
+            limits: new.limits.clone(),
+        })?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO spec(cmd, cwd, env) VALUES (?1, ?2, ?3)",
+            params![json(&ask.cmd)?, ask.cwd, json(&ask.env)?],
+        )?;
+        let spec = tx.last_insert_rowid();
+        let mut ids: Vec<u64> = Vec::with_capacity(tasks.len());
+        for index in tasks {
+            tx.prepare_cached(
+                "INSERT INTO job(uid, gid, user, name, kind, class, nice, state, request, spec_id, \
+                 array_id, array_index, array_limit, time_limit_s, created, eligible) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,'queued',?8,?9,?10,?11,?12,?13,?14,?15)",
+            )?
+            .execute(params![
+                new.uid,
+                new.gid,
+                new.user,
+                ask.name,
+                word(&ask.kind)?,
+                word(&ask.class)?,
+                ask.priority,
+                wanted,
+                spec,
+                index.and(ids.first().copied()),
+                index,
+                new.array.as_ref().map(|a| a.1),
+                new.time_limit_s,
+                new.created,
+                new.after.is_empty().then_some(new.created),
+            ])?;
+            let id = tx.last_insert_rowid() as u64;
+            if index.is_some() && ids.is_empty() {
+                tx.execute("UPDATE job SET array_id = id WHERE id = ?1", [id])?;
+            }
+            for (on, kind) in &new.after {
+                // Only older jobs can be named, so there are no cycles.
+                let n = tx.execute(
+                    "INSERT INTO dep SELECT ?1, id, ?3 FROM job WHERE id = ?2 AND spec_id != ?4",
+                    params![id, on, word(kind)?, spec],
+                )?;
+                if n == 0 {
+                    bail!("dependency on unknown job {on}");
+                }
+            }
+            ids.push(id);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Move a job to another state, or fail without changing anything if that
+    /// move is not allowed (so nothing starts twice). Fsyncs.
+    pub fn transition(&mut self, id: u64, c: &Change) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let (from, spec, wanted): (String, i64, String) = tx
+            .query_row(
+                "SELECT state, spec_id, request FROM job WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .with_context(|| format!("no job {id}"))?;
+        if !parse::<State>(&from)?.may_become(c.state) {
+            bail!("job {id} is {from}, cannot become {}", word(&c.state)?);
+        }
+        let starting = c.state == State::Running;
+        tx.execute(
+            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, signal = ?5, \
+             cancelled = cancelled OR ?6 WHERE id = ?1",
+            params![id, word(&c.state)?, c.detail, c.exit, c.signal, c.cancelled],
+        )?;
+        if starting {
+            let cpus = serde_json::from_str::<Wanted>(&wanted)?.request.cpus;
+            tx.execute(
+                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4 WHERE id = ?1",
+                params![id, c.at, json(&c.gpu_uuids)?, c.cost_rate],
+            )?;
+            tx.execute(
+                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+                params![id, c.at, c.gpu_uuids.len(), cpus, c.cost_rate],
+            )?;
+        } else if c.state == State::Stopping {
+            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.at])?;
+        } else {
+            tx.execute(
+                "UPDATE run SET ended = ?2 WHERE job_id = ?1 AND ended IS NULL",
+                [id, c.at],
+            )?;
+            if c.state == State::Queued {
+                tx.execute(
+                    "UPDATE job SET started = NULL, stopping = NULL, gpu_uuids = '[]' \
+                     WHERE id = ?1",
+                    [id],
+                )?;
+            } else {
+                tx.execute("UPDATE job SET ended = ?2 WHERE id = ?1", [id, c.at])?;
+                forget_env(&tx, spec)?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Note when a job's dependencies were met. Fsyncs.
+    pub fn set_eligible(&mut self, id: u64, at: u64) -> Result<()> {
+        self.conn
+            .execute("UPDATE job SET eligible = ?2 WHERE id = ?1", [id, at])?;
+        Ok(())
+    }
+
+    /// Never hand out ids up to `last` (ids used before this database). Fsyncs.
+    pub fn floor_id(&mut self, last: u64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sqlite_sequence SELECT 'job', 0 \
+             WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'job')",
+            [],
+        )?;
+        tx.execute(
+            "UPDATE sqlite_sequence SET seq = max(seq, ?1) WHERE name = 'job'",
+            [last],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn job(&self, id: u64) -> Result<Option<Job>> {
+        let sql = format!("{SELECT} WHERE job.id = ?1");
+        Ok(self.jobs(&sql, [id])?.pop())
+    }
+
+    /// Every unfinished job, oldest first: what to restore at start.
+    pub fn live(&self) -> Result<Vec<Job>> {
+        let sql =
+            format!("{SELECT} WHERE state IN ('queued','running','stopping') ORDER BY job.id");
+        self.jobs(&sql, [])
+    }
+
+    /// A page of jobs, newest first.
+    pub fn history(&self, f: &Filter) -> Result<Vec<Job>> {
+        let sql = format!(
+            "{SELECT} WHERE (?1 IS NULL OR uid = ?1) AND (?2 IS NULL OR state = ?2) \
+             AND job.id < ?3 ORDER BY job.id DESC LIMIT ?4"
+        );
+        let state = f.state.as_ref().map(word).transpose()?;
+        let before = f.before.map_or(i64::MAX, |b| b.min(i64::MAX as u64) as i64);
+        self.jobs(&sql, params![f.uid, state, before, f.limit])
+    }
+
+    fn jobs(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut rows = stmt.query(args)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            out.push(read_job(row)?);
+        }
+        Ok(out)
+    }
+
+    /// The jobs `id` waits for.
+    pub fn deps(&self, id: u64) -> Result<Vec<(u64, DepKind)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT on_id, kind FROM dep WHERE job_id = ?1 ORDER BY on_id")?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| {
+            let (on, kind) = r?;
+            Ok((on, parse(&kind)?))
+        })
+        .collect()
+    }
+
+    /// Reserved GPU and CPU seconds per user and UTC day, from the day holding
+    /// `since` to the one holding `now`. Runs still open count up to `now`.
+    pub fn usage(&self, since: u64, now: u64, uid: Option<u32>) -> Result<Vec<DayUsage>> {
+        let mut stmt = self.conn.prepare_cached(
+            "WITH RECURSIVE days(d) AS (
+               SELECT ?1 UNION ALL SELECT d + ?4 FROM days WHERE d + ?4 <= ?2),
+             part AS (
+               SELECT d, job.uid, user, cards, cpus,
+                 max(0, min(ifnull(run.ended, ?2), d + ?4) - max(run.started, d)) AS secs
+               FROM run JOIN job ON job.id = run.job_id
+               JOIN days ON run.started < d + ?4 AND ifnull(run.ended, ?2) > d
+               WHERE (run.ended IS NULL OR run.ended > ?1) AND (?3 IS NULL OR job.uid = ?3))
+             SELECT date(d, 'unixepoch'), uid, max(user), sum(cards * secs), sum(cpus * secs)
+             FROM part GROUP BY d, uid ORDER BY d, uid",
+        )?;
+        let first = since.min(now) / DAY * DAY;
+        let rows = stmt.query_map(params![first, now, uid, DAY], |r| {
+            Ok(DayUsage {
+                date: r.get(0)?,
+                uid: r.get(1)?,
+                user: r.get(2)?,
+                gpu_s: r.get(3)?,
+                cpu_s: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Stop giving a card new work, or update why. Fsyncs.
+    pub fn drain(&mut self, d: &Drain) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO drain VALUES (?1, ?2, ?3, ?4)",
+            params![d.gpu_uuid, d.reason, d.by_uid, d.since],
+        )?;
+        Ok(())
+    }
+
+    /// Undo `drain`; false if the card was not drained. Fsyncs.
+    pub fn resume(&mut self, gpu_uuid: &str) -> Result<bool> {
+        let sql = "DELETE FROM drain WHERE gpu_uuid = ?1";
+        Ok(self.conn.execute(sql, [gpu_uuid])? > 0)
+    }
+
+    pub fn drains(&self) -> Result<Vec<Drain>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT * FROM drain ORDER BY gpu_uuid")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Drain {
+                gpu_uuid: r.get(0)?,
+                reason: r.get(1)?,
+                by_uid: r.get(2)?,
+                since: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete jobs that ended before `ended_before`, their usage and their
+    /// files in `logs`. Jobs that unfinished ones depend on stay. Works in
+    /// batches: call again while it returns ids. Fsyncs, and unlinks files.
+    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<u64>> {
+        let old: Vec<(u64, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT id, spec_id FROM job WHERE ended < ?1 AND id NOT IN \
+                 (SELECT on_id FROM dep JOIN job w ON w.id = dep.job_id WHERE w.ended IS NULL) \
+                 ORDER BY ended LIMIT ?2",
+            )?
+            .query_map(params![ended_before, PRUNE_BATCH], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        // Files go first: after a crash the row is still there to retry from.
+        for (id, _) in &old {
+            for ext in ["log", "exit", "pid"] {
+                let file = logs.join(format!("{id}.{ext}"));
+                match std::fs::remove_file(&file) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("remove {}", file.display()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let tx = self.conn.transaction()?;
+        for (id, spec) in &old {
+            tx.execute("DELETE FROM job WHERE id = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM spec WHERE id = ?1 AND NOT EXISTS \
+                 (SELECT 1 FROM job WHERE spec_id = ?1)",
+                [spec],
+            )?;
+        }
+        tx.commit()?;
+        Ok(old.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// Write a consistent copy to `dest`, which must not exist. Fsyncs, and
+    /// takes as long as copying the whole database.
+    pub fn backup(&self, dest: &Path) -> Result<()> {
+        if dest.try_exists()? {
+            bail!("{} already exists", dest.display());
+        }
+        let tmp = suffixed(dest, ".part");
+        // It holds job environments, so nobody else may read it.
+        let file = private_new(&tmp)?;
+        let copied = (|| -> Result<()> {
+            let name = tmp.to_str().context("backup path is not UTF-8")?;
+            self.conn.execute("VACUUM INTO ?1", [name])?;
+            publish(&file, &tmp, dest)
+        })();
+        if copied.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        copied
+    }
+}
+
+fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+/// An empty 0600 file, replacing what an interrupted run left behind.
+fn private_new(path: &Path) -> Result<File> {
+    for stale in [path.to_owned(), suffixed(path, "-journal")] {
+        let _ = std::fs::remove_file(stale);
+    }
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))
+}
+
+/// Make a finished file durable under its final name.
+fn publish(file: &File, tmp: &Path, dest: &Path) -> Result<()> {
+    file.sync_all()?;
+    std::fs::rename(tmp, dest)?;
+    let dir = dest.parent().filter(|p| !p.as_os_str().is_empty());
+    File::open(dir.unwrap_or(Path::new(".")))?.sync_all()?;
+    Ok(())
+}
+
+/// Build the database aside and rename it into place, so that an existing file
+/// without a schema is always damage and never a half-made one.
+fn create(path: &Path) -> Result<()> {
+    if suffixed(path, "-wal").try_exists()? {
+        bail!(
+            "{} is missing but its -wal file is not; restore it or a backup",
+            path.display()
+        );
+    }
+    let tmp = suffixed(path, ".new");
+    let file = private_new(&tmp)?;
+    let mut conn = Connection::open(&tmp)?;
+    migrate(&mut conn, 0)?;
+    conn.close().map_err(|(_, e)| e)?;
+    publish(&file, &tmp, path)
+}
+
+fn check(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // Look before writing anything: a newer database must stay untouched.
+    let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > MIGRATIONS.len() {
+        bail!(
+            "schema version {version} is newer than this vramd understands ({})",
+            MIGRATIONS.len()
+        );
+    }
+    if version == 0 {
+        bail!("damaged or not a vramd database");
+    }
+    let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if health != "ok" {
+        bail!("integrity check failed: {health}");
+    }
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
+    conn.execute_batch(
+        "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
+    )?;
+    migrate(&mut conn, version)?;
+    Ok(conn)
+}
+
+fn migrate(conn: &mut Connection, from: usize) -> Result<()> {
+    for (i, sql) in MIGRATIONS.iter().enumerate().skip(from) {
+        let tx = conn.transaction()?;
+        tx.execute_batch(sql)?;
+        tx.pragma_update(None, "user_version", i + 1)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+/// Drop the environment (it may hold secrets) once no task needs it.
+fn forget_env(tx: &Transaction, spec: i64) -> Result<()> {
+    tx.execute(
+        "UPDATE spec SET env = '[]' WHERE id = ?1 AND NOT EXISTS \
+         (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
+        [spec],
+    )?;
+    Ok(())
+}
+
+fn json<T: Serialize>(value: &T) -> Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+
+/// A unit enum as its bare serde name.
+fn word<T: Serialize>(value: &T) -> Result<String> {
+    match serde_json::to_value(value)? {
+        serde_json::Value::String(s) => Ok(s),
+        other => bail!("not a word: {other}"),
+    }
+}
+
+fn parse<T: DeserializeOwned>(word: &str) -> Result<T> {
+    serde_json::from_value(word.into()).with_context(|| format!("unknown value {word:?}"))
+}
+
+fn read_job(r: &Row) -> Result<Job> {
+    let text = |column: &str| r.get::<_, String>(column);
+    let wanted: Wanted = serde_json::from_str(&text("request")?)?;
+    let array = match r.get::<_, Option<u64>>("array_id")? {
+        None => None,
+        Some(id) => Some(ArrayTask {
+            id,
+            index: r.get("array_index")?,
+            limit: r.get("array_limit")?,
+        }),
+    };
+    Ok(Job {
+        id: r.get("id")?,
+        uid: r.get("uid")?,
+        gid: r.get("gid")?,
+        user: text("user")?,
+        ask: Ask {
+            kind: parse(&text("kind")?)?,
+            name: text("name")?,
+            class: parse(&text("class")?)?,
+            priority: r.get("nice")?,
+            request: wanted.request,
+            preemptible: wanted.preemptible,
+            requeue: wanted.requeue,
+            cmd: serde_json::from_str(&text("cmd")?)?,
+            cwd: text("cwd")?,
+            env: serde_json::from_str(&text("env")?)?,
+        },
+        limits: wanted.limits,
+        state: parse(&text("state")?)?,
+        detail: text("detail")?,
+        cancelled: r.get("cancelled")?,
+        time_limit_s: r.get("time_limit_s")?,
+        array,
+        created: r.get("created")?,
+        eligible: r.get("eligible")?,
+        started: r.get("started")?,
+        stopping: r.get("stopping")?,
+        ended: r.get("ended")?,
+        exit: r.get("exit")?,
+        signal: r.get("signal")?,
+        gpu_uuids: serde_json::from_str(&text("gpu_uuids")?)?,
+        cost_rate: r.get("cost_rate")?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Class, GpuSelect, Request};
+    use crate::proto::Kind;
+
+    fn new_job(name: &str) -> NewJob {
+        NewJob {
+            uid: 1000,
+            gid: 1000,
+            user: "alice".into(),
+            ask: Ask {
+                kind: Kind::Submit,
+                name: name.into(),
+                class: Class::Batch,
+                priority: -1,
+                request: Request {
+                    gpus: GpuSelect::Any(2),
+                    vram_mib: 100,
+                    ram_mib: 200,
+                    cpus: 4,
+                    exclusive: false,
+                },
+                preemptible: true,
+                requeue: true,
+                cmd: vec!["python".into(), "x.py".into()],
+                cwd: "/home/alice".into(),
+                env: vec![("TOKEN".into(), "secret".into())],
+            },
+            limits: Limits {
+                cpus: 4,
+                ram_mib: 200,
+                cpu_list: vec![1, 2],
+            },
+            time_limit_s: Some(60),
+            array: None,
+            after: Vec::new(),
+            created: 10,
+        }
+    }
+
+    fn to(state: State, at: u64) -> Change {
+        Change {
+            state,
+            at,
+            gpu_uuids: vec!["GPU-a".into(), "GPU-b".into()],
+            ..Change::default()
+        }
+    }
+
+    fn fresh() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("vramd.db")).unwrap();
+        (dir, store)
+    }
+
+    fn refused(path: &Path) -> String {
+        format!("{:#}", Store::open(path).err().expect("must refuse"))
+    }
+
+    #[test]
+    fn a_job_survives_reopening_and_its_env_goes_when_it_ends() {
+        let (dir, mut s) = fresh();
+        let path = dir.path().join("vramd.db");
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        s.transition(id, &to(State::Running, 20)).unwrap();
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let job = s.job(id).unwrap().unwrap();
+        assert_eq!((job.uid, job.user.as_str()), (1000, "alice"));
+        assert_eq!((job.state, job.started), (State::Running, Some(20)));
+        assert_eq!(job.ask.env.len(), 1);
+        assert_eq!(job.ask.request.cpus, 4);
+        assert_eq!(job.limits.cpu_list, [1, 2]);
+        assert_eq!(job.gpu_uuids, ["GPU-a", "GPU-b"]);
+        s.transition(id, &to(State::Done, 30)).unwrap();
+        let job = s.job(id).unwrap().unwrap();
+        assert_eq!(job.ended, Some(30));
+        assert!(job.ask.env.is_empty());
+        assert_eq!(job.ask.cmd, ["python", "x.py"]);
+        assert!(s.live().unwrap().is_empty());
+    }
+
+    #[test]
+    fn transitions_are_checked() {
+        let (_dir, mut s) = fresh();
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        assert!(s.transition(id, &to(State::Done, 1)).is_err());
+        s.transition(id, &to(State::Running, 20)).unwrap();
+        assert!(s.transition(id, &to(State::Running, 21)).is_err());
+        let mut stop = to(State::Stopping, 22);
+        stop.cancelled = true;
+        s.transition(id, &stop).unwrap();
+        assert_eq!(s.job(id).unwrap().unwrap().stopping, Some(22));
+        s.transition(id, &to(State::Cancelled, 23)).unwrap();
+        assert!(s.job(id).unwrap().unwrap().cancelled);
+        assert!(s.transition(id, &to(State::Queued, 24)).is_err());
+        assert!(s.transition(999, &to(State::Running, 1)).is_err());
+    }
+
+    #[test]
+    fn usage_is_split_by_day_and_kept_across_a_requeue() {
+        let (_dir, mut s) = fresh();
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        s.transition(id, &to(State::Running, DAY - 10)).unwrap();
+        s.transition(id, &to(State::Queued, DAY + 20)).unwrap();
+        assert_eq!(s.job(id).unwrap().unwrap().started, None);
+        s.transition(id, &to(State::Running, DAY + 100)).unwrap();
+        let days = s.usage(0, DAY + 105, None).unwrap();
+        let got: Vec<_> = days
+            .iter()
+            .map(|d| (d.date.as_str(), d.gpu_s, d.cpu_s))
+            .collect();
+        assert_eq!(got, [("1970-01-01", 20, 40), ("1970-01-02", 50, 100)]);
+        assert_eq!(s.usage(DAY, DAY + 105, Some(1000)).unwrap().len(), 1);
+        assert!(s.usage(0, DAY + 105, Some(1)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn arrays_dependencies_and_paging() {
+        let (_dir, mut s) = fresh();
+        let mut array = new_job("arr");
+        array.array = Some((vec![3, 4, 5], 2));
+        let ids = s.insert(&array).unwrap();
+        let task = s.job(ids[2]).unwrap().unwrap().array.unwrap();
+        assert_eq!((task.id, task.index, task.limit), (ids[0], 5, 2));
+        let mut next = new_job("next");
+        next.after = vec![(ids[0], DepKind::Ok)];
+        let next_id = s.insert(&next).unwrap()[0];
+        assert_eq!(s.deps(next_id).unwrap(), [(ids[0], DepKind::Ok)]);
+        assert_eq!(s.job(next_id).unwrap().unwrap().eligible, None);
+        s.set_eligible(next_id, 50).unwrap();
+        assert_eq!(s.job(next_id).unwrap().unwrap().eligible, Some(50));
+        next.after = vec![(999, DepKind::Any)];
+        assert!(s.insert(&next).is_err());
+        assert_eq!(s.live().unwrap().len(), 4);
+
+        // The environment stays while any task still needs it.
+        s.transition(ids[0], &to(State::Cancelled, 1)).unwrap();
+        assert_eq!(s.job(ids[0]).unwrap().unwrap().ask.env.len(), 1);
+        let page =
+            |f: Filter| -> Vec<u64> { s.history(&f).unwrap().iter().map(|j| j.id).collect() };
+        let all = Filter {
+            limit: 2,
+            ..Filter::default()
+        };
+        assert_eq!(page(all.clone()), [next_id, ids[2]]);
+        let older = Filter {
+            before: Some(ids[2]),
+            ..all.clone()
+        };
+        assert_eq!(page(older), [ids[1], ids[0]]);
+        let cancelled = Filter {
+            state: Some(State::Cancelled),
+            ..all.clone()
+        };
+        assert_eq!(page(cancelled), [ids[0]]);
+        let other = Filter {
+            uid: Some(1),
+            ..all
+        };
+        assert!(page(other).is_empty());
+    }
+
+    #[test]
+    fn pruning_removes_rows_and_files_and_ids_are_not_reused() {
+        let (dir, mut s) = fresh();
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        let needed = s.insert(&new_job("needed")).unwrap()[0];
+        let mut waiting = new_job("waiting");
+        waiting.after = vec![(needed, DepKind::Ok)];
+        s.insert(&waiting).unwrap();
+        for job in [id, needed] {
+            s.transition(job, &to(State::Running, 20)).unwrap();
+            s.transition(job, &to(State::Failed, 30)).unwrap();
+        }
+        let log = dir.path().join(format!("{id}.log"));
+        std::fs::write(&log, "x").unwrap();
+        assert!(s.prune(30, dir.path()).unwrap().is_empty());
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [id]);
+        assert!(!log.exists() && s.job(id).unwrap().is_none());
+        assert!(s.job(needed).unwrap().is_some());
+
+        let last = s.insert(&new_job("b")).unwrap()[0];
+        s.transition(last, &to(State::Cancelled, 1)).unwrap();
+        s.prune(31, dir.path()).unwrap();
+        assert!(s.insert(&new_job("c")).unwrap()[0] > last);
+        s.floor_id(1000).unwrap();
+        s.floor_id(5).unwrap();
+        assert_eq!(s.insert(&new_job("d")).unwrap(), [1001]);
+    }
+
+    #[test]
+    fn floor_works_on_an_empty_database() {
+        let (_dir, mut s) = fresh();
+        s.floor_id(7).unwrap();
+        assert_eq!(s.insert(&new_job("a")).unwrap(), [8]);
+    }
+
+    #[test]
+    fn drains_follow_the_uuid() {
+        let (_dir, mut s) = fresh();
+        let mut d = Drain {
+            gpu_uuid: "GPU-a".into(),
+            reason: "fan".into(),
+            by_uid: 0,
+            since: 5,
+        };
+        s.drain(&d).unwrap();
+        d.reason = "heat".into();
+        s.drain(&d).unwrap();
+        assert_eq!(s.drains().unwrap(), [d]);
+        assert!(s.resume("GPU-a").unwrap());
+        assert!(!s.resume("GPU-a").unwrap());
+    }
+
+    #[test]
+    fn a_full_disk_is_an_error_and_the_store_recovers() {
+        let (dir, mut s) = fresh();
+        let pages: u32 = s
+            .conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        s.conn
+            .execute_batch(&format!("PRAGMA max_page_count = {}", pages + 8))
+            .unwrap();
+        let mut acked = Vec::new();
+        let error = loop {
+            match s.insert(&new_job(&"x".repeat(500))) {
+                Ok(ids) => acked.extend(ids),
+                Err(e) => break e,
+            }
+        };
+        assert!(format!("{error:#}").contains("full"), "{error:#}");
+        // A big array does not fit either, and leaves nothing behind.
+        let mut array = new_job("arr");
+        array.array = Some(((0..1000).collect(), 1));
+        assert!(s.insert(&array).is_err());
+        assert_eq!(s.live().unwrap().len(), acked.len());
+        s.conn
+            .execute_batch("PRAGMA max_page_count = 1000000")
+            .unwrap();
+        let after = s.insert(&new_job("after")).unwrap()[0];
+        assert!(after > *acked.last().unwrap());
+        drop(s);
+        let s = Store::open(&dir.path().join("vramd.db")).unwrap();
+        assert_eq!(s.live().unwrap().len(), acked.len() + 1);
+    }
+
+    #[test]
+    fn only_one_store_per_database() {
+        let (dir, _s) = fresh();
+        assert!(refused(&dir.path().join("vramd.db")).contains("in use"));
+    }
+
+    #[test]
+    fn newer_foreign_and_damaged_files_are_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vramd.db");
+        drop(Store::open(&path).unwrap());
+        let good = std::fs::read(&path).unwrap();
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 99").unwrap();
+        drop(conn);
+        let newer = std::fs::read(&path).unwrap();
+        assert!(refused(&path).contains("newer"));
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+
+        let mut torn = good.clone();
+        torn[4096..8192].fill(0xAB);
+        for bad in [Vec::new(), b"garbage".repeat(1000), torn] {
+            std::fs::write(&path, &bad).unwrap();
+            assert!(refused(&path).contains("restore a backup"));
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(suffixed(&path, "-wal"), "x").unwrap();
+        assert!(refused(&path).contains("-wal"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_backup_is_complete_private_and_never_overwrites() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut s) = fresh();
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        let copy = dir.path().join("copy.db");
+        s.backup(&copy).unwrap();
+        assert!(s.backup(&copy).is_err());
+        assert!(s.backup(&dir.path().join("no/such/dir.db")).is_err());
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(Store::open(&copy).unwrap().job(id).unwrap().is_some());
+    }
+}

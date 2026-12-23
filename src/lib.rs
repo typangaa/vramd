@@ -11,4 +11,5 @@ pub mod runner;
 pub mod sched;
 pub mod service;
 pub mod status;
+pub mod store;
 pub mod web;
