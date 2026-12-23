@@ -16,11 +16,15 @@ use tokio::net::TcpListener;
 
 use crate::service::{Handle, InFlight, State};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Gate {
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
     max_hold: Duration,
+    /// Longest wait for the server to begin its answer.
+    response_timeout: Duration,
     client: Client<HttpConnector, Body>,
     /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
@@ -32,11 +36,14 @@ pub async fn serve(
     handle: Arc<Handle>,
     health_path: String,
     max_hold: Duration,
+    response_timeout: Duration,
 ) -> std::io::Result<()> {
+    let mut connector = HttpConnector::new();
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
     // No idle connections are kept: the server comes and goes.
     let client = Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)
-        .build_http();
+        .build(connector);
     let local_only = listener.local_addr()?.ip().is_loopback();
     let gate = Arc::new(Gate {
         local_only,
@@ -44,6 +51,7 @@ pub async fn serve(
         handle,
         health_path,
         max_hold,
+        response_timeout,
         client,
     });
     axum::serve(listener, Router::new().fallback(proxy).with_state(gate)).await
@@ -100,7 +108,12 @@ async fn forward(gate: &Gate, mut request: Request, guard: Option<InFlight>) -> 
     if let Ok(host) = HeaderValue::from_str(&gate.backend) {
         request.headers_mut().insert(header::HOST, host);
     }
-    match gate.client.request(request).await {
+    // Only up to the response headers: a stream may last as long as it likes.
+    let answer = tokio::time::timeout(gate.response_timeout, gate.client.request(request)).await;
+    let Ok(answer) = answer else {
+        return error(StatusCode::GATEWAY_TIMEOUT, "server did not answer in time");
+    };
+    match answer {
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);

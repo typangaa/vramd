@@ -46,6 +46,7 @@ async fn gate(backend: String, state: State, max_hold: Duration) -> (String, Arc
         h,
         "/health".into(),
         max_hold,
+        Duration::from_secs(1),
     ));
     (addr, handle)
 }
@@ -106,6 +107,8 @@ async fn a_stream_is_in_flight_until_it_ends() {
         seen.extend_from_slice(&buf[..n]);
     }
     assert_eq!(handle.in_flight(), 1);
+    // Longer than the response timeout: that one ends with the headers.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
     finish.send(()).unwrap();
     read_all(s).await;
     for _ in 0..100 {
@@ -115,4 +118,17 @@ async fn a_stream_is_in_flight_until_it_ends() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("still in flight");
+}
+
+#[tokio::test]
+async fn gives_504_when_the_server_never_answers() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend = silent.local_addr().unwrap().to_string();
+    let (addr, handle) = gate(backend, State::Running, Duration::from_secs(1)).await;
+    let request = read_all(send(&addr, "/v1/chat").await);
+    let answer = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .expect("still waiting");
+    assert!(answer.starts_with("HTTP/1.1 504"), "{answer}");
+    assert_eq!(handle.in_flight(), 0);
 }

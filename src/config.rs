@@ -166,6 +166,9 @@ pub struct Service {
     pub drain_timeout_s: u64,
     #[serde(default = "d_start")]
     pub start_timeout_s: u64,
+    /// Longest to wait for the server's response headers before a 504.
+    #[serde(default = "d_response")]
+    pub response_timeout_s: u64,
 }
 
 fn d_health() -> String {
@@ -181,6 +184,9 @@ fn d_drain() -> u64 {
     600
 }
 fn d_start() -> u64 {
+    600
+}
+fn d_response() -> u64 {
     600
 }
 

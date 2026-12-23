@@ -17,7 +17,10 @@ for d in /home/alice/.local /home/alice/.local/bin /home/alice/.config \
 done
 install -o alice -g alice -m 755 /root/vramd.bin /home/alice/.local/bin/vramd
 install -o alice -g alice -m 644 /root/vramd.service "$unit/"
-printf '[Service]\nEnvironment=VRAMD_FAKE_PROBE=/etc/vramd/probe.json\n' >"$unit/vramd.service.d/test.conf"
+# ExecStop keeps the daemon alive while a reboot ends the jobs, the order that
+# must not fail them.
+printf '[Service]\nEnvironment=VRAMD_FAKE_PROBE=/etc/vramd/probe.json\nExecStop=/bin/sleep 3\n' \
+    >"$unit/vramd.service.d/test.conf"
 
 # Lingering starts alice's systemd manager now and on every boot.
 loginctl enable-linger alice
