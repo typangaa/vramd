@@ -85,18 +85,26 @@ eq "still running" "$(sjob "$id" state)" running
 # Nor anywhere else on the machine.
 unit=vramd-job-$id.service
 pid=$(systemctl show -p MainPID --value $unit)
-if runuser -u bob -- systemctl show --no-pager $unit | grep -E 'hush|hunter2'; then fail "in systemctl"; fi
-if runuser -u bob -- ps -eww -o args= | grep -v grep | grep -q hunter2; then fail "secret in ps"; fi
+shown=$(runuser -u bob -- systemctl show --no-pager $unit)
+grep -q "^MainPID=$pid$" <<<"$shown" || fail "bob cannot ask systemd at all: test is wrong"
+if grep -E 'hush-output|hunter2' <<<"$shown"; then fail "in systemctl"; fi
+seen=$(runuser -u bob -- ps -eww -o args=)
+grep -q 'sleep 8471' <<<"$seen" || fail "bob's ps does not list her job: test is wrong"
+if grep -q hunter2 <<<"$seen"; then fail "secret in ps"; fi
+grep -q SECRET=hunter2 <(tr '\0' '\n' <"/proc/$pid/environ") || fail "no secret to hide: test is wrong"
 if runuser -u bob -- cat "/proc/$pid/environ" 2>/dev/null; then fail "bob read her environment"; fi
 for path in /var/lib/vramd /var/log/vramd /run/vramd-helper; do
+    [ -d $path ] || fail "no $path to protect: test is wrong"
     if runuser -u bob -- ls $path 2>/dev/null; then fail "bob listed $path"; fi
 done
 grep -q 'hush-output' <<<"$(sys alice logs "$id")" || fail "alice lost her log"
 
 # Priority and the backup are for admins: root and the configured group.
-if ssubmit bob --priority 1 --no-gpu -- true 2>/dev/null; then fail "bob used priority"; fi
+out=$(ssubmit bob --priority 1 --no-gpu -- true 2>&1) && fail "bob used priority"
+grep -q 'needs an admin' <<<"$out" || fail "priority: $out"
 swait "$(ssubmit carol --priority 1 --no-gpu -- true)" done
-if ssubmit root --no-gpu -- true 2>/dev/null; then fail "root submitted a job"; fi
+out=$(ssubmit root --no-gpu -- true 2>&1) && fail "root submitted a job"
+grep -q 'cannot run as root' <<<"$out" || fail "root: $out"
 grep -q hush-name <<<"$(sys carol status)" || fail "the admin sees no names"
 grep -q hush-output <<<"$(sys carol logs "$id")" || fail "the admin sees no log"
 grep -q hush-name <<<"$(sys root status)" || fail "root is no admin"

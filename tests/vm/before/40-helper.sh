@@ -55,10 +55,17 @@ eq "spec removed" "$(ls -A /run/vramd-helper/spec)" ""
 
 # Nothing bob can look at holds her environment.
 as_bob() { runuser -u bob -- "$@"; }
-if as_bob systemctl show --no-pager $unit | grep -q "$secret"; then fail "secret in systemctl show"; fi
-if as_bob busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/vramd_2djob_2d101_2eservice \
-    org.freedesktop.systemd1.Service Environment | grep -q "$secret"; then fail "secret on D-Bus"; fi
-if as_bob ps -eww -o args= -o cmd= | grep -v grep | grep -q "$secret"; then fail "secret in ps"; fi
+# Each look must work for bob at all, or finding nothing means nothing.
+shown=$(as_bob systemctl show --no-pager $unit)
+grep -q '^DevicePolicy=closed' <<<"$shown" || fail "bob cannot ask systemd: test is wrong"
+if grep -q "$secret" <<<"$shown"; then fail "secret in systemctl show"; fi
+shown=$(as_bob busctl get-property org.freedesktop.systemd1 /org/freedesktop/systemd1/unit/vramd_2djob_2d101_2eservice \
+    org.freedesktop.systemd1.Service Environment)
+[[ $shown == "as "* ]] || fail "bob cannot ask D-Bus: test is wrong: $shown"
+if grep -q "$secret" <<<"$shown"; then fail "secret on D-Bus"; fi
+shown=$(as_bob ps -eww -o args=)
+grep -q 'sleep 600' <<<"$shown" || fail "bob's ps does not list the job: test is wrong"
+if grep -q "$secret" <<<"$shown"; then fail "secret in ps"; fi
 pid=$(systemctl show -p MainPID --value $unit)
 as_bob cat "/proc/$pid/cmdline" >/dev/null || fail "bob cannot read cmdline at all: test is wrong"
 if as_bob cat "/proc/$pid/environ" 2>/dev/null; then fail "bob read her environment"; fi

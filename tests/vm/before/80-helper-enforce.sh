@@ -98,5 +98,5 @@ if out=$(/usr/local/bin/vramd doctor --dev $dev); then fail "doctor accepted an 
 [[ $out == *'every user can open: nvidia0'* ]] || fail "doctor: $out"
 echo "$out" | sed 's/^/  doctor| /'
 
-# 82-helper-cron needs enforcement on and no lease.
+# 81-helper-cron needs enforcement on and no lease.
 devices '{}' >/dev/null
