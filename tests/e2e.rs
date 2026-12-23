@@ -1928,3 +1928,42 @@ fn web_log_pieces_end_on_a_character_boundary() {
     let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
     assert_eq!(tail["data"], "\n");
 }
+
+#[test]
+fn a_server_ready_during_a_probe_keeps_its_memory() {
+    let (backend, listen) = (free_port(), free_port());
+    let config = with_server(&backend, &listen).replace("max_hold_s", "start_timeout_s");
+    let d = Daemon::start(&config);
+    d.until("starting", |s| s["services"][0]["state"] == "starting");
+    // The next probe does not return until it is fed.
+    let fifo = d.path("probe.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    std::fs::rename(&fifo, d.path("probe.json")).unwrap();
+    pause(1500);
+    let listener = std::net::TcpListener::bind(&backend).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    // What the card looked like before the server had loaded.
+    let mut stale = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.path("probe.json"))
+        .unwrap();
+    std::fs::write(d.path("loaded.json"), probe([4000, 24000])).unwrap();
+    std::fs::rename(d.path("loaded.json"), d.path("probe.json")).unwrap();
+    std::io::Write::write_all(&mut stale, probe([24000, 24000]).as_bytes()).unwrap();
+    drop(stale);
+    pause(1500);
+    let s = d.status().unwrap();
+    assert!(
+        job(&s, id)["state"] == "queued",
+        "started beside a server that fills the card: {s}"
+    );
+}

@@ -157,6 +157,7 @@ impl Daemon {
             })
             .map(|(cfg, up)| Server {
                 cfg: cfg.clone(),
+                settled: false,
                 handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
                 active: up,
                 busy: up,
@@ -325,6 +326,10 @@ impl Daemon {
     }
 
     pub async fn tick(self: &Arc<Self>) {
+        // What became ready while the probe ran is not in it.
+        for s in &mut self.lock().servers {
+            s.settled = s.handle.state() == Svc::Running;
+        }
         let probed = probe::snapshot().await;
         let units: Vec<String> = {
             let inner = self.lock();
@@ -482,7 +487,7 @@ impl Daemon {
             let state = s.handle.state();
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
             // A healthy server that cannot be attributed has what it asked for.
-            let settled = state == Svc::Running;
+            let settled = state == Svc::Running && s.settled;
             let mut vram_used = s.unit().map(vram_of).unwrap_or_default();
             if settled && vram_used.is_empty() {
                 vram_used = s.cfg.gpus.iter().map(|g| (*g, req.vram_mib)).collect();

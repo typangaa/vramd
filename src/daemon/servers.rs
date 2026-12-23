@@ -6,6 +6,8 @@ use crate::sched::RESIZE_MARGIN_MIB;
 pub(super) struct Server {
     pub cfg: Service,
     pub handle: Arc<Handle>,
+    /// Was running when the last probe began.
+    pub settled: bool,
     /// Holds its cards.
     pub active: bool,
     /// A start or stop command is running.
