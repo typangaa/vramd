@@ -250,7 +250,14 @@ impl Daemon {
         let rows = inner.store.history(&filter)?;
         Ok(rows
             .into_iter()
-            .map(|row| inner.jobs.get(&row.id).map_or(row, |j| j.rec.clone()))
+            .map(|row| match inner.jobs.get(&row.id) {
+                // The start time is only written to the database.
+                Some(j) => store::Job {
+                    started: row.started,
+                    ..j.rec.clone()
+                },
+                None => row,
+            })
             .collect())
     }
 

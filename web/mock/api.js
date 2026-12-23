@@ -65,13 +65,6 @@ export function createMock() {
       }
       if (!body.reason?.trim()) return fail(400, 'reason is required')
       drained[i] = { reason: body.reason.trim(), by: me.user, at: now() }
-      if (body.now) {
-        for (const j of jobs) {
-          if (j.state === 'running' && j.gpus.includes(i)) {
-            Object.assign(j, { state: 'cancelled', ended_at: now(), detail: `GPU ${i} drained` })
-          }
-        }
-      }
       return send(200, {})
     }
 

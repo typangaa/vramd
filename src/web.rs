@@ -154,12 +154,16 @@ async fn logout(who: Who) -> Out {
 
 async fn status(State(d): App, who: Who) -> Out {
     let (c, s) = (&who.0.caller, d.status_for(&who.0.caller));
-    let f = Filter {
-        limit: 1000,
-        ..Filter::default()
-    };
-    let all = d.records(c, f)?;
-    let users: BTreeMap<_, _> = all.into_iter().map(|j| (j.id, j.user)).collect();
+    // Only unfinished jobs hold memory, however many ended after they started.
+    let mut users = BTreeMap::new();
+    for state in [Run::Running, Run::Stopping] {
+        let f = Filter {
+            state: Some(state),
+            limit: 1000,
+            ..Filter::default()
+        };
+        users.extend(d.records(c, f)?.into_iter().map(|j| (j.id, j.user)));
+    }
     let drains = d.drains()?;
     let gpus: Vec<Value> = s.gpus.iter().map(|g| {
         let held = |j: &&crate::status::Job| {
@@ -237,18 +241,24 @@ async fn cancel(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
 }
 
 /// A piece of the log as text, cut where a character ends so that the next one
-/// starts on a boundary. Without an offset, the last piece.
+/// starts on a boundary. Without an offset, the last 64 KiB.
 async fn log(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -> Out {
     let c = &who.0.caller;
     let mut at = q.offset.unwrap_or(0);
     let mut got = d.log(c, id, at).await?;
+    let mut before = Vec::new();
     while q.offset.is_none() && got.0.len() == CHUNK as usize {
         let more = d.log(c, id, got.1).await?;
         if more.0.is_empty() {
             break;
         }
-        (at, got) = (got.1, more);
+        at = got.1;
+        before = std::mem::replace(&mut got, more).0;
     }
+    // Top the last piece up with the end of the one before.
+    before.drain(..got.0.len().min(before.len()));
+    at -= before.len() as u64;
+    got.0.splice(0..0, before);
     let (bytes, _, ended) = got;
     let end = match std::str::from_utf8(&bytes) {
         Err(e) if e.error_len().is_none() => e.valid_up_to(),
@@ -261,7 +271,7 @@ async fn log(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -
         .count()
         .min(end);
     let data = String::from_utf8_lossy(&bytes[skip..end]);
-    let eof = ended && bytes.len() < CHUNK as usize;
+    let eof = ended && (q.offset.is_none() || bytes.len() < CHUNK as usize);
     let next = at + end as u64;
     Ok(Json(
         json!({ "data": data, "next_offset": next, "eof": eof }),

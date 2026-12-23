@@ -85,7 +85,7 @@ function Shell({ session, signOut }) {
   let view = <p>Page not found. <a href="#/">Go to the overview</a>.</p>
   if (route.page === 'overview') view = <Overview status={status} />
   if (route.page === 'jobs') {
-    view = route.id
+    view = /^\d+$/.test(route.id)
       ? <JobDetail key={route.id} id={route.id} />
       : <Jobs key={route.hash} query={route.query} />
   }

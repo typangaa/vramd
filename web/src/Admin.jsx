@@ -19,7 +19,6 @@ export default function Admin({ status }) {
 
 function GpuControl({ gpu, refresh }) {
   const [reason, setReason] = useState('')
-  const [now, setNow] = useState(false)
   const [asking, setAsking] = useState(false)
   const action = useAction(refresh)
   const path = `gpus/${gpu.index}`
@@ -29,9 +28,8 @@ function GpuControl({ gpu, refresh }) {
     if (reason.trim()) setAsking(true)
   }
   const drain = async () => {
-    await action.run(`${path}/drain`, { reason: reason.trim(), now })
+    await action.run(`${path}/drain`, { reason: reason.trim() })
     setReason('')
-    setNow(false)
   }
 
   return (
@@ -51,16 +49,12 @@ function GpuControl({ gpu, refresh }) {
             Reason
             <input value={reason} onChange={(e) => setReason(e.target.value)} required pattern=".*\S.*" maxLength={200} />
           </label>
-          <label className="check">
-            <input type="checkbox" checked={now} onChange={(e) => setNow(e.target.checked)} />
-            Also stop the jobs on this GPU now
-          </label>
           <button type="submit" className="danger" disabled={action.busy}>Drain GPU {gpu.index}</button>
         </form>
       )}
       {asking && (
         <Confirm title={`Drain GPU ${gpu.index}?`} action="Drain" onConfirm={drain} onClose={() => setAsking(false)}>
-          <p>{now ? 'Jobs running on this GPU will be stopped.' : 'Running jobs continue; no new jobs will start here.'}</p>
+          <p>Running jobs continue; no new jobs will start here.</p>
         </Confirm>
       )}
     </section>
