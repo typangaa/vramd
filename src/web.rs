@@ -23,6 +23,7 @@ const CODE_S: u64 = 300;
 const TOKEN_S: u64 = 12 * 3600;
 /// Codes and sessions held at once.
 const CAP: usize = 4096;
+const URANDOM: &str = "/dev/urandom";
 
 type App = State<Arc<Daemon>>;
 pub(crate) type Out = Result<Json<Value>, Fail>;
@@ -46,13 +47,13 @@ fn now() -> u64 {
         .map_or(0, |t| t.as_secs())
 }
 
-/// 256 random bits as hex.
-fn random() -> String {
+/// 256 random bits as hex, read from `source`.
+fn random(source: &str) -> Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
-    let f = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
-    f.expect("/dev/urandom");
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    let f = std::fs::File::open(source).and_then(|mut f| f.read_exact(&mut bytes));
+    f.context("no randomness")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// A daemon refusal as HTTP; a stranger's job is "no such job".
@@ -107,7 +108,7 @@ pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
             "the web interface is off or busy".into(),
         ));
     }
-    let code = random();
+    let code = random(URANDOM)?;
     let sess = Sess {
         caller,
         user,
@@ -141,7 +142,7 @@ async fn login(Json(c): Json<Value>) -> Out {
         .filter(|s| s.login && s.until > at);
     let mut s = s.ok_or(unauth("the code is wrong, used or expired"))?;
     (s.until, s.login) = (at + TOKEN_S, false);
-    let token = random();
+    let token = random(URANDOM)?;
     held.insert(hash_key(&token), s.clone());
     Ok(session(&s, Some(&token)))
 }
@@ -554,6 +555,13 @@ mod tests {
         assert!(kept(&hash_key(&token)) && !kept(&token));
         // A session token is no login code.
         assert!(login(&token).await.is_err());
+    }
+
+    #[test]
+    fn missing_randomness_is_an_error_not_a_panic() {
+        assert!(random("/nonexistent").is_err());
+        assert!(random("/dev/null").is_err());
+        assert_eq!(random(URANDOM).unwrap().len(), 64);
     }
 
     #[test]
