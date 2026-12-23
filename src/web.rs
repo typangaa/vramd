@@ -14,6 +14,7 @@ use axum::{Json, Router};
 use serde_json::{json, Value};
 
 use crate::daemon::{user_name, Caller, Daemon, CHUNK};
+use crate::gate::hash_key;
 use crate::probe::GpuInfo;
 use crate::status::{ServiceStatus, Status};
 use crate::store::{self, Filter, State as Run};
@@ -35,7 +36,8 @@ struct Sess {
     login: bool,
 }
 
-/// In memory only: a restart logs everyone out.
+/// In memory only: a restart logs everyone out. Keyed by the hash of the code
+/// or token, so that neither can be read out of our memory.
 static SESSIONS: Mutex<BTreeMap<String, Sess>> = Mutex::new(BTreeMap::new());
 
 fn now() -> u64 {
@@ -84,9 +86,10 @@ impl FromRequestParts<Arc<Daemon>> for Who {
     async fn from_request_parts(p: &mut Parts, _: &Arc<Daemon>) -> Result<Self, Fail> {
         let auth = p.headers.get(header::AUTHORIZATION);
         let token = auth.and_then(|v| v.to_str().ok()?.strip_prefix("Bearer "));
-        let sess = token.and_then(|t| SESSIONS.lock().unwrap().get(t).cloned());
+        let token = token.map(hash_key).unwrap_or_default();
+        let sess = SESSIONS.lock().unwrap().get(&token).cloned();
         match sess.filter(|s| !s.login && s.until > now()) {
-            Some(s) => Ok(Who(s, token.unwrap_or_default().into())),
+            Some(s) => Ok(Who(s, token)),
             None => Err(unauth("sign in again with `vramd web`")),
         }
     }
@@ -111,7 +114,7 @@ pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
         until: at + CODE_S,
         login: true,
     };
-    held.insert(code.clone(), sess);
+    held.insert(hash_key(&code), sess);
     let base = match c.public_url.as_str() {
         "" => format!("http://{}", c.dashboard),
         url => url.trim_end_matches('/').to_string(),
@@ -134,12 +137,12 @@ fn unauth(m: &str) -> Fail {
 async fn login(Json(c): Json<Value>) -> Out {
     let (at, mut held) = (now(), SESSIONS.lock().unwrap());
     let s = held
-        .remove(c["code"].as_str().unwrap_or_default())
+        .remove(&hash_key(c["code"].as_str().unwrap_or_default()))
         .filter(|s| s.login && s.until > at);
     let mut s = s.ok_or(unauth("the code is wrong, used or expired"))?;
     (s.until, s.login) = (at + TOKEN_S, false);
     let token = random();
-    held.insert(token.clone(), s.clone());
+    held.insert(hash_key(&token), s.clone());
     Ok(session(&s, Some(&token)))
 }
 
@@ -534,18 +537,21 @@ mod tests {
         SESSIONS
             .lock()
             .unwrap()
-            .insert("old".into(), sess(now() - 1));
+            .insert(hash_key("old"), sess(now() - 1));
         assert!(login("old").await.is_err());
         SESSIONS
             .lock()
             .unwrap()
-            .insert("new".into(), sess(now() + 60));
+            .insert(hash_key("new"), sess(now() + 60));
         let token = login("new").await.ok().unwrap().0["token"]
             .as_str()
             .unwrap()
             .to_string();
         assert_eq!(token.len(), 64);
         assert!(login("new").await.is_err());
+        // Not kept as it was handed out.
+        let kept = |key: &str| SESSIONS.lock().unwrap().contains_key(key);
+        assert!(kept(&hash_key(&token)) && !kept(&token));
         // A session token is no login code.
         assert!(login(&token).await.is_err());
     }
