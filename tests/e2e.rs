@@ -2006,3 +2006,24 @@ fn a_requeued_job_has_no_start_time_in_history() {
     hold.wait().unwrap();
     d.output(&["cancel", &id.to_string()]);
 }
+
+#[test]
+fn card_hours_in_a_long_window_still_count_after_a_restart() {
+    let config = format!("{PLAIN}history_days = 100\n[limits]\ngpu_hours = 1\nwindow_days = 90\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "true");
+    d.job_state(first, "done");
+    kill9(&mut d);
+    // Two hours on a card, 40 days ago.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    let ago = "strftime('%s','now') - 40 * 86400";
+    let sql = format!("UPDATE run SET started = {ago}, ended = {ago} + 7200, secs = 7200");
+    db.execute(&sql, []).unwrap();
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500); // usage is worked out before anyone submits
+    let next = d.submit(&["--gpu", "0"], "true");
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, next)["state"], "queued", "{s}");
+}

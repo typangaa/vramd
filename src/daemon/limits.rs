@@ -36,7 +36,12 @@ impl Daemon {
         let _ = inner.store.checkpoint(mono());
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
         for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
-            let window = inner.limits.get(&uid).map_or(30, |l| l.window_days);
+            // Also of users with nothing queued: their share and window count.
+            let limits = inner.limits.entry(uid).or_insert_with(|| {
+                let user = access::user_name(uid);
+                self.config.limits.resolve(&user, &access::groups(&user))
+            });
+            let window = limits.window_days;
             let sum = charged.entry(uid).or_default();
             sum.0 += policy::decayed_usage(rate, start, end, now);
             sum.1 += policy::card_hours(f64::from(cards), start, end, now, window);
