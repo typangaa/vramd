@@ -40,3 +40,24 @@ job_state() { wait_for "job $1 to be $2" is_state "$1" "$2"; }
 
 # submit FLAGS... -- CMD...: prints the job id.
 submit() { as alice vramd submit --cpus 1 --ram 200M "$@"; }
+
+# System mode. helper JSON: one request, as the vramd user; prints the raw reply.
+helper() { printf '%s' "$1" | runuser -u vramd -- python3 /usr/local/lib/helper-client.py; }
+ok() { local r; r=$(helper "$1"); [[ $r == '{"ok":true'* ]] || fail "helper $1: $r"; }
+refused() {
+    local r
+    r=$(helper "$1")
+    [[ $r == '{"ok":false'* ]] || fail "helper accepted ${1:0:200}: ${r:0:300}"
+}
+# start_job ID UID CWD GPUS-JSON ARGV-JSON [ENV-JSON]: prints the request.
+start_job() {
+    printf '{"verb":"start","id":%s,"uid":%s,"grace_s":5,"grant":{"class":"batch","gpus":%s,"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}},"spec":{"argv":%s,"cwd":"%s","env":%s}}' \
+        "$1" "$2" "$4" "$5" "$3" "${6:-[[\"PATH\",\"/usr/bin:/bin\"]]}"
+}
+# unit_field ID FIELD, from the helper's show verb.
+unit_field() {
+    helper '{"verb":"show"}' | python3 -c 'import json,sys; print(next(u[sys.argv[2]] for u in json.load(sys.stdin)["units"] if u["id"] == int(sys.argv[1])))' "$@"
+}
+unit_is() { [ "$(unit_field "$1" sub)" = "$2" ]; }
+# A job's log through the helper (the reply's first line is the header).
+job_log() { helper "{\"verb\":\"log\",\"id\":$1,\"max\":65536}" | tail -n +2; }

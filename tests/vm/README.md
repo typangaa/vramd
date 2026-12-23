@@ -25,6 +25,10 @@ name order on the same machine; to carry a value over the reboot, write it under
 Users: `alice` (runs vramd in user mode, set up by `setup.sh`), `bob`, `carol`
 (in `sudo`). The GPUs are a fake probe in `/etc/vramd/probe.json`.
 
+The `*-helper*` scripts cover system mode: they install the units from
+`packaging/system/`, talk to `vramd helper` as the `vramd` user, and use stand-in
+device nodes under `/dev/vramd-fake`.
+
 ## Settings
 
 | Variable | Meaning | Default |

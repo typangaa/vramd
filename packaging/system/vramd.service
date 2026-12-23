@@ -1,0 +1,41 @@
+# /etc/systemd/system/vramd.service
+# System mode: the unprivileged daemon. (../vramd.service is the single-user unit.)
+[Unit]
+Description=vramd GPU scheduler
+Requires=vramd-helper.service
+After=vramd-helper.service
+
+[Service]
+User=vramd
+Group=vramd
+ExecStart=/usr/bin/vramd daemon
+Environment=PATH=/usr/bin:/bin
+Environment=VRAMD_CONFIG=/etc/vramd/config.toml
+Environment=VRAMD_STATE_DIR=/var/lib/vramd
+Environment=VRAMD_SOCKET=/run/vramd/vramd.sock
+Restart=on-failure
+StateDirectory=vramd
+StateDirectoryMode=0700
+RuntimeDirectory=vramd
+RuntimeDirectoryMode=0755
+
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

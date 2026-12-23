@@ -1,0 +1,798 @@
+//! `vramd helper`: the only part that runs as root. It serves a few fixed verbs
+//! to the `vramd` user over a unix socket and assumes that caller may be
+//! compromised: the worst it can get is code running as an ordinary user.
+//!
+//! Wire format: one request per connection, one line of JSON tagged by `verb`,
+//! answered by one line of JSON ([`Reply`]). After a `log` reply, `len` raw
+//! bytes follow.
+//!
+//! Every path and unit name is built from an integer (or, for device nodes, from
+//! what the kernel reports), and no request string reaches systemd or a shell:
+//! a job's command, cwd and environment only go into a root-only file that
+//! `job-exec` reads after systemd has changed uid.
+
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::process::Command;
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::job_exec::{Spec, MAX_SPEC};
+use crate::model::{Class, MAX_CARDS, MAX_CPUS, MAX_MIB};
+use crate::runner::{self, Limits};
+
+pub const RUN_DIR: &str = "/run/vramd-helper";
+pub const LOG_DIR: &str = "/var/log/vramd";
+const USER: &str = "vramd";
+const MIN_UID: u32 = 1000;
+const MAX_LOG_CHUNK: u32 = 1 << 20;
+const TASKS_MAX: u64 = 16384;
+
+/// What a unit may use. Zero cpus or RAM means no limit, as in [`Limits`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Grant {
+    pub class: Class,
+    /// Cards by UUID.
+    pub gpus: Vec<String>,
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnitKind {
+    Job,
+    Run,
+}
+
+impl UnitKind {
+    pub fn unit(self, id: u64) -> String {
+        match self {
+            UnitKind::Job => format!("vramd-job-{id}.service"),
+            UnitKind::Run => format!("vramd-run-{id}.scope"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "verb", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Request {
+    /// Start a submitted job as `uid`.
+    Start {
+        id: u64,
+        uid: u32,
+        grant: Grant,
+        grace_s: u64,
+        spec: Spec,
+    },
+    /// Move a waiting `run`/`hold` client of `uid` into a scope.
+    Adopt {
+        id: u64,
+        uid: u32,
+        pid: u32,
+        grant: Grant,
+    },
+    /// SIGTERM, or SIGKILL when `force`, to every process of the unit.
+    Signal {
+        id: u64,
+        kind: UnitKind,
+        force: bool,
+    },
+    /// Kill what is left, forget the unit, and optionally delete the log.
+    Reap {
+        id: u64,
+        kind: UnitKind,
+        #[serde(default)]
+        drop_log: bool,
+    },
+    /// Every vramd unit systemd knows.
+    Show {},
+    /// Part of a job's log; without `offset`, its tail.
+    Log {
+        id: u64,
+        #[serde(default)]
+        offset: Option<u64>,
+        max: u32,
+    },
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Unit {
+    pub id: u64,
+    pub name: String,
+    pub active: String,
+    /// `running`, `exited` (finished, status kept until reaped), `failed`, ...
+    pub sub: String,
+    pub result: String,
+    /// How the main process ended: 1 exited, 2 killed, 3 dumped, 0 not yet.
+    pub code: i32,
+    /// Exit code or signal number.
+    pub status: i32,
+    pub cgroup: String,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub units: Vec<Unit>,
+    /// `log`: size of the file, where the chunk starts and how long it is.
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default)]
+    pub len: u64,
+}
+
+/// Fixed by root (unit file or command line), never by a request.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub run_dir: PathBuf,
+    pub log_dir: PathBuf,
+    /// `/proc/driver/nvidia/gpus`
+    pub gpu_proc: PathBuf,
+    /// `/dev`
+    pub dev: PathBuf,
+}
+
+struct Helper {
+    set: Settings,
+    exe: PathBuf,
+    allowed_uid: u32,
+    /// Changes to units happen one at a time.
+    lock: Mutex<()>,
+}
+
+pub async fn run(set: Settings) -> Result<()> {
+    let allowed_uid = passwd(USER).await?.0;
+    let socket = set.run_dir.join("sock");
+    match std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(set.run_dir.join("spec"))
+    {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e).context("spec directory"),
+        _ => {}
+    }
+    let _ = std::fs::remove_file(&socket);
+    let listener = UnixListener::bind(&socket).with_context(|| socket.display().to_string())?;
+    // The group is ours (vramd, from the unit); the directory keeps others out.
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
+    let helper = Arc::new(Helper {
+        set,
+        exe: std::env::current_exe()?,
+        allowed_uid,
+        lock: Mutex::new(()),
+    });
+    eprintln!("vramd helper: {} for uid {allowed_uid}", socket.display());
+    serve(helper, listener).await
+}
+
+async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(32));
+    loop {
+        let slot = slots.clone().acquire_owned().await?;
+        let (stream, _) = listener.accept().await?;
+        let helper = helper.clone();
+        tokio::spawn(async move {
+            if let Err(e) = helper.connection(stream).await {
+                eprintln!("vramd helper: connection: {e:#}");
+            }
+            drop(slot);
+        });
+    }
+}
+
+/// Send one request to the helper; the bytes are the chunk of a `log` reply.
+pub async fn call(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
+    let mut stream = UnixStream::connect(socket)
+        .await
+        .with_context(|| socket.display().to_string())?;
+    let mut line = serde_json::to_vec(request)?;
+    line.push(b'\n');
+    // A refusal may arrive before everything is written; read it anyway.
+    let sent = stream.write_all(&line).await;
+    let mut reader = BufReader::new(stream);
+    let mut head = String::new();
+    reader.read_line(&mut head).await?;
+    if head.is_empty() {
+        sent?;
+        bail!("the helper closed the connection");
+    }
+    let reply: Reply = serde_json::from_str(&head)?;
+    if !reply.ok {
+        bail!("helper: {}", reply.error);
+    }
+    let mut data = Vec::new();
+    reader.take(reply.len).read_to_end(&mut data).await?;
+    Ok((reply, data))
+}
+
+impl Helper {
+    async fn connection(&self, stream: UnixStream) -> Result<()> {
+        // Kernel-supplied, so it cannot be claimed.
+        let allowed = stream.peer_cred()?.uid() == self.allowed_uid;
+        let mut stream = BufReader::new(stream);
+        let result = if allowed {
+            let mut line = Vec::new();
+            let mut limited = (&mut stream).take(MAX_SPEC + 1);
+            let read = limited.read_until(b'\n', &mut line);
+            tokio::time::timeout(Duration::from_secs(10), read).await??;
+            if line.len() as u64 > MAX_SPEC {
+                Err(anyhow::anyhow!("request too large"))
+            } else {
+                match serde_json::from_slice(&line) {
+                    Ok(request) => self.handle(request).await,
+                    Err(e) => Err(anyhow::anyhow!("bad request: {e}")),
+                }
+            }
+        } else {
+            Err(anyhow::anyhow!("caller not allowed"))
+        };
+        let (reply, data) = result.unwrap_or_else(|e| {
+            let error = format!("{e:#}");
+            let reply = Reply {
+                error,
+                ..Reply::default()
+            };
+            (reply, Vec::new())
+        });
+        let mut out = serde_json::to_vec(&reply)?;
+        out.push(b'\n');
+        out.extend(data);
+        stream.write_all(&out).await?;
+        stream.shutdown().await?;
+        // Closing with unread input would reset the connection and lose the reply.
+        let mut rest = stream.take(4 * MAX_SPEC);
+        let mut sink = tokio::io::sink();
+        let drain = tokio::io::copy(&mut rest, &mut sink);
+        let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
+        Ok(())
+    }
+
+    async fn handle(&self, request: Request) -> Result<(Reply, Vec<u8>)> {
+        let mut reply = Reply {
+            ok: true,
+            ..Reply::default()
+        };
+        let mut data = Vec::new();
+        match request {
+            Request::Start {
+                id,
+                uid,
+                grant,
+                grace_s,
+                spec,
+            } => {
+                check_id(id)?;
+                check_user(uid).await?;
+                check_grant(&grant)?;
+                spec.check()?;
+                if grace_s > 3600 {
+                    bail!("grace too long");
+                }
+                let devices = self.devices(&grant.gpus)?;
+                let _guard = self.lock.lock().await;
+                self.start(id, uid, &grant, grace_s, &spec, &devices)
+                    .await?;
+                eprintln!("vramd helper: started job {id} as uid {uid}");
+            }
+            Request::Adopt {
+                id,
+                uid,
+                pid,
+                grant,
+            } => {
+                check_id(id)?;
+                check_user(uid).await?;
+                check_grant(&grant)?;
+                let devices = self.devices(&grant.gpus)?;
+                let _guard = self.lock.lock().await;
+                adopt(id, uid, pid, &grant, &devices).await?;
+                eprintln!("vramd helper: adopted pid {pid} of uid {uid} as {id}");
+            }
+            Request::Signal { id, kind, force } => {
+                check_id(id)?;
+                let signal = if force { "SIGKILL" } else { "SIGTERM" };
+                let unit = kind.unit(id);
+                systemctl(&["kill", "--kill-whom=all", "-s", signal, &unit]).await?;
+            }
+            Request::Reap { id, kind, drop_log } => {
+                check_id(id)?;
+                let _guard = self.lock.lock().await;
+                self.reap(id, kind, drop_log).await?;
+            }
+            Request::Show {} => {
+                let text = systemctl(&[
+                    "show",
+                    "--all",
+                    "-p",
+                    "Id,ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,ControlGroup",
+                    "vramd-job-*.service",
+                    "vramd-run-*.scope",
+                ])
+                .await?;
+                reply.units = parse_units(&text);
+            }
+            Request::Log { id, offset, max } => {
+                check_id(id)?;
+                (reply.size, reply.offset, data) =
+                    read_log(&self.log(id), offset, max.min(MAX_LOG_CHUNK))?;
+                reply.len = data.len() as u64;
+            }
+        }
+        Ok((reply, data))
+    }
+
+    fn log(&self, id: u64) -> PathBuf {
+        self.set.log_dir.join(format!("{id}.log"))
+    }
+
+    fn spec(&self, id: u64) -> PathBuf {
+        self.set.run_dir.join("spec").join(id.to_string())
+    }
+
+    async fn start(
+        &self,
+        id: u64,
+        uid: u32,
+        grant: &Grant,
+        grace_s: u64,
+        spec: &Spec,
+        devices: &[String],
+    ) -> Result<()> {
+        let path = self.spec(id);
+        let _ = std::fs::remove_file(&path);
+        // create_new refuses to follow or reuse anything already there.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&serde_json::to_vec(spec)?))
+            .context("write job spec")?;
+        let log = self.log(id);
+        let log = log.display();
+        let mut properties = vec![
+            format!("User={uid}"),
+            // systemd-run returns after exec, so stdin is open and the file can go.
+            "Type=exec".into(),
+            "RemainAfterExit=yes".into(),
+            "KillMode=control-group".into(),
+            format!("StandardInput=file:{}", path.display()),
+            format!("StandardOutput=append:{log}"),
+            format!("StandardError=append:{log}"),
+            format!("TimeoutStopSec={grace_s}"),
+            format!("OOMScoreAdjust={}", runner::oom_score(grant.class)),
+            format!("TasksMax={TASKS_MAX}"),
+            "DevicePolicy=closed".into(),
+        ];
+        properties.extend(devices.iter().map(|d| format!("DeviceAllow={d} rw")));
+        if !grant.limits.cpu_list.is_empty() {
+            let list: Vec<String> = grant.limits.cpu_list.iter().map(u32::to_string).collect();
+            properties.push(format!("AllowedCPUs={}", list.join(",")));
+        }
+        let mut args: Vec<String> = vec![
+            "--quiet".into(),
+            format!("--unit={}", UnitKind::Job.unit(id)),
+            "--slice=vramd.slice".into(),
+        ];
+        args.extend(properties.into_iter().flat_map(|p| ["-p".to_string(), p]));
+        args.extend(runner::properties(&grant.limits, grant.class));
+        args.push("--".into());
+        args.push(self.exe.display().to_string());
+        args.push("job-exec".into());
+        let result = exec("/usr/bin/systemd-run", &args).await;
+        let _ = std::fs::remove_file(&path);
+        result.map(drop)
+    }
+
+    async fn reap(&self, id: u64, kind: UnitKind, drop_log: bool) -> Result<()> {
+        let unit = kind.unit(id);
+        // Each fails harmlessly on a unit that is already gone; the check is below.
+        let _ = systemctl(&["kill", "--kill-whom=all", "-s", "SIGKILL", &unit]).await;
+        let _ = systemctl(&["stop", &unit]).await;
+        let _ = systemctl(&["reset-failed", &unit]).await;
+        let state = systemctl(&["show", "-p", "ActiveState", "--value", &unit]).await?;
+        if state.trim() != "inactive" {
+            bail!("{unit} is still {}", state.trim());
+        }
+        let _ = std::fs::remove_file(self.spec(id));
+        if drop_log && matches!(kind, UnitKind::Job) {
+            match std::fs::remove_file(self.log(id)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).context("remove log"),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Device nodes a unit with these cards may open. None on a machine without
+    /// NVIDIA devices; the policy stays closed there too.
+    fn devices(&self, gpus: &[String]) -> Result<Vec<String>> {
+        let dev = &self.set.dev;
+        if gpus.is_empty() || !dev.join("nvidiactl").exists() {
+            return Ok(Vec::new());
+        }
+        let mut nodes: Vec<PathBuf> = [
+            "nvidiactl",
+            "nvidia-uvm",
+            "nvidia-uvm-tools",
+            "nvidia-modeset",
+        ]
+        .iter()
+        .map(|n| dev.join(n))
+        .filter(|p| p.exists())
+        .collect();
+        let cards = cards(&self.set.gpu_proc)?;
+        for uuid in gpus {
+            let (_, minor, bus) = cards
+                .iter()
+                .find(|c| &c.0 == uuid)
+                .context("no card with that UUID")?;
+            let node = dev.join(format!("nvidia{minor}"));
+            if !node.exists() {
+                bail!("{} is missing", node.display());
+            }
+            nodes.push(node);
+            // The render node of the same PCI device, for Vulkan and EGL.
+            if let Ok(entries) = std::fs::read_dir(format!("/sys/bus/pci/devices/{bus}/drm")) {
+                for name in entries.flatten().map(|e| e.file_name()) {
+                    let node = dev.join("dri").join(&name);
+                    if name.to_string_lossy().starts_with("renderD") && node.exists() {
+                        nodes.push(node);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<String> = nodes.iter().map(|p| p.display().to_string()).collect();
+        out.push("char-pts".into());
+        Ok(out)
+    }
+}
+
+/// (UUID, device minor, PCI address) of each card, as the driver reports them.
+fn cards(proc: &Path) -> Result<Vec<(String, u32, String)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(proc).context("list cards")? {
+        let entry = entry?;
+        let text = std::fs::read_to_string(entry.path().join("information"))?;
+        let field = |key: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(key))
+                .map(str::trim)
+        };
+        if let (Some(uuid), Some(minor)) = (field("GPU UUID:"), field("Device Minor:")) {
+            let bus = entry.file_name().to_string_lossy().into_owned();
+            out.push((uuid.to_string(), minor.parse()?, bus));
+        }
+    }
+    Ok(out)
+}
+
+fn check_id(id: u64) -> Result<()> {
+    if id == 0 {
+        bail!("bad id");
+    }
+    Ok(())
+}
+
+/// Not root, not a system account, not `nobody`, not a systemd dynamic user.
+fn ordinary(uid: u32) -> bool {
+    uid >= MIN_UID && !(61184..=65535).contains(&uid) && uid < i32::MAX as u32
+}
+
+async fn check_user(uid: u32) -> Result<()> {
+    if !ordinary(uid) {
+        bail!("uid {uid} is not an ordinary user");
+    }
+    let (found, gid) = passwd(&uid.to_string()).await?;
+    if found != uid || gid == 0 {
+        bail!("uid {uid} may not run jobs");
+    }
+    Ok(())
+}
+
+/// (uid, primary gid) by name or uid. `getent` also sees LDAP and friends.
+async fn passwd(key: &str) -> Result<(u32, u32)> {
+    let line = exec("/usr/bin/getent", &["passwd".into(), key.into()])
+        .await
+        .with_context(|| format!("no user {key}"))?;
+    let mut fields = line.split(':').skip(2).map(str::parse);
+    match (fields.next(), fields.next()) {
+        (Some(Ok(uid)), Some(Ok(gid))) => Ok((uid, gid)),
+        _ => bail!("cannot read the user database entry for {key}"),
+    }
+}
+
+fn check_grant(grant: &Grant) -> Result<()> {
+    let l = &grant.limits;
+    if l.cpus > MAX_CPUS
+        || l.ram_mib > MAX_MIB
+        || l.cpu_list.len() > MAX_CPUS as usize
+        || l.cpu_list.iter().any(|c| *c >= MAX_CPUS)
+        || grant.gpus.len() > MAX_CARDS as usize
+    {
+        bail!("limits out of range");
+    }
+    Ok(())
+}
+
+/// Real, effective, saved and filesystem uid must all be the user's, so a setuid
+/// program is left alone. Returns the start time, which tells pid reuse apart.
+fn process(pid: u32, uid: u32) -> Result<String> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).context("no process")?;
+    let uids = status
+        .lines()
+        .find_map(|l| l.strip_prefix("Uid:"))
+        .context("no uid")?;
+    let tgid = status.lines().find_map(|l| l.strip_prefix("Tgid:"));
+    let all_theirs = uids.split_whitespace().all(|u| u.parse() == Ok(uid));
+    if !all_theirs || tgid.and_then(|t| t.trim().parse().ok()) != Some(pid) {
+        bail!("pid {pid} is not a process of uid {uid}");
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).context("no process")?;
+    // Field 22; the command name before it may contain anything, so skip past it.
+    let start = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19));
+    Ok(start.context("no start time")?.to_string())
+}
+
+/// `systemd-run --scope` cannot take an existing process, so ask PID 1 directly.
+async fn adopt(id: u64, uid: u32, pid: u32, grant: &Grant, devices: &[String]) -> Result<()> {
+    if pid <= 1 {
+        bail!("bad pid");
+    }
+    let started = process(pid, uid)?;
+    let unit = UnitKind::Run.unit(id);
+    let l = &grant.limits;
+    let weight = match grant.class {
+        Class::Interactive => 1000,
+        Class::Service => 500,
+        Class::Batch => 100,
+    };
+    let mut props: Vec<Vec<String>> = Vec::new();
+    let mut prop = |name: &str, signature: &str, values: &[String]| {
+        let mut p = vec![name.to_string(), signature.to_string()];
+        p.extend_from_slice(values);
+        props.push(p);
+    };
+    prop("PIDs", "au", &["1".into(), pid.to_string()]);
+    prop("Slice", "s", &["vramd.slice".into()]);
+    prop("CollectMode", "s", &["inactive-or-failed".into()]);
+    prop("CPUWeight", "t", &[weight.to_string()]);
+    prop("TasksMax", "t", &[TASKS_MAX.to_string()]);
+    if l.cpus > 0 {
+        let usec = u64::from(l.cpus) * 1_000_000;
+        prop("CPUQuotaPerSecUSec", "t", &[usec.to_string()]);
+    }
+    if l.ram_mib > 0 {
+        prop("MemoryMax", "t", &[(l.ram_mib << 20).to_string()]);
+        prop("MemorySwapMax", "t", &["0".into()]);
+    }
+    if let Some(top) = l.cpu_list.iter().max() {
+        let mut mask = vec![0u8; *top as usize / 8 + 1];
+        for c in &l.cpu_list {
+            mask[*c as usize / 8] |= 1 << (c % 8);
+        }
+        let mut values = vec![mask.len().to_string()];
+        values.extend(mask.iter().map(u8::to_string));
+        prop("AllowedCPUs", "ay", &values);
+    }
+    prop("DevicePolicy", "s", &["closed".into()]);
+    let mut allow = vec![devices.len().to_string()];
+    allow.extend(devices.iter().flat_map(|d| [d.clone(), "rw".into()]));
+    prop("DeviceAllow", "a(ss)", &allow);
+
+    let mut args: Vec<String> = [
+        "call",
+        "org.freedesktop.systemd1",
+        "/org/freedesktop/systemd1",
+        "org.freedesktop.systemd1.Manager",
+        "StartTransientUnit",
+        "ssa(sv)a(sa(sv))",
+        &unit,
+        "fail",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(props.len().to_string());
+    args.extend(props.into_iter().flatten());
+    args.push("0".into());
+    exec("/usr/bin/busctl", &args).await?;
+
+    // The call only queues the job. Reply once the process is really inside.
+    let suffix = format!("/{unit}");
+    for _ in 0..500 {
+        let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
+        if cgroup.is_ok_and(|c| c.trim_end().ends_with(&suffix)) {
+            // If the pid was reused meanwhile, leave the scope alone: never kill it.
+            if process(pid, uid)? != started {
+                bail!("pid {pid} changed while it was being adopted");
+            }
+            return Ok(());
+        }
+        process(pid, uid)?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    bail!("pid {pid} never reached {unit}")
+}
+
+fn read_log(path: &Path, offset: Option<u64>, max: u32) -> Result<(u64, u64, Vec<u8>)> {
+    // The directory is root's; this is only a second guard. NONBLOCK: never hang on a FIFO.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .context("open log")?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("the log is not a file");
+    }
+    let size = meta.len();
+    let start = offset.unwrap_or(size.saturating_sub(max.into())).min(size);
+    file.seek(SeekFrom::Start(start))?;
+    let mut data = Vec::new();
+    file.take(max.into()).read_to_end(&mut data)?;
+    Ok((size, start, data))
+}
+
+fn parse_units(text: &str) -> Vec<Unit> {
+    text.split("\n\n")
+        .filter_map(|block| {
+            let get = |key: &str| {
+                block
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+                    .unwrap_or_default()
+            };
+            let name = get("Id");
+            let id = name
+                .strip_prefix("vramd-job-")
+                .and_then(|n| n.strip_suffix(".service"))
+                .or_else(|| name.strip_prefix("vramd-run-")?.strip_suffix(".scope"))?;
+            Some(Unit {
+                id: id.parse().ok()?,
+                name: name.into(),
+                active: get("ActiveState").into(),
+                sub: get("SubState").into(),
+                result: get("Result").into(),
+                code: get("ExecMainCode").parse().unwrap_or(0),
+                status: get("ExecMainStatus").parse().unwrap_or(0),
+                cgroup: get("ControlGroup").into(),
+            })
+        })
+        .collect()
+}
+
+async fn systemctl(args: &[&str]) -> Result<String> {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    exec("/usr/bin/systemctl", &args).await
+}
+
+/// An absolute program, no inherited environment, no shell.
+async fn exec(program: &str, args: &[String]) -> Result<String> {
+    let mut c = Command::new(program);
+    c.args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    // Stopping a unit may take its whole grace period, at most an hour.
+    let out = tokio::time::timeout(Duration::from_secs(3660), c.output())
+        .await
+        .with_context(|| format!("{program} timed out"))?
+        .with_context(|| program.to_string())?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        bail!("{program}: {} {}", out.status, why.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ordinary_users() {
+        for uid in [0, 1, 999, 61184, 65534, 65535, u32::MAX] {
+            assert!(!ordinary(uid), "{uid}");
+        }
+        assert!(ordinary(1000) && ordinary(100_000));
+    }
+
+    #[test]
+    fn requests_are_strict() {
+        let parse = |s: &str| serde_json::from_str::<Request>(s);
+        assert!(parse(r#"{"verb":"show"}"#).is_ok());
+        assert!(parse(r#"{"verb":"log","id":1,"max":10}"#).is_ok());
+        for bad in [
+            r#"{"verb":"show","extra":1}"#,
+            r#"{"verb":"exec","cmd":"id"}"#,
+            r#"{"verb":"signal","id":"1;id","kind":"job","force":true}"#,
+            r#"{"verb":"signal","id":-1,"kind":"job","force":true}"#,
+            r#"{"verb":"signal","id":1,"kind":"ssh.service","force":true}"#,
+            r#"{"verb":"reap","id":1,"kind":"job","unit":"ssh.service"}"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_units_and_cards() {
+        let units = parse_units(
+            "Id=vramd-job-7.service\nActiveState=failed\nSubState=failed\nExecMainCode=1\nExecMainStatus=3\n\nId=ssh.service\n\nId=vramd-run-9.scope\nControlGroup=/vramd.slice/vramd-run-9.scope\n",
+        );
+        assert_eq!(units.len(), 2);
+        assert_eq!((units[0].id, units[0].status), (7, 3));
+        assert_eq!(units[1].cgroup, "/vramd.slice/vramd-run-9.scope");
+
+        let dir = tempfile::tempdir().unwrap();
+        let card = dir.path().join("0000:01:00.0");
+        std::fs::create_dir(&card).unwrap();
+        let info = "Model: \t x\nGPU UUID: \t GPU-ab\nDevice Minor: \t 1\n";
+        std::fs::write(card.join("information"), info).unwrap();
+        assert_eq!(
+            cards(dir.path()).unwrap(),
+            [("GPU-ab".into(), 1, "0000:01:00.0".into())]
+        );
+    }
+
+    #[test]
+    fn reads_the_tail_and_follows_no_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("1.log");
+        std::fs::write(&log, "0123456789").unwrap();
+        assert_eq!(read_log(&log, None, 3).unwrap(), (10, 7, b"789".to_vec()));
+        assert_eq!(read_log(&log, Some(2), 3).unwrap().2, b"234");
+        assert_eq!(read_log(&log, Some(99), 3).unwrap().2, b"");
+        let link = dir.path().join("2.log");
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        assert!(read_log(&link, None, 3).is_err());
+    }
+
+    #[tokio::test]
+    async fn refuses_other_callers_and_answers_its_own() {
+        // SAFETY: getuid() takes no arguments and cannot fail.
+        let me = unsafe { libc::getuid() };
+        let dir = tempfile::tempdir().unwrap();
+        let log = Request::Log {
+            id: 1,
+            offset: None,
+            max: 100,
+        };
+        std::fs::write(dir.path().join("1.log"), "hello").unwrap();
+        for (i, allowed_uid) in [me, me + 1].into_iter().enumerate() {
+            let socket = dir.path().join(format!("sock{i}"));
+            let helper = Arc::new(Helper {
+                set: Settings {
+                    run_dir: dir.path().into(),
+                    log_dir: dir.path().into(),
+                    gpu_proc: dir.path().into(),
+                    dev: dir.path().into(),
+                },
+                exe: PathBuf::new(),
+                allowed_uid,
+                lock: Mutex::new(()),
+            });
+            tokio::spawn(serve(helper, UnixListener::bind(&socket).unwrap()));
+            let answer = call(&socket, &log).await;
+            if allowed_uid == me {
+                assert_eq!(answer.unwrap().1, b"hello");
+            } else {
+                assert!(answer.unwrap_err().to_string().contains("not allowed"));
+            }
+        }
+    }
+}

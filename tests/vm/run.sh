@@ -87,7 +87,8 @@ wait_boot() {
 echo "vm: booting"
 wait_boot
 scp -q "${opts[@]}" -P "$ssh_port" -r "$here/lib.sh" "$here/setup.sh" "$here/before" "$here/after" \
-    "$repo/packaging/vramd.service" "$bin" root@127.0.0.1:/root/
+    "$repo/packaging/vramd.service" \
+    "$repo/packaging/system" "$bin" root@127.0.0.1:/root/
 vm "mv /root/$(basename "$bin") /root/vramd.bin && bash /root/setup.sh" || die "guest setup failed"
 
 passed=0 failed=0
