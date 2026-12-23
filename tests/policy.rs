@@ -568,3 +568,15 @@ fn a_thousand_queued_jobs_schedule_quickly() {
         assert!(worst.as_millis() < 50, "{worst:?}");
     }
 }
+
+#[test]
+fn measurements_taken_apart_cannot_overcommit_a_card() {
+    // nvidia-smi is asked for free memory first and for processes second. A job
+    // that allocates between the two shows free = 24000 AND used = 20000.
+    let a = waiter(1, GpuSelect::Pinned(vec![0]), 20_000, None);
+    let mut h = holder(&a, vec![0], None);
+    h.vram_used = BTreeMap::from([(0, 20_000)]);
+    let b = waiter(2, GpuSelect::Pinned(vec![0]), 20_000, None);
+    let d = schedule(&host(1), &Headroom::default(), &[h], &[b]);
+    assert!(d.grants.is_empty(), "40000 MiB promised on 24000: {d:?}");
+}
