@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::policy::{self, Quota};
-use vramd::sched::{schedule, Gpu, Headroom, Holder, Host, Waiter};
+use vramd::sched::{schedule, schedule_elastic, Elastic, Gpu, Headroom, Holder, Host, Waiter};
 
 const CARD: u64 = 24_000;
 const RAM: u64 = 100_000;
@@ -237,6 +237,76 @@ fn preemption_and_random_holders_never_overbook() {
             }
         }
     }
+}
+
+#[test]
+fn shrinking_and_growing_never_overbook() {
+    let (mut shrinks, mut grows) = (0, 0);
+    for seed in 0..4_000 {
+        let mut rng = Rng::new(seed);
+        let host = host(2);
+        let mut elastic = BTreeMap::new();
+        let mut running: Vec<Holder> = Vec::new();
+        for card in 0..2u32 {
+            let vram = 12_000 + rng.below(3) * 6_000;
+            let gpus = GpuSelect::Pinned(vec![card]);
+            let mut w = waiter(1_000 + u64::from(card), gpus, vram, None);
+            w.class = Class::Service;
+            let mut h = holder(&w, vec![card], None);
+            h.yields_to_higher = rng.below(4) != 0;
+            h.yields_to_lower = rng.below(2) == 0;
+            let e = Elastic {
+                min_mib: 4_000 + rng.below(3) * 2_000,
+                full_mib: vram,
+                pending: None,
+            };
+            elastic.insert(h.id, e);
+            running.push(h);
+        }
+        let mut queue: Vec<Waiter> = (0..6).map(|id| random_waiter(&mut rng, id, 2)).collect();
+        for _ in 0..8 {
+            let d = schedule_elastic(&host, &Headroom::default(), &running, &queue, &elastic);
+            for (id, gpus) in d.grants {
+                let i = queue.iter().position(|w| w.id == id).unwrap();
+                let w = queue.remove(i);
+                running.push(holder(&w, gpus, w.time_s));
+            }
+            for h in &mut running {
+                h.leaving |= d.preempt.iter().any(|p| p.0 == h.id);
+            }
+            for r in &d.resize {
+                let e = elastic[&r.holder];
+                let h = running.iter_mut().find(|h| h.id == r.holder).unwrap();
+                assert!(!h.leaving && r.vram_mib >= e.min_mib, "seed {seed}: {r:?}");
+                if r.waiter.is_some() {
+                    assert!(r.vram_mib < h.req.vram_mib, "seed {seed}: {r:?}");
+                    assert!(h.yields_to_higher || h.yields_to_lower);
+                    shrinks += 1;
+                } else {
+                    assert_eq!(r.vram_mib, e.full_mib);
+                    grows += 1;
+                }
+                h.req.vram_mib = r.vram_mib;
+            }
+            assert_no_double_booking(&host, &running);
+            // No flapping: with the sizes applied, nothing is resized back.
+            let next = schedule_elastic(&host, &Headroom::default(), &running, &queue, &elastic);
+            for r in &next.resize {
+                let before = d.resize.iter().find(|b| b.holder == r.holder);
+                let reversed = before.is_some_and(|b| b.waiter.is_some() != r.waiter.is_some());
+                assert!(!reversed, "seed {seed}: {before:?} then {r:?}");
+            }
+            // A job ends.
+            let jobs: Vec<usize> = (0..running.len())
+                .filter(|&i| running[i].id < 1_000 || running[i].leaving)
+                .collect();
+            if !jobs.is_empty() && rng.below(3) != 0 {
+                let gone = running.remove(jobs[rng.below(jobs.len() as u64) as usize]);
+                elastic.remove(&gone.id);
+            }
+        }
+    }
+    assert!(shrinks > 100 && grows > 50, "{shrinks} {grows}");
 }
 
 #[test]

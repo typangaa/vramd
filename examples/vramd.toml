@@ -33,3 +33,10 @@ max_hold_s = 300               # held longer than this: 503 + Retry-After
 drain_timeout_s = 600
 start_timeout_s = 600
 # response_timeout_s = 600  # wait for response headers, then 504
+# Elastic (optional, all three or none; one card only): shrink it beside a job
+# instead of stopping it. This is Strata started with "vram_elastic": true.
+# {free_mib} is what it must leave free on the card, {target_mib} what it should use.
+# min_vram = "7G"
+# resize = { http = { path = "/v1/vram", body = '{"reserve_mib": {free_mib}}' } }
+# restore = { http = { path = "/v1/vram", body = '{"reserve_mib": null}' } }
+# or: resize = { command = ["prog", "{target_mib}"] }
