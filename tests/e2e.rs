@@ -517,6 +517,34 @@ fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
 }
 
 #[test]
+fn an_idle_daemon_seldom_asks_the_driver() {
+    let smi = "#!/bin/sh\necho x >>calls\n";
+    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
+    let calls = |seconds| {
+        let count = || {
+            std::fs::read_to_string(d.path("calls"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let before = count();
+        std::thread::sleep(Duration::from_secs(seconds));
+        count() - before
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    let idle = calls(6);
+    assert!((2..=4).contains(&idle), "{idle} calls while idle");
+    // A job is not kept waiting, and is watched closely.
+    let start = Instant::now();
+    let id = d.submit(&["--no-gpu"], "sleep 30");
+    d.job_state(id, "running");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let busy = calls(3);
+    assert!(busy >= 6, "{busy} calls with a job");
+    d.output(&["cancel", &id.to_string()]);
+}
+
+#[test]
 fn a_failing_nvidia_smi_leaves_cpu_work_alone() {
     let smi = "#!/bin/sh\necho 'driver mismatch'\nexit 9\n";
     let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
@@ -1135,7 +1163,11 @@ fn every_route_answers_only_for_your_own_jobs() {
     assert!(request(&d, ALICE, "DELETE", "/v1/jobs/2", "").starts_with("HTTP/1.1 204"));
     assert!(request(&d, ALICE, "GET", "/v1/history?limit=100", "").contains("alices-waiting"));
     // And an admin's.
-    assert!(request(&d, 0, "GET", "/v1/status", "").contains("alices-secret-name"));
+    let all = request(&d, 0, "GET", "/v1/status", "");
+    assert!(
+        all.contains("alices-secret-name") && all.contains(r#""user":"2001""#),
+        "{all}"
+    );
     assert!(request(&d, 0, "POST", "/v1/admin/backup", &copy).starts_with("HTTP/1.1 204"));
     assert!(request(&d, 0, "DELETE", "/v1/jobs/1", "").starts_with("HTTP/1.1 204"));
     d.job_state(1, "failed");

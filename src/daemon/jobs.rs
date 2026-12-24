@@ -160,6 +160,16 @@ impl Job {
 }
 
 impl Inner {
+    /// Nothing is held, waits or changes, except servers that are up and full.
+    pub(super) fn idle(&self) -> bool {
+        self.jobs.values().all(|j| j.rec.state.ended())
+            && self.reaping.is_empty()
+            && self
+                .servers
+                .iter()
+                .all(|s| s.active && !s.busy && s.drain_since.is_none() && s.shrunk.is_none())
+    }
+
     /// Take one submit out of the user's bucket, if there is one.
     pub(super) fn may_submit(&mut self, uid: u32) -> bool {
         let at = Instant::now();

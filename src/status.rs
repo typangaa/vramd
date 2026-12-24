@@ -22,6 +22,8 @@ pub struct Status {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
+    /// Empty for a job of someone else.
+    pub user: String,
     pub name: String,
     /// "run", "submit" or "hold".
     pub kind: String,
@@ -53,7 +55,6 @@ pub struct Past {
     #[serde(flatten)]
     pub job: Job,
     pub uid: u32,
-    pub user: String,
     /// Unix seconds.
     pub created: u64,
     pub started: Option<u64>,

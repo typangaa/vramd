@@ -449,6 +449,7 @@ mod tests {
             cpus_reserved: 2,
             jobs: vec![Job {
                 id: 1,
+                user: "u".into(),
                 name: "j".into(),
                 kind: "run".into(),
                 class: "default".into(),

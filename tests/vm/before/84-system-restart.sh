@@ -49,6 +49,15 @@ running 3 || fail "a job was given up: $(sys carol status)"
 systemctl start vramd-helper
 swait "$waiting" done
 if degraded; then fail "still degraded"; fi
+
+# Cancelled while the helper is away for a moment: it still gets its SIGTERM.
+polite=$(ssubmit bob --no-gpu -- sleep 716)
+swait "$polite" running
+systemctl stop vramd-helper
+sys bob cancel "$polite"
+systemctl start vramd-helper
+swait "$polite" cancelled
+eq "ended by SIGTERM" "$(sjob "$polite" detail)" "cancelled, exit 143"
 rm /tmp/run-flag
 
 eq "same process" "$(pgrep -fx 'sleep 715')" "$pid"

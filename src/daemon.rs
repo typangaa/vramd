@@ -38,6 +38,8 @@ use servers::{marker, shrunk_marker, Server};
 pub use system::CHUNK;
 
 const TICK: Duration = Duration::from_millis(500);
+/// With nothing to decide: asking the driver twice a second costs a tenth of a core.
+const IDLE_TICK: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(30);
 const WATCH: Duration = Duration::from_secs(2);
 /// Longest a resize and its check may take.
@@ -351,8 +353,9 @@ impl Daemon {
             notify("WATCHDOG=1");
             self.sync_devices().await;
             notify("WATCHDOG=1");
+            let pause = if self.lock().idle() { IDLE_TICK } else { TICK };
             tokio::select! {
-                () = tokio::time::sleep(TICK) => {}
+                () = tokio::time::sleep(pause) => {}
                 () = self.kick.notified() => {}
             }
         }

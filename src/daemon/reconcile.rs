@@ -90,7 +90,16 @@ impl Daemon {
 
     pub(super) fn stop_unit(&self, job: &Job, force: bool) {
         let (runner, unit) = (self.runner.clone(), job.unit());
-        tokio::spawn(async move { runner.stop(&unit, force).await });
+        tokio::spawn(async move {
+            // A helper that restarts is soon back, and a lost SIGTERM would
+            // cost the job its grace time.
+            for _ in 0..20 {
+                match runner.stop(&unit, force).await {
+                    Err(e) if unreachable(&e) => tokio::time::sleep(TICK / 2).await,
+                    _ => break,
+                }
+            }
+        });
     }
 
     /// Tell a running job to leave, however it is run.
