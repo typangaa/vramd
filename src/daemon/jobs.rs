@@ -123,6 +123,7 @@ impl Job {
         self.rec.state = State::Queued;
         self.rec.gpus.clear();
         self.rec.started = None;
+        self.stop_since = None;
         self.rec.detail = why.into();
     }
 

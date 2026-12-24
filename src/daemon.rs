@@ -938,6 +938,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requeued_job_forgets_the_grace_of_its_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        let id = daemon.submit(&who, ask, None).unwrap();
+        daemon.grant(&mut daemon.lock(), id, Vec::new());
+        daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let job = &daemon.lock().jobs[&id];
+        assert_eq!((job.rec.state, job.stop_since), (State::Queued, None));
+    }
+
+    #[tokio::test]
     async fn an_absurd_time_limit_is_refused_not_a_database_fault() {
         let dir = tempfile::tempdir().unwrap();
         let (daemon, who, mut ask) = idle(dir.path());

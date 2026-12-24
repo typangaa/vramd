@@ -74,7 +74,6 @@ pub(super) fn restore(
                 false => "queued again after a reboot",
             });
             job.spawned = false;
-            job.stop_since = None;
         }
         (id, job)
     });
