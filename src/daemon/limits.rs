@@ -109,6 +109,12 @@ impl Daemon {
         let uuid = found.map(|g| g.uuid.clone());
         let uuid = uuid.or_else(|| inner.drained.contains(gpu).then(|| gpu.to_string()));
         let uuid = uuid.with_context(|| format!("no card {gpu}"))?;
+        let what = if reason.is_some() {
+            "drained"
+        } else {
+            "undrained"
+        };
+        eprintln!("vramd: {uuid} {what} by uid {}", who.uid);
         match reason {
             Some(reason) => {
                 let since = now();

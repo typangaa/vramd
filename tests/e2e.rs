@@ -144,9 +144,13 @@ fn command(dir: &Path) -> Command {
 }
 
 fn spawn(dir: &Path) -> Child {
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("daemon.log"));
     command(dir)
         .arg("daemon")
-        .stderr(Stdio::null())
+        .stderr(log.unwrap())
         .spawn()
         .unwrap()
 }
@@ -173,6 +177,18 @@ fn submitted_job_runs_with_its_card_and_logs() {
     let failing = d.submit(&["--no-gpu"], "exit 3");
     let s = d.job_state(failing, "failed");
     assert_eq!(job(&s, failing)["detail"], "exit 3");
+}
+
+#[test]
+fn the_daemon_logs_what_became_of_a_job_but_not_what_it_was() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--name", "hush-name"], ": hush-arg; exit 3");
+    d.job_state(id, "failed");
+    let log = std::fs::read_to_string(d.path("daemon.log")).unwrap();
+    for state in ["queued,", "running,", "failed, cards [] exit 3"] {
+        assert!(log.contains(state), "{state}: {log}");
+    }
+    assert!(!log.contains("hush"), "{log}");
 }
 
 #[test]

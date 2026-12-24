@@ -65,7 +65,7 @@ async fn gate_with(
 ) -> (String, Arc<Handle>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let handle = Handle::new(state);
+    let handle = Handle::new("t", state);
     let h = handle.clone();
     tokio::spawn(vramd::gate::serve(
         listener,

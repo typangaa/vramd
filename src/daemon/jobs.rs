@@ -152,6 +152,16 @@ impl Job {
         kind.unit(self.rec.id)
     }
 
+    /// Its state for the journal: no name, command or environment. The detail may
+    /// quote a user's path, so it is escaped.
+    pub fn report(&self) {
+        let r = &self.rec;
+        let (id, user, cards) = (r.id, &r.user, &r.gpus);
+        let state = format!("{:?}", r.state).to_lowercase();
+        let why = r.detail.escape_debug();
+        eprintln!("vramd: job {id} of {user}: {state}, cards {cards:?} {why}");
+    }
+
     pub fn send(&self, e: Event) {
         if let Some(tx) = &self.events {
             let _ = tx.send(e);
@@ -225,6 +235,7 @@ impl Inner {
                 self.store.transition(id, &change)?;
             }
             job.saved = new;
+            job.report();
         }
         Ok(())
     }
@@ -384,6 +395,7 @@ impl Daemon {
             let id = rec.id;
             let job = Job::new(rec, events.clone());
             job.send(Event::Queued { id });
+            job.report();
             inner.jobs.insert(id, job);
         }
         inner.deps_dirty = true;

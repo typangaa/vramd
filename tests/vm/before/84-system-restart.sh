@@ -52,12 +52,23 @@ if degraded; then fail "still degraded"; fi
 
 # Cancelled while the helper is away for a moment: it still gets its SIGTERM.
 polite=$(ssubmit bob --no-gpu -- sleep 716)
-swait "$polite" running
+wait_for "it to start" pgrep -fx 'sleep 716'
+sleep 1
 systemctl stop vramd-helper
 sys bob cancel "$polite"
 systemctl start vramd-helper
 swait "$polite" cancelled
 eq "ended by SIGTERM" "$(sjob "$polite" detail)" "cancelled, exit 143"
+
+# A helper that is restarted while it starts a job does not fail the job.
+ids=
+for i in $(seq 0 9); do
+    ids="$ids $(ssubmit bob --no-gpu -- true)"
+    sleep "0.0$i"
+    systemctl reset-failed vramd-helper 2>/dev/null || true
+    systemctl restart vramd-helper
+done
+for id in $ids; do swait "$id" done; done
 rm /tmp/run-flag
 
 eq "same process" "$(pgrep -fx 'sleep 715')" "$pid"

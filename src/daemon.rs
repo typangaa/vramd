@@ -76,6 +76,8 @@ struct Inner {
     /// There has been a probe that read every card.
     cards_known: bool,
     error: Option<String>,
+    /// The error last written to the journal.
+    reported: Option<String>,
     /// Units being reaped.
     reaping: BTreeSet<u64>,
     limits: BTreeMap<u32, policy::Limits>,
@@ -186,7 +188,7 @@ impl Daemon {
                 Server {
                     cfg: cfg.clone(),
                     settled: false,
-                    handle: Handle::new(if up { Svc::Starting } else { Svc::Stopped }),
+                    handle: Handle::new(&cfg.name, if up { Svc::Starting } else { Svc::Stopped }),
                     active: up,
                     busy: up,
                     drain_since: None,
@@ -225,6 +227,7 @@ impl Daemon {
             cards: BTreeMap::new(),
             cards_known: false,
             error: None,
+            reported: None,
             reaping: BTreeSet::new(),
             limits,
             charged: BTreeMap::new(),
@@ -414,6 +417,13 @@ impl Daemon {
             Default::default()
         });
         let i = &mut *inner;
+        if i.reported != i.error {
+            eprintln!(
+                "vramd: {}",
+                i.error.as_deref().unwrap_or("the error is over")
+            );
+            i.reported = i.error.clone();
+        }
         for g in &i.snapshot.gpus {
             let total = i.cards.entry(g.index).or_insert(0);
             *total = g.total_mib.max(*total);
@@ -797,6 +807,7 @@ impl Daemon {
         job.rec.gpus = gpus.clone();
         job.rec.limits = limits;
         job.rec.gpu_uuids = uuids;
+        job.report();
         if submit {
             tokio::spawn(self.clone().spawn_job(id));
         } else if self.system {

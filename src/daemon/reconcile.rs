@@ -96,7 +96,9 @@ impl Daemon {
             for _ in 0..20 {
                 match runner.stop(&unit, force).await {
                     Err(e) if unreachable(&e) => tokio::time::sleep(TICK / 2).await,
-                    _ => break,
+                    // SIGKILL is sent again and again; say it once.
+                    Err(e) if !force => return eprintln!("vramd: cannot stop {unit}: {e:#}"),
+                    _ => return,
                 }
             }
         });
