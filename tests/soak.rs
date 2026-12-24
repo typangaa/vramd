@@ -1015,8 +1015,9 @@ impl Episode {
         );
         let path = if self.rng.chance(40) { "slow" } else { "x" };
         let impatient = self.rng.chance(10);
+        // Read here: by the time the thread runs, a kill may have begun.
+        let generation = shared.generation.load(SeqCst);
         self.requests.push(std::thread::spawn(move || {
-            let generation = shared.generation.load(SeqCst);
             let start = Instant::now();
             let mut out = String::new();
             let sent = TcpStream::connect(&addr).and_then(|mut s| {
