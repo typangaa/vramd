@@ -19,9 +19,9 @@ use crate::policy::{After, Outcome};
 use crate::proto::Ask;
 use crate::runner::Limits;
 
-/// One entry per schema version; only ever append.
-const MIGRATIONS: &[&str] = &[
-    "
+/// The only schema this build reads. Unreleased builds used 1 to 5.
+const VERSION: usize = 6;
+const SCHEMA: &str = "
 CREATE TABLE spec(id INTEGER PRIMARY KEY, cmd TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL);
 CREATE TABLE job(
   id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
@@ -34,7 +34,10 @@ CREATE TABLE job(
   exit INTEGER, signal INTEGER, gpu_uuids TEXT NOT NULL DEFAULT '[]',
   cost_rate REAL NOT NULL DEFAULT 0,
   -- The attached client, and the order in which jobs ended.
-  client TEXT, end_seq INTEGER);
+  client TEXT, end_seq INTEGER,
+  -- CLOCK_MONOTONIC (no suspend, no clock steps) of the start in this boot;
+  -- `stopping` is monotonic too.
+  started_mono INTEGER);
 CREATE INDEX job_end_seq ON job(end_seq);
 -- Rewritten to see whether writes work.
 CREATE TABLE probe(n INTEGER NOT NULL);
@@ -43,35 +46,25 @@ CREATE INDEX job_state ON job(state);
 CREATE INDEX job_uid ON job(uid, id);
 CREATE INDEX job_ended ON job(ended);
 CREATE INDEX job_spec ON job(spec_id);
+CREATE INDEX job_array ON job(array_id);
 -- One row per start, so a requeued job keeps what it already used.
 CREATE TABLE run(
   job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
   started INTEGER NOT NULL, ended INTEGER,
-  cards INTEGER NOT NULL, cpus INTEGER NOT NULL, cost_rate REAL NOT NULL);
+  cards INTEGER NOT NULL, cpus INTEGER NOT NULL, cost_rate REAL NOT NULL,
+  -- How long it really ran.
+  secs INTEGER);
 CREATE INDEX run_job ON run(job_id);
 CREATE INDEX run_ended ON run(ended);
-CREATE TABLE dep(
-  job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
-  on_id INTEGER NOT NULL, kind TEXT NOT NULL);
-CREATE INDEX dep_job ON dep(job_id);
-CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
-  since INTEGER NOT NULL);
-",
-    "CREATE INDEX job_array ON job(array_id);",
-    "CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL);",
-    // CLOCK_MONOTONIC seconds (no suspend, no clock steps) of the start in this
-    // boot, and how long each run really ran. `job.stopping` is monotonic too.
-    "ALTER TABLE job ADD started_mono INTEGER; ALTER TABLE run ADD secs INTEGER;",
-    // Dependencies once per submission, naming a job or a whole array: rows per
-    // pair of tasks grew with the square of the array size.
-    "
+-- Dependencies once per submission, naming a job or a whole array: rows per
+-- pair of tasks would grow with the square of the array size.
 CREATE TABLE need(spec_id INTEGER NOT NULL REFERENCES spec(id) ON DELETE CASCADE,
   on_id INTEGER NOT NULL, kind TEXT NOT NULL);
-INSERT INTO need SELECT DISTINCT spec_id, on_id, dep.kind FROM dep JOIN job ON job.id = job_id;
-DROP TABLE dep;
 CREATE INDEX need_spec ON need(spec_id);
-",
-];
+CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL);
+CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
+  since INTEGER NOT NULL);
+";
 
 const DAY: u64 = 86_400;
 /// Rows removed by one `prune` call.
@@ -277,7 +270,7 @@ pub(crate) fn lock(path: &Path) -> Result<File> {
 }
 
 impl Store {
-    /// Open or create the database, check it and migrate it. A damaged, newer
+    /// Open or create the database and check it. A damaged, other-version
     /// or foreign file is an error; it is never replaced. Fsyncs; also reads
     /// the whole database, so call it once at start.
     pub fn open(path: &Path) -> Result<Self> {
@@ -775,24 +768,24 @@ fn create(path: &Path) -> Result<()> {
     }
     let tmp = suffixed(path, ".new");
     let file = private_new(&tmp)?;
-    let mut conn = Connection::open(&tmp)?;
-    migrate(&mut conn, 0)?;
+    let conn = Connection::open(&tmp)?;
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"
+    ))?;
     conn.close().map_err(|(_, e)| e)?;
     publish(&file, &tmp, path)
 }
 
 fn check(path: &Path) -> Result<Connection> {
-    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    // Look before writing anything: a newer database must stay untouched.
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // Look before writing anything: another version's database must stay untouched.
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > MIGRATIONS.len() {
-        bail!(
-            "schema version {version} is newer than this vramd understands ({})",
-            MIGRATIONS.len()
-        );
-    }
     if version == 0 {
         bail!("damaged or not a vramd database");
+    }
+    if version != VERSION {
+        let age = if version > VERSION { "newer" } else { "older" };
+        bail!("schema version {version} is {age} than this vramd understands ({VERSION})");
     }
     let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if health != "ok" {
@@ -802,18 +795,7 @@ fn check(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
     )?;
-    migrate(&mut conn, version)?;
     Ok(conn)
-}
-
-fn migrate(conn: &mut Connection, from: usize) -> Result<()> {
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(from) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", i + 1)?;
-        tx.commit()?;
-    }
-    Ok(())
 }
 
 /// Drop the environment (it may hold secrets) once no task needs it.
@@ -1062,22 +1044,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_database_is_migrated() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vramd.db");
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(MIGRATIONS[0]).unwrap();
-        conn.pragma_update(None, "user_version", 1).unwrap();
-        drop(conn);
-        drop(Store::open(&path).unwrap());
-        let conn = Connection::open(&path).unwrap();
-        let v: usize = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(v, MIGRATIONS.len());
-    }
-
-    #[test]
     fn arrays_dependencies_and_paging() {
         let (_dir, mut s) = fresh();
         let mut array = new_job("arr");
@@ -1230,6 +1196,14 @@ mod tests {
         let newer = std::fs::read(&path).unwrap();
         assert!(refused(&path).contains("newer"));
         assert_eq!(std::fs::read(&path).unwrap(), newer);
+
+        std::fs::write(&path, &good).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1").unwrap();
+        drop(conn);
+        let older = std::fs::read(&path).unwrap();
+        assert!(refused(&path).contains("older"));
+        assert_eq!(std::fs::read(&path).unwrap(), older);
 
         let mut torn = good.clone();
         torn[4096..8192].fill(0xAB);

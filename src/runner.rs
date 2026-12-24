@@ -16,6 +16,7 @@ use crate::config::{Control, Service};
 use crate::helper::{self, Grant, Reply, Request, UnitKind};
 use crate::job_exec::Spec;
 use crate::model::Class;
+use crate::store;
 
 /// Runs the command and records its exit status where a restarted daemon finds it.
 const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
@@ -79,20 +80,14 @@ pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
     out
 }
 
+/// A granted job, with what only the daemon can tell about it.
 pub struct JobSpec<'a> {
-    pub id: u64,
-    pub uid: u32,
-    pub gid: u32,
-    /// Cards by UUID.
-    pub gpus: &'a [String],
+    pub job: &'a store::Job,
     pub unit: &'a str,
-    pub cmd: &'a [String],
-    pub cwd: &'a str,
+    /// The job's environment and what it was granted.
     pub env: &'a [(String, String)],
     pub log: &'a Path,
     pub exit_file: &'a Path,
-    pub limits: &'a Limits,
-    pub class: Class,
     pub grace: Duration,
 }
 
@@ -125,20 +120,22 @@ async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
 
 impl Runner {
     pub async fn spawn(&self, job: &JobSpec<'_>) -> Result<()> {
+        let rec = job.job;
+        let (asked, limits) = (&rec.ask, &rec.limits);
         if let Runner::Helper(socket) = self {
             let start = Request::Start {
-                id: job.id,
-                uid: job.uid,
-                gid: job.gid,
+                id: rec.id,
+                uid: rec.uid,
+                gid: rec.gid,
                 grant: Grant {
-                    class: job.class,
-                    gpus: job.gpus.to_vec(),
-                    limits: job.limits.clone(),
+                    class: asked.class,
+                    gpus: rec.gpu_uuids.clone(),
+                    limits: limits.clone(),
                 },
                 grace_s: job.grace.as_secs().clamp(1, 3600),
                 spec: Spec {
-                    argv: job.cmd.to_vec(),
-                    cwd: job.cwd.to_string(),
+                    argv: asked.cmd.clone(),
+                    cwd: asked.cwd.clone(),
                     env: job.env.to_vec(),
                 },
             };
@@ -152,25 +149,25 @@ impl Runner {
             "vramd".into(),
             job.exit_file.display().to_string(),
         ];
-        argv.extend(pinned(job.limits, job.cmd));
+        argv.extend(pinned(limits, &asked.cmd));
         match self {
             Runner::Systemd => {
                 let log = job.log.display();
                 let mut c = Command::new("systemd-run");
                 c.args(["--user", "--quiet", "--collect"])
                     .arg(format!("--unit={}", job.unit))
-                    .arg(format!("--working-directory={}", job.cwd))
+                    .arg(format!("--working-directory={}", asked.cwd))
                     .args(["-p", &format!("StandardOutput=append:{log}")])
                     .args(["-p", &format!("StandardError=append:{log}")])
                     .args(["-p", &format!("TimeoutStopSec={}", job.grace.as_secs())])
-                    .args(["-p", &format!("OOMScoreAdjust={}", oom_score(job.class))])
-                    .args(properties(job.limits, job.class));
+                    .args(["-p", &format!("OOMScoreAdjust={}", oom_score(asked.class))])
+                    .args(properties(limits, asked.class));
                 for (k, v) in job.env {
                     // Passing only the name keeps values out of the process list.
                     c.arg(format!("--setenv={k}")).env(k, v);
                 }
                 c.arg("--").args(argv.iter().map(|a| a.replace('$', "$$")));
-                run(c).await
+                execute(c, false).await
             }
             Runner::Direct(dir) => {
                 let log = std::fs::OpenOptions::new()
@@ -179,7 +176,7 @@ impl Runner {
                     .open(job.log)?;
                 let mut child = Command::new(&argv[0])
                     .args(&argv[1..])
-                    .current_dir(job.cwd)
+                    .current_dir(&asked.cwd)
                     .envs(job.env.iter().cloned())
                     .stdin(Stdio::null())
                     .stdout(log.try_clone()?)
@@ -303,7 +300,7 @@ impl Runner {
                 let mut c = Command::new("systemctl");
                 let signal = if force { "SIGKILL" } else { "SIGTERM" };
                 c.args(["--user", "kill", "-s", signal, unit]);
-                run(c).await
+                execute(c, false).await
             }
             Runner::Direct(dir) => {
                 if let Some(pid) = pid_of(dir, unit) {
@@ -430,10 +427,6 @@ fn resident_mib(memory_stat: &str) -> u64 {
         .filter_map(|(_, v)| v.parse::<u64>().ok())
         .sum::<u64>()
         >> 20
-}
-
-async fn run(c: Command) -> Result<()> {
-    execute(c, false).await
 }
 
 /// `detached` is for start and stop commands: no pipes, or a server left in the

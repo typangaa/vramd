@@ -47,6 +47,12 @@ impl Server {
         elastic::measure(snap, self.unit()?, *self.cfg.gpus.first()?)
     }
 
+    /// Drain it for job `waiter`; `drain` stops it once its requests are done.
+    pub fn make_room(&mut self, waiter: u64) {
+        (self.drain_since, self.yielded_to) = (Some(Instant::now()), Some(waiter));
+        self.handle.set_state(Svc::Draining);
+    }
+
     /// What it is charged on its card: the measured size once shrunk.
     pub fn size(&self, snap: &Snapshot) -> u64 {
         let full = self.cfg.vram;
@@ -104,9 +110,7 @@ impl Daemon {
             if s.handle.in_flight() > 0 && !expired {
                 continue;
             }
-            s.busy = true;
-            s.handle.set_state(Svc::Stopping);
-            tokio::spawn(self.clone().stop_server(i));
+            self.spawn_stop(i, s);
         }
     }
 
@@ -132,6 +136,18 @@ impl Daemon {
             tokio::time::sleep(TICK).await;
         }
         (false, Some(error))
+    }
+
+    pub(super) fn spawn_start(self: &Arc<Self>, index: usize, s: &mut Server, launch: bool) {
+        (s.active, s.busy) = (true, true);
+        s.handle.set_state(Svc::Starting);
+        tokio::spawn(self.clone().start_server(index, launch));
+    }
+
+    fn spawn_stop(self: &Arc<Self>, index: usize, s: &mut Server) {
+        s.busy = true;
+        s.handle.set_state(Svc::Stopping);
+        tokio::spawn(self.clone().stop_server(index));
     }
 
     fn server_stopped(&self, s: &mut Server) {
@@ -254,8 +270,7 @@ impl Daemon {
                 match waiter {
                     // Stop it instead: it stays drained.
                     Some(w) => {
-                        (s.drain_since, s.yielded_to) = (Some(Instant::now()), Some(w));
-                        s.handle.set_state(Svc::Draining);
+                        s.make_room(w);
                     }
                     None if later => {
                         s.fails += 1;
@@ -263,11 +278,7 @@ impl Daemon {
                         s.handle.resume();
                     }
                     // Back at full size beside a job: stop it, as it would be anyway.
-                    None => {
-                        s.busy = true;
-                        s.handle.set_state(Svc::Stopping);
-                        tokio::spawn(self.clone().stop_server(index));
-                    }
+                    None => self.spawn_stop(index, s),
                 }
             }
         }
@@ -336,11 +347,8 @@ impl Daemon {
                     s.active = true;
                     s.handle.set_state(Svc::Running);
                 } else if alive == Some(true) && s.retry_at.is_none_or(|t| t <= Instant::now()) {
-                    s.active = true;
-                    s.busy = true;
-                    s.handle.set_state(Svc::Starting);
                     // Already up: nothing to launch, and it may still be shrunk.
-                    tokio::spawn(self.clone().start_server(i, false));
+                    self.spawn_start(i, s, false);
                 }
                 continue;
             }
@@ -349,11 +357,9 @@ impl Daemon {
                 alive == Some(false) || (s.failed_checks >= UNHEALTHY && s.handle.in_flight() == 0);
             if dead && s.handle.state() == Svc::Running {
                 s.failed_checks = 0;
-                s.busy = true;
                 s.detail = "stopped answering".into();
                 s.retry_at = Some(Instant::now() + WATCH);
-                s.handle.set_state(Svc::Stopping);
-                tokio::spawn(self.clone().stop_server(i));
+                self.spawn_stop(i, s);
             }
         }
     }

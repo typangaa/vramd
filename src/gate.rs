@@ -1,16 +1,15 @@
 //! Reverse proxy in front of a server that may be stopped. See `service::Handle`.
 
 use std::collections::HashMap;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
-use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{Body, Bytes, HttpBody};
+use axum::body::Body;
 use axum::extract::{Request, State as AxumState};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use http_body_util::BodyExt;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpListener;
@@ -242,10 +241,11 @@ async fn forward(gate: &Gate, mut request: Request, guard: Option<(InFlight, Slo
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);
-            let body = Counted {
-                body: Body::new(body),
-                _guard: guard,
-            };
+            // Keeps the request counted until its response has been sent or abandoned.
+            let body = body.map_frame(move |frame| {
+                let _held = &guard;
+                frame
+            });
             Response::from_parts(parts, Body::new(body))
         }
         Err(e) => error(StatusCode::BAD_GATEWAY, &format!("server unreachable: {e}")),
@@ -274,31 +274,5 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
-    }
-}
-
-/// Keeps the request counted until its response has been sent or abandoned.
-struct Counted {
-    body: Body,
-    _guard: Option<(InFlight, Slot)>,
-}
-
-impl HttpBody for Counted {
-    type Data = Bytes;
-    type Error = axum::Error;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, axum::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.body.size_hint()
     }
 }

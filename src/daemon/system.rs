@@ -13,6 +13,14 @@ pub const CHUNK: u32 = 1 << 16;
 const DEVICES_EVERY: Duration = Duration::from_secs(5);
 const REAP_RETRY: Duration = Duration::from_secs(60);
 
+/// Where the output of submitted job `id` of user `uid` goes.
+pub(super) fn log_file(system: bool, dir: &Path, id: u64, uid: u32) -> PathBuf {
+    match system {
+        true => Path::new(LOG_DIR).join(format!("{id}.{uid}.log")),
+        false => dir.join(format!("jobs/{id}.log")),
+    }
+}
+
 /// Whether process `pid` has been moved into `unit`.
 pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
     probe::cgroup_of(pid as u32) == format!("/vramd.slice/{unit}")
@@ -90,10 +98,7 @@ impl Daemon {
     }
 
     pub(super) fn log_path(&self, id: u64, uid: u32) -> PathBuf {
-        match self.system {
-            true => Path::new(LOG_DIR).join(format!("{id}.{uid}.log")),
-            false => self.dir.join(format!("jobs/{id}.log")),
-        }
+        log_file(self.system, &self.dir, id, uid)
     }
 
     pub(super) fn log_bytes(&self, job: &Job, usage: Option<&Usage>) -> u64 {

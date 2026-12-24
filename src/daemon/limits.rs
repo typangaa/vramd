@@ -80,10 +80,7 @@ impl Daemon {
                     job.rec.eligible = Some(at);
                 }
                 Ok(policy::Dependency::Waiting(why)) => job.rec.detail.clone_from(why),
-                Ok(policy::Dependency::Never(why)) => {
-                    job.rec.state = State::Failed;
-                    job.rec.detail = format!("never runs: {why}");
-                }
+                Ok(policy::Dependency::Never(why)) => job.fail(format!("never runs: {why}")),
                 _ => inner.deps_dirty = true,
             }
         }
