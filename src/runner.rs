@@ -19,7 +19,7 @@ use crate::model::Class;
 use crate::store;
 
 /// Runs the command and records its exit status where a restarted daemon finds it.
-const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
+const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; command -p rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {

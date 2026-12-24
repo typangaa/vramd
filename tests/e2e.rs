@@ -2503,3 +2503,17 @@ fn a_server_stays_down_between_array_tasks_and_chained_jobs() {
     let steps = std::fs::read_to_string(d.path("control.log")).unwrap();
     assert_eq!(steps, "down\nup\n");
 }
+
+#[test]
+fn a_job_without_rm_in_its_path_is_not_run_twice() {
+    let mut d = Daemon::start(PLAIN);
+    let mut c = d.command();
+    c.env("PATH", "/nonexistent")
+        .args(["submit", "--no-gpu", "--ram", "100M", "--cpus", "1", "--"])
+        .args(["/bin/sh", "-c", "echo x >> runs; exec /bin/sleep 6"]);
+    assert!(c.output().unwrap().status.success());
+    d.until("began", |_| d.path("runs").exists());
+    d.restart("-KILL");
+    pause(2500);
+    assert_eq!(std::fs::read_to_string(d.path("runs")).unwrap(), "x\n");
+}
