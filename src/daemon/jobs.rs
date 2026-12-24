@@ -181,7 +181,10 @@ impl Inner {
         self.fault = result.err().map(|e| format!("{e:#}"));
         let before = self.jobs.len();
         self.jobs.retain(|_, j| !j.saved.0.ended());
-        self.deps_dirty |= self.jobs.len() != before;
+        if self.jobs.len() != before {
+            // What was refused may fit now: a server must not come back before asking.
+            (self.deps_dirty, self.refused) = (true, Default::default());
+        }
         self.fault.is_none()
     }
 

@@ -2490,3 +2490,16 @@ fn an_attached_job_ends_at_its_time_limit() {
         client.wait().unwrap();
     }
 }
+
+#[test]
+fn a_server_stays_down_between_array_tasks_and_chained_jobs() {
+    let (d, _) = resident(|c| c);
+    let card = ["--gpu", "0", "--vram", "8G"];
+    let a = d.submit(&[&card[..], &["--array", "0-1%1"]].concat(), "sleep 2");
+    let after = format!("ok:{}", a + 1);
+    let c = d.submit(&[&card[..], &["--after", &after]].concat(), "sleep 1");
+    d.job_state(c, "done");
+    d.until("llm back", |s| s["services"][0]["state"] == "running");
+    let steps = std::fs::read_to_string(d.path("control.log")).unwrap();
+    assert_eq!(steps, "down\nup\n");
+}
