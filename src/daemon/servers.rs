@@ -315,11 +315,12 @@ impl Daemon {
     pub(super) async fn watch(self: Arc<Self>) {
         loop {
             tokio::time::sleep(WATCH).await;
-            self.check_servers().await;
+            self.check_servers(false).await;
         }
     }
 
-    pub(super) async fn check_servers(self: &Arc<Self>) {
+    /// `feed` is for the main loop, which alone feeds the watchdog.
+    pub(super) async fn check_servers(self: &Arc<Self>, feed: bool) {
         let seen: Vec<(usize, Service, Option<String>)> = {
             let inner = self.lock();
             let quiet = inner.servers.iter().enumerate().filter(|(_, s)| !s.busy);
@@ -328,6 +329,9 @@ impl Daemon {
                 .collect()
         };
         for (i, cfg, unit) in seen {
+            if feed {
+                notify("WATCHDOG=1");
+            }
             let ok = healthy(&cfg.backend, &cfg.health_path).await;
             let alive = match &unit {
                 Some(u) => {

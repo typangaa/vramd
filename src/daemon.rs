@@ -342,7 +342,7 @@ impl Daemon {
             tokio::spawn(self.clone().start_server(i, false));
         }
         // Know what is already up before handing out anything.
-        self.check_servers().await;
+        self.check_servers(true).await;
         tokio::spawn(self.clone().watch());
         loop {
             // The watchdog is fed only from here, after each step that ended:

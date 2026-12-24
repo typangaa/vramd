@@ -2551,3 +2551,29 @@ fn a_stopped_server_started_by_hand_is_noticed() {
     up.store(true, SeqCst);
     is("running");
 }
+
+#[test]
+fn the_first_look_at_many_servers_feeds_the_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    // Accepts connections and never answers.
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mute = mute.local_addr().map(|a| (mute, a.to_string())).unwrap();
+    let config: String = (0..4)
+        .map(|i| {
+            with_server(&mute.1, &free_port())
+                .replace(PLAIN, "")
+                .replace("llm", &format!("s{i}"))
+        })
+        .collect();
+    let _d = Daemon::start_in(dir, &format!("{PLAIN}{config}"), &[]);
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let start = Instant::now();
+    let mut fed = 0;
+    while fed < 3 && start.elapsed() < Duration::from_secs(7) {
+        fed += u32::from(said(&socket).as_deref() == Some("WATCHDOG=1"));
+    }
+    assert_eq!(fed, 3, "not fed between servers");
+}
