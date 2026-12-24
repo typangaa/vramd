@@ -123,29 +123,21 @@ async fn reattach(socket: &Path, id: u64, waiting: bool) -> Result<Events> {
     }
 }
 
-/// `None` when the daemon has gone. `job` is filled in once known.
-async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Grant>> {
-    while let Some(event) = events.next().await {
-        match event {
-            Event::Queued { id } => {
-                *job = id;
-                eprintln!("vramd: job {id} queued");
-            }
-            Event::Waiting { reason } => eprintln!("vramd: {reason}"),
-            Event::Granted(grant) => return Ok(Some(grant)),
-            Event::Revoke { .. } => bail!("cancelled"),
-            Event::Ping => {}
-        }
-    }
-    Ok(None)
-}
-
 /// The job's id and grant, riding out a restart of the daemon.
 async fn granted(socket: &Path, events: &mut Events) -> Result<(u64, Grant)> {
     let mut job = 0;
     loop {
-        if let Some(grant) = wait_for_grant(events, &mut job).await? {
-            return Ok((job, grant));
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Queued { id } => {
+                    job = id;
+                    eprintln!("vramd: job {id} queued");
+                }
+                Event::Waiting { reason } => eprintln!("vramd: {reason}"),
+                Event::Granted(grant) => return Ok((job, grant)),
+                Event::Revoke { .. } => bail!("cancelled"),
+                Event::Ping => {}
+            }
         }
         if job == 0 {
             bail!("lost the daemon while waiting");
