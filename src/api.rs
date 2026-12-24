@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -18,7 +18,7 @@ use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
@@ -41,7 +41,7 @@ struct Client {
     pid: Option<i32>,
     groups: Vec<u32>,
     /// Given back when the connection is over.
-    _slot: Arc<Slot>,
+    _slot: Arc<OwnedSemaphorePermit>,
 }
 
 impl Connected<IncomingStream<'_, Capped>> for Client {
@@ -50,28 +50,12 @@ impl Connected<IncomingStream<'_, Capped>> for Client {
     }
 }
 
-type Open = Arc<Mutex<HashMap<u32, usize>>>;
-
-#[derive(Debug)]
-struct Slot(Open, u32);
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut open = self.0.lock().expect("connection counts");
-        if let Some(n) = open.get_mut(&self.1) {
-            *n -= 1;
-            if *n == 0 {
-                open.remove(&self.1);
-            }
-        }
-    }
-}
-
 /// The control socket, dropping what one user opens beyond `max`.
 struct Capped {
     socket: UnixListener,
     max: usize,
-    open: Open,
+    /// One semaphore of `max` slots for each user seen.
+    open: HashMap<u32, Arc<Semaphore>>,
 }
 
 impl axum::serve::Listener for Capped {
@@ -93,20 +77,17 @@ impl axum::serve::Listener for Capped {
                 continue;
             };
             let uid = cred.uid();
-            {
-                let mut open = self.open.lock().expect("connection counts");
-                let n = open.entry(uid).or_insert(0);
-                if *n >= self.max {
-                    continue;
-                }
-                *n += 1;
-            }
+            let slots = self.open.entry(uid);
+            let slots = slots.or_insert_with(|| Arc::new(Semaphore::new(self.max)));
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
             let client = Client {
                 uid,
                 gid: cred.gid(),
                 pid: cred.pid(),
                 groups: peer_groups(&stream),
-                _slot: Arc::new(Slot(self.open.clone(), uid)),
+                _slot: Arc::new(slot),
             };
             return (stream, client);
         }
@@ -505,9 +486,9 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         max: if daemon.system() {
             PER_USER
         } else {
-            usize::MAX
+            Semaphore::MAX_PERMITS
         },
-        open: Open::default(),
+        open: HashMap::new(),
     };
     tokio::spawn(async move { axum::serve(unix, app).await });
     eprintln!("vramd: control socket {}", socket.display());
