@@ -164,4 +164,11 @@ wait_for "job" unit_is 515 exited
 eq "new log" "$(job_log 515)" later
 eq "kept link" "$(cat /home/alice/kept)" mine
 drop 515
+# A mark outlives a helper that crashes; a spec left over does not.
+touch /run/vramd-helper/spec/520.taint /run/vramd-helper/spec/521
+systemctl kill -s SIGKILL vramd-helper
+wait_for "the leftover spec to go" test ! -e /run/vramd-helper/spec/521
+[ -e /run/vramd-helper/spec/520.taint ] || fail "the mark was lost"
+rm /run/vramd-helper/spec/520.taint
+wait_for "helper socket" helper '{"verb":"show"}'
 eq "helper still up" "$(systemctl is-active vramd-helper)" active

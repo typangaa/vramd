@@ -235,6 +235,12 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e).context("spec directory"),
         _ => {}
     }
+    // Specs left by a helper that died hold secrets and block their id. Marks stay.
+    for left in std::fs::read_dir(set.run_dir.join("spec"))?.flatten() {
+        if left.path().extension().is_none() {
+            let _ = std::fs::remove_file(left.path());
+        }
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).with_context(|| socket.display().to_string())?;
     // The group is ours (vramd, from the unit); the directory keeps others out.
