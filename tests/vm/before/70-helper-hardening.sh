@@ -166,7 +166,7 @@ eq "kept link" "$(cat /home/alice/kept)" mine
 drop 515
 # A mark outlives a helper that crashes; a spec left over does not.
 touch /run/vramd-helper/spec/520.taint /run/vramd-helper/spec/521
-systemctl kill -s SIGKILL vramd-helper
+systemctl kill --kill-whom=main -s SIGKILL vramd-helper
 wait_for "the leftover spec to go" test ! -e /run/vramd-helper/spec/521
 [ -e /run/vramd-helper/spec/520.taint ] || fail "the mark was lost"
 rm /run/vramd-helper/spec/520.taint
