@@ -42,6 +42,15 @@ job_state() { wait_for "job $1 to be $2" is_state "$1" "$2"; }
 # submit FLAGS... -- CMD...: prints the job id.
 submit() { as alice vramd submit --cpus 1 --ram 200M "$@"; }
 
+# Restart the helper with its unit files as they are now. Reset first: systemd
+# refuses a sixth start within 10 s ("Job ... failed"), and tests restart often.
+helper_restart() {
+    systemctl daemon-reload
+    systemctl reset-failed vramd-helper 2>/dev/null || true
+    systemctl restart vramd-helper
+    wait_for "helper socket" helper '{"verb":"show"}'
+}
+
 # System mode. helper JSON: one request, as the vramd user; prints the raw reply.
 helper() { printf '%s' "$1" | runuser -u vramd -- python3 /usr/local/lib/helper-client.py; }
 ok() { local r; r=$(helper "$1"); [[ $r == '{"ok":true'* ]] || fail "helper $1: $r"; }

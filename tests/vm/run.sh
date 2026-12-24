@@ -109,6 +109,9 @@ phase() {
         else
             echo "FAIL $name"
             failed=$((failed + 1))
+            echo "vm: vramd units after $name:" >&2
+            vm "journalctl --no-pager -o short-precise -n 30 -u 'vramd*'
+                systemctl show --no-pager -p Id,ActiveState,SubState,Result,NRestarts,ExecMainStatus 'vramd*'" >&2 || true
         fi
     done
 }

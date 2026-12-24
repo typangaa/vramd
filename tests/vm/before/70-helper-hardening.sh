@@ -114,19 +114,17 @@ drop 508
 conf=/etc/systemd/system/vramd-helper.service.d/test.conf
 cp "$conf" /root/test.conf.saved
 sed -i '/^ExecStart=\/usr/ s/$/ --refuse-group grp-a/' "$conf"
-systemctl daemon-reload && systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 refused "$(start_job 509 "$alice" / '[]' '["true"]')"
 ok "$(start_job 510 "$bob" / '[]' '["true"]')"
 wait_for job unit_is 510 exited
 ok "{\"verb\":\"reap\",\"id\":510,\"kind\":\"job\",\"drop_log\":$bob}"
 sed -i 's/--refuse-group grp-a/--refuse-group no-such-group/' "$conf"
 systemctl daemon-reload && systemctl restart vramd-helper
-failed() { journalctl -u vramd-helper | grep -q 'no group no-such-group'; }
+failed() { journalctl -u vramd-helper | grep 'no group no-such-group' >/dev/null; }
 wait_for "helper to refuse to run" failed
 cp /root/test.conf.saved "$conf"
-systemctl daemon-reload && systemctl reset-failed vramd-helper && systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 
 # Jobs can reopen their output by name, as scripts do.
 run() {
