@@ -21,6 +21,8 @@ ExecStart=/usr/bin/vramd helper
 # ExecStart=/usr/bin/vramd helper --enforce-devices --always gdm --always alice
 # Turning it off again leaves the ACLs in place until a reboot.
 Restart=on-failure
+# It finishes the requests under way; do not end their systemd-run first.
+KillMode=mixed
 # Kept over a restart or crash: it marks the scopes the helper must not kill.
 RuntimeDirectory=vramd-helper
 RuntimeDirectoryPreserve=restart

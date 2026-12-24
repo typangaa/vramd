@@ -294,8 +294,8 @@ fn print_status(s: &Status) {
     }
     for j in &s.jobs {
         println!(
-            "{:>4}  {:<8} {:<6} {:<11} cards {:?}  {}  {}",
-            j.id, j.state, j.kind, j.class, j.gpus, j.name, j.detail
+            "{:>4}  {:<8} {:<6} {:<11} {}  cards {:?}  {}  {}",
+            j.id, j.state, j.kind, j.class, j.user, j.gpus, j.name, j.detail
         );
     }
 }
@@ -393,10 +393,10 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             if json {
                 println!("{}", serde_json::to_string_pretty(&jobs)?);
             } else {
-                for Past { job: j, user, .. } in &jobs {
+                for Past { job: j, .. } in &jobs {
                     println!(
-                        "{:>4}  {:<9} {:<6} {:<11} {user}  {}  {}",
-                        j.id, j.state, j.kind, j.class, j.name, j.detail
+                        "{:>4}  {:<9} {:<6} {:<11} {}  {}  {}",
+                        j.id, j.state, j.kind, j.class, j.user, j.name, j.detail
                     );
                 }
             }

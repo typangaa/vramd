@@ -491,7 +491,8 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         open: HashMap::new(),
     };
     tokio::spawn(async move { axum::serve(unix, app).await });
-    eprintln!("vramd: control socket {}", socket.display());
+    let version = env!("CARGO_PKG_VERSION");
+    eprintln!("vramd: {version}, control socket {}", socket.display());
     crate::daemon::notify("READY=1");
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -499,6 +500,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    eprintln!("vramd: stopping; jobs keep running");
     daemon.close();
     let _ = std::fs::remove_file(socket);
     Ok(())

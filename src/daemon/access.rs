@@ -65,6 +65,7 @@ pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
 fn anonymous(job: status::Job) -> status::Job {
     status::Job {
         id: 0,
+        user: String::new(),
         name: String::new(),
         kind: String::new(),
         class: String::new(),
@@ -211,6 +212,7 @@ impl Daemon {
         let path = !self.system && r.ask.kind == Kind::Submit;
         status::Job {
             id: r.id,
+            user: r.user.clone(),
             name: r.ask.name.clone(),
             kind: format!("{:?}", r.ask.kind).to_lowercase(),
             class: format!("{:?}", r.ask.class).to_lowercase(),
@@ -230,11 +232,9 @@ impl Daemon {
         let past = self.records(who, filter)?.into_iter().map(|r| {
             let mut job = self.entry(&r);
             job.state = format!("{:?}", r.state).to_lowercase();
-            let (uid, user) = (r.uid, r.user);
             status::Past {
                 job,
-                uid,
-                user,
+                uid: r.uid,
                 created: r.created,
                 started: r.started,
                 ended: r.ended,

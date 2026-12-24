@@ -3,6 +3,7 @@
 cleanup() {
     set +e
     rm -f /tmp/run-flag
+    umount /var/log/vramd 2>/dev/null
     pkill -f '^/usr/local/bin/vramd (hold|run)'
     systemctl start vramd-helper vramd
     systemctl stop 'vramd-job-*.service' 'vramd-run-*.scope'
@@ -49,6 +50,46 @@ running 3 || fail "a job was given up: $(sys carol status)"
 systemctl start vramd-helper
 swait "$waiting" done
 if degraded; then fail "still degraded"; fi
+
+# Cancelled while the helper is away for a moment: it still gets its SIGTERM.
+polite=$(ssubmit bob --no-gpu -- sleep 716)
+wait_for "it to start" pgrep -fx 'sleep 716'
+sleep 1
+systemctl stop vramd-helper
+sys bob cancel "$polite"
+systemctl start vramd-helper
+swait "$polite" cancelled
+eq "ended by SIGTERM" "$(sjob "$polite" detail)" "cancelled, exit 143"
+
+# A helper that is restarted while it starts a job does not fail the job.
+ids=
+hits=0
+for _ in $(seq 8); do
+    systemctl reset-failed vramd-helper 2>/dev/null || true
+    id=$(ssubmit bob --no-gpu -- true)
+    ids="$ids $id"
+    # The spec is there only while the job is being started.
+    for _ in $(seq 100000); do
+        if [ -e "/run/vramd-helper/spec/$id" ]; then hits=$((hits + 1)); break; fi
+    done
+    systemctl restart vramd-helper
+done
+[ "$hits" -gt 0 ] || fail "never caught a job being started"
+for id in $ids; do swait "$id" done; done
+
+# No room for the log: the job waits, and runs once there is.
+systemctl stop vramd-helper
+mount -t tmpfs -o nr_inodes=1 tmpfs /var/log/vramd
+systemctl reset-failed vramd-helper 2>/dev/null || true
+systemctl start vramd-helper
+crowded=$(ssubmit bob --no-gpu -- echo ran)
+waits() { [ "$(sjob "$crowded" detail)" = "waiting: the disk is full" ]; }
+wait_for "the job to wait for the disk" waits
+systemctl stop vramd-helper
+umount /var/log/vramd
+systemctl start vramd-helper
+swait "$crowded" done
+eq "ran once" "$(sys bob logs "$crowded")" ran
 rm /tmp/run-flag
 
 eq "same process" "$(pgrep -fx 'sleep 715')" "$pid"

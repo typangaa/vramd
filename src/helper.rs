@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 
 use crate::config::{Config, Control};
@@ -167,6 +168,9 @@ pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// It failed because a disk is full.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_full: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Unit>,
     /// `log`: where the chunk starts and how long it is.
@@ -264,11 +268,21 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
     serve(helper, listener).await
 }
 
+/// Requests served at once.
+const SLOTS: usize = 32;
+
 async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(32));
+    let slots = Arc::new(Semaphore::new(SLOTS));
+    let mut term = signal(SignalKind::terminate())?;
     loop {
-        let slot = slots.clone().acquire_owned().await?;
-        let (stream, _) = listener.accept().await?;
+        let next = async {
+            let slot = slots.clone().acquire_owned().await?;
+            anyhow::Ok((slot, listener.accept().await?.0))
+        };
+        let (slot, stream) = tokio::select! {
+            next = next => next?,
+            _ = term.recv() => break,
+        };
         let helper = helper.clone();
         tokio::spawn(async move {
             if let Err(e) = helper.connection(stream).await {
@@ -277,6 +291,11 @@ async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
             drop(slot);
         });
     }
+    // Finish what was asked: a job left half started would count as failed.
+    drop(listener);
+    let rest = slots.acquire_many(SLOTS as u32);
+    let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+    Ok(())
 }
 
 /// Send one request to the helper; the bytes are the chunk of a `log` reply.
@@ -296,6 +315,10 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> 
         bail!("the helper closed the connection");
     }
     let reply: Reply = serde_json::from_str(&head)?;
+    if reply.disk_full {
+        let full = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        return Err(full).with_context(|| format!("helper: {}", reply.error));
+    }
     if !reply.ok {
         bail!("helper: {}", reply.error);
     }
@@ -329,6 +352,7 @@ impl Helper {
             let error = format!("{e:#}");
             let reply = Reply {
                 error,
+                disk_full: runner::disk_full(&e),
                 ..Reply::default()
             };
             (reply, Vec::new())

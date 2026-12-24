@@ -144,9 +144,13 @@ fn command(dir: &Path) -> Command {
 }
 
 fn spawn(dir: &Path) -> Child {
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(dir.join("daemon.log"));
     command(dir)
         .arg("daemon")
-        .stderr(Stdio::null())
+        .stderr(log.unwrap())
         .spawn()
         .unwrap()
 }
@@ -173,6 +177,18 @@ fn submitted_job_runs_with_its_card_and_logs() {
     let failing = d.submit(&["--no-gpu"], "exit 3");
     let s = d.job_state(failing, "failed");
     assert_eq!(job(&s, failing)["detail"], "exit 3");
+}
+
+#[test]
+fn the_daemon_logs_what_became_of_a_job_but_not_what_it_was() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--name", "hush-name"], ": hush-arg; exit 3");
+    d.job_state(id, "failed");
+    let log = std::fs::read_to_string(d.path("daemon.log")).unwrap();
+    for state in ["queued,", "running,", "failed, cards [] exit 3"] {
+        assert!(log.contains(state), "{state}: {log}");
+    }
+    assert!(!log.contains("hush"), "{log}");
 }
 
 #[test]
@@ -514,6 +530,34 @@ fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
     let s = d.status().unwrap();
     assert_eq!(s["gpus"].as_array().unwrap().len(), 1);
     assert!(s["error"].is_string(), "{s}");
+}
+
+#[test]
+fn an_idle_daemon_seldom_asks_the_driver() {
+    let smi = "#!/bin/sh\necho x >>calls\n";
+    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
+    let calls = |seconds| {
+        let count = || {
+            std::fs::read_to_string(d.path("calls"))
+                .unwrap()
+                .lines()
+                .count()
+        };
+        let before = count();
+        std::thread::sleep(Duration::from_secs(seconds));
+        count() - before
+    };
+    std::thread::sleep(Duration::from_secs(1));
+    let idle = calls(6);
+    assert!((2..=4).contains(&idle), "{idle} calls while idle");
+    // A job is not kept waiting, and is watched closely.
+    let start = Instant::now();
+    let id = d.submit(&["--no-gpu"], "sleep 30");
+    d.job_state(id, "running");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    let busy = calls(3);
+    assert!(busy >= 6, "{busy} calls with a job");
+    d.output(&["cancel", &id.to_string()]);
 }
 
 #[test]
@@ -985,6 +1029,23 @@ fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
 }
 
 #[test]
+fn a_job_that_a_full_disk_kept_from_starting_waits_and_runs_once() {
+    let d = Daemon::start(PLAIN);
+    // The disk is full only after the start was recorded.
+    let pid = d.path("state/vramd-job-1.service.pid");
+    std::os::unix::fs::symlink("/dev/full", &pid).unwrap();
+    let id = d.submit(&["--no-gpu"], "echo ran");
+    assert_eq!(id, 1);
+    d.until("waiting", |s| {
+        job(s, id)["detail"] == "waiting: the disk is full"
+    });
+    pause(1000);
+    std::fs::remove_file(&pid).unwrap();
+    d.job_state(id, "done");
+    assert_eq!(d.output(&["logs", "1"]).1, "ran\n");
+}
+
+#[test]
 fn old_jobs_are_pruned_with_their_logs_and_the_database_can_be_backed_up() {
     let mut d = Daemon::start(PLAIN);
     let old = d.submit(&["--no-gpu"], "echo old");
@@ -1135,7 +1196,11 @@ fn every_route_answers_only_for_your_own_jobs() {
     assert!(request(&d, ALICE, "DELETE", "/v1/jobs/2", "").starts_with("HTTP/1.1 204"));
     assert!(request(&d, ALICE, "GET", "/v1/history?limit=100", "").contains("alices-waiting"));
     // And an admin's.
-    assert!(request(&d, 0, "GET", "/v1/status", "").contains("alices-secret-name"));
+    let all = request(&d, 0, "GET", "/v1/status", "");
+    assert!(
+        all.contains("alices-secret-name") && all.contains(r#""user":"2001""#),
+        "{all}"
+    );
     assert!(request(&d, 0, "POST", "/v1/admin/backup", &copy).starts_with("HTTP/1.1 204"));
     assert!(request(&d, 0, "DELETE", "/v1/jobs/1", "").starts_with("HTTP/1.1 204"));
     d.job_state(1, "failed");

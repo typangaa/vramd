@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::config::{self, Control, Service};
@@ -20,6 +21,9 @@ use crate::store;
 
 /// Runs the command and records its exit status where a restarted daemon finds it.
 const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; command -p rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
+
+/// Holds the command back until its pid is recorded; if that fails, it never runs.
+const HELD: &str = r#"read -r _ && exec "$@" </dev/null"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
@@ -107,6 +111,15 @@ pub fn unreachable(e: &anyhow::Error) -> bool {
     io.is_some_and(|e| matches!(e.kind(), ConnectionRefused | NotFound))
 }
 
+/// Whether a file could not be written for lack of space. A job is started only
+/// after its files are written, so it did not run.
+pub fn disk_full(e: &anyhow::Error) -> bool {
+    let codes = [libc::ENOSPC, libc::EDQUOT, libc::EFBIG].map(Some);
+    e.chain()
+        .filter_map(|e| e.downcast_ref::<std::io::Error>())
+        .any(|e| codes.contains(&e.raw_os_error()))
+}
+
 async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
     // Longer than the helper gives systemd, except for what the main loop waits on.
     let limit = match request {
@@ -176,11 +189,12 @@ impl Runner {
                     .create(true)
                     .append(true)
                     .open(job.log)?;
-                let mut child = Command::new(&argv[0])
-                    .args(&argv[1..])
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", HELD, "vramd"])
+                    .args(&argv)
                     .current_dir(&asked.cwd)
                     .envs(job.env.iter().cloned())
-                    .stdin(Stdio::null())
+                    .stdin(Stdio::piped())
                     .stdout(log.try_clone()?)
                     .stderr(log)
                     .process_group(0)
@@ -188,6 +202,8 @@ impl Runner {
                     .context("start job")?;
                 let pid = child.id().context("job already gone")?;
                 std::fs::write(dir.join(format!("{}.pid", job.unit)), pid.to_string())?;
+                let mut go = child.stdin.take().context("no stdin")?;
+                go.write_all(b"\n").await.context("start job")?;
                 tokio::spawn(async move { child.wait().await });
                 Ok(())
             }

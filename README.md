@@ -338,6 +338,13 @@ After a reboot, queued `submit` jobs are still queued. Of the running ones only
 `--requeue` jobs are queued again; queued `run` and `hold` requests are gone
 with their clients.
 
+## What happened
+
+`journalctl -u vramd -u vramd-helper` (single-user: `journalctl --user -u vramd`)
+has a line for each change of a job, LLM server or drain, and for each error. It
+has users, cards and reasons, but no job names, commands or environments.
+`vramd logs ID` has a job's own output.
+
 ## Data, backup and restore
 
 The database `vramd.db` holds jobs, keys (hashed) and drains. Ended jobs and

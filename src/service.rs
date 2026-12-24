@@ -23,6 +23,7 @@ pub enum State {
 
 #[derive(Debug)]
 pub struct Handle {
+    name: String,
     state: watch::Sender<State>,
     in_flight: AtomicUsize,
     waiting: AtomicUsize,
@@ -49,8 +50,9 @@ impl Drop for Waiting<'_> {
 }
 
 impl Handle {
-    pub fn new(state: State) -> Arc<Self> {
+    pub fn new(name: &str, state: State) -> Arc<Self> {
         Arc::new(Self {
+            name: name.into(),
             state: watch::Sender::new(state),
             in_flight: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
@@ -66,12 +68,19 @@ impl Handle {
         if state == State::Running {
             self.touch();
         }
-        self.state.send_replace(state);
+        self.turn(state);
     }
 
     /// Running again after a resize, which is no sign of use.
     pub fn resume(&self) {
-        self.state.send_replace(State::Running);
+        self.turn(State::Running);
+    }
+
+    fn turn(&self, new: State) {
+        if self.state.send_replace(new) != new {
+            let state = format!("{new:?}").to_lowercase();
+            eprintln!("vramd: service {}: {state}", self.name);
+        }
     }
 
     pub fn in_flight(&self) -> usize {
@@ -126,7 +135,7 @@ mod tests {
 
     #[tokio::test]
     async fn holds_until_running() {
-        let h = Handle::new(State::Stopped);
+        let h = Handle::new("t", State::Stopped);
         let t = tokio::spawn({
             let h = h.clone();
             async move { h.enter(Duration::from_secs(5)).await }
@@ -144,7 +153,7 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up_after_max_hold() {
-        let h = Handle::new(State::Draining);
+        let h = Handle::new("t", State::Draining);
         assert!(h.enter(Duration::from_millis(20)).await.is_none());
         assert_eq!(h.waiting(), 0);
     }
