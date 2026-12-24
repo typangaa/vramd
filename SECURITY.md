@@ -38,7 +38,8 @@ Known limits:
 - A user's supplementary groups for a job come from the user database, not from
   the submitting process. A primary group not found there is refused.
 - A job's environment, which may hold secrets, is kept in the database (readable
-  by `vramd` and root) until `history_days` passes, and is part of backups.
+  by `vramd` and root) until the job (or its whole array) ends, and is part of
+  backups made meanwhile. Of a long command only the head is kept after that.
 - VRAM is not hard-limited.
 
 ## LLM gate

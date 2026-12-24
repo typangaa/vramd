@@ -74,7 +74,6 @@ pub(super) fn restore(
                 false => "queued again after a reboot",
             });
             job.spawned = false;
-            job.stop_since = None;
         }
         (id, job)
     });
@@ -130,8 +129,10 @@ impl Daemon {
             }
             let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
             // One that has ended (perhaps while we were away) did not outstay it.
-            let live =
-                job.exit.is_none() && (attached || job.spawned) && self.alive(job, Some(usage));
+            // A listening client is proof too: a bare hold has no unit in user mode.
+            let live = job.exit.is_none()
+                && (job.events.is_some()
+                    || (attached || job.spawned) && self.alive(job, Some(usage)));
             if live
                 && job.rec.state == State::Running
                 && job.rec.time_limit_s.is_some_and(|t| ran > t)

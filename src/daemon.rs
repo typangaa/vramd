@@ -342,7 +342,7 @@ impl Daemon {
             tokio::spawn(self.clone().start_server(i, false));
         }
         // Know what is already up before handing out anything.
-        self.check_servers().await;
+        self.check_servers(true).await;
         tokio::spawn(self.clone().watch());
         loop {
             // The watchdog is fed only from here, after each step that ended:
@@ -935,6 +935,18 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let rec = daemon.lock().record(&who, id).unwrap();
         assert_eq!(rec.state, State::Queued, "{}", rec.detail);
+    }
+
+    #[tokio::test]
+    async fn a_requeued_job_forgets_the_grace_of_its_last_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        let id = daemon.submit(&who, ask, None).unwrap();
+        daemon.grant(&mut daemon.lock(), id, Vec::new());
+        daemon.lock().jobs.get_mut(&id).unwrap().stop(PREEMPTED);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let job = &daemon.lock().jobs[&id];
+        assert_eq!((job.rec.state, job.stop_since), (State::Queued, None));
     }
 
     #[tokio::test]

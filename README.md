@@ -27,7 +27,7 @@ Without a GPU it schedules CPU and RAM only.
 | Install | `cargo install` | the `.deb`, or by hand |
 | Config | `~/.config/vramd/config.toml` | `/etc/vramd/config.toml` |
 | Data | `~/.local/state/vramd` | `/var/lib/vramd`, logs in `/var/log/vramd` |
-| LLM servers (`[[service]]`) | yes | [not working yet](#llm-servers-in-multi-user-mode) |
+| LLM servers (`[[service]]`) | yes | [yes, set up by the admin](#llm-servers-in-multi-user-mode) |
 
 Use one mode on a machine. Two daemons do not know what the other handed out.
 Once a system daemon's socket (`/run/vramd/vramd.sock`) exists, the commands use
@@ -170,8 +170,9 @@ one printed; `cancel` ends one task at a time.
 
 Classes, highest first: `interactive` (and `hold`), LLM servers, `batch`. Within
 a class: priority, then fair share. A large request that cannot start yet keeps
-its claim, so smaller ones do not starve it; when the jobs in its way have time
-limits, shorter jobs that fit in front of it may run first (backfill). Setting
+its claim, so smaller ones do not starve it (only the first 64 waiting requests
+are reserved for, so one queued behind that many can still be passed); when
+the jobs in its way have time limits, shorter jobs that fit in front of it may run first (backfill). Setting
 `--time` therefore helps your own jobs start sooner.
 
 | Holder | Gives way to interactive | to batch | to another server |
@@ -289,7 +290,7 @@ Without keys the gate refuses browser requests from pages of other sites (by
 `Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
 
 ```sh
-vramd key new         # prints the key once; only its hash is stored
+vramd key new         # prints the key once; only its hash is stored (100 per user)
 vramd key list        # your keys (an admin: everyone's)
 vramd key revoke 3    # stops working at once
 ```

@@ -32,7 +32,7 @@ eq "Ctrl-C of run" "$(ctrlc /tmp/up run --no-gpu --cpus 1 --ram 200M -- sh -c 't
 rm -f /tmp/go
 ctrlc /tmp/go hold --gpu 1 >/tmp/hold &
 holder=$!
-held() { grep -q . <(systemctl list-units --no-legend 'vramd-run-*') && sys alice status | grep -q 'running  *hold '; }
+held() { grep -q . <(systemctl list-units --no-legend 'vramd-run-*') && sys alice status | grep 'running  *hold ' >/dev/null; }
 wait_for "hold" held
 client=$(pgrep -f '^/usr/local/bin/vramd hold --gpu 1$')
 [[ $(cat /proc/$client/cgroup) == */vramd-run-*.scope ]] || fail "the holder was not adopted"

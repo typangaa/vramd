@@ -244,15 +244,21 @@ fn free_port() -> String {
 }
 
 fn backend() -> String {
+    backend_while(Arc::new(true.into()))
+}
+
+/// Healthy for as long as `up` says so.
+fn backend_while(up: Arc<std::sync::atomic::AtomicBool>) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
+            let up = up.clone();
             std::thread::spawn(move || {
                 let mut buf = [0; 4096];
-                if stream.read(&mut buf).unwrap_or(0) > 0 {
+                if stream.read(&mut buf).unwrap_or(0) > 0 && up.load(SeqCst) {
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
                     );
@@ -2474,4 +2480,100 @@ fn status_into_a_closed_pipe_does_not_panic() {
     let out = status.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn an_attached_job_ends_at_its_time_limit() {
+    let d = Daemon::start(PLAIN);
+    for (id, args) in [(1, &["hold"][..]), (2, &["run", "--", "sleep", "30"][..])] {
+        let mut args = args.to_vec();
+        args.splice(1..1, ["--gpu", "0", "--time", "2s"]);
+        let mut c = d.command();
+        c.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut client = c.spawn().unwrap();
+        d.job_state(id, "running");
+        d.job_state(id, "failed");
+        client.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_server_stays_down_between_array_tasks_and_chained_jobs() {
+    let (d, _) = resident(|c| c);
+    let card = ["--gpu", "0", "--vram", "8G"];
+    let a = d.submit(&[&card[..], &["--array", "0-1%1"]].concat(), "sleep 2");
+    let after = format!("ok:{}", a + 1);
+    let c = d.submit(&[&card[..], &["--after", &after]].concat(), "sleep 1");
+    d.job_state(c, "done");
+    d.until("llm back", |s| s["services"][0]["state"] == "running");
+    let steps = std::fs::read_to_string(d.path("control.log")).unwrap();
+    assert_eq!(steps, "down\nup\n");
+}
+
+#[test]
+fn a_job_without_rm_in_its_path_is_not_run_twice() {
+    let mut d = Daemon::start(PLAIN);
+    let mut c = d.command();
+    c.env("PATH", "/nonexistent")
+        .args(["submit", "--no-gpu", "--ram", "100M", "--cpus", "1", "--"])
+        .args(["/bin/sh", "-c", "echo x >> runs; exec /bin/sleep 6"]);
+    assert!(c.output().unwrap().status.success());
+    d.until("began", |_| d.path("runs").exists());
+    d.restart("-KILL");
+    pause(2500);
+    assert_eq!(std::fs::read_to_string(d.path("runs")).unwrap(), "x\n");
+}
+
+#[test]
+fn a_user_cannot_make_keys_without_end() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let new = || request(&d, ALICE, "POST", "/v1/keys", "").contains("200 OK");
+    assert_eq!((0..150).take_while(|_| new()).count(), 100);
+}
+
+#[test]
+fn a_stopped_server_started_by_hand_is_noticed() {
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (backend, listen) = (backend_while(up.clone()), free_port());
+    let d = Daemon::start(&with_server(&backend, &listen).replace("resident = true\n", ""));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    let is = |state: &str| d.until(state, |s| s["services"][0]["state"] == state);
+    is("running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    let job = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    d.job_state(job, "done");
+    is("stopped");
+    up.store(false, SeqCst);
+    pause(5000);
+    up.store(true, SeqCst);
+    is("running");
+}
+
+#[test]
+fn the_first_look_at_many_servers_feeds_the_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    // Accepts connections and never answers.
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mute = mute.local_addr().map(|a| (mute, a.to_string())).unwrap();
+    let config: String = (0..4)
+        .map(|i| {
+            with_server(&mute.1, &free_port())
+                .replace(PLAIN, "")
+                .replace("llm", &format!("s{i}"))
+        })
+        .collect();
+    let _d = Daemon::start_in(dir, &format!("{PLAIN}{config}"), &[]);
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let start = Instant::now();
+    let mut fed = 0;
+    while fed < 3 && start.elapsed() < Duration::from_secs(7) {
+        fed += u32::from(said(&socket).as_deref() == Some("WATCHDOG=1"));
+    }
+    assert_eq!(fed, 3, "not fed between servers");
 }

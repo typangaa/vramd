@@ -235,6 +235,12 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e).context("spec directory"),
         _ => {}
     }
+    // Specs left by a helper that died hold secrets and block their id. Marks stay.
+    for left in std::fs::read_dir(set.run_dir.join("spec"))?.flatten() {
+        if left.path().extension().is_none() {
+            let _ = std::fs::remove_file(left.path());
+        }
+    }
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket).with_context(|| socket.display().to_string())?;
     // The group is ours (vramd, from the unit); the directory keeps others out.
@@ -467,8 +473,9 @@ impl Helper {
             bail!("{} must be writable by root alone", file.display());
         }
         let mut services = Config::load(file)?.services.into_iter();
-        let control = services.find(|s| s.name == name).map(|s| s.control);
-        let Some(Control::Systemd { systemd, user }) = control else {
+        let found = services.find(|s| s.name == name);
+        let found = found.map(|s| (s.control, s.start_timeout_s));
+        let Some((Control::Systemd { systemd, user }, start_timeout_s)) = found else {
             bail!("no systemd service {name:?} in {}", file.display());
         };
         let machine = user.map(|u| format!("--machine={u}@.host"));
@@ -476,7 +483,12 @@ impl Helper {
         if let Some(machine) = &machine {
             args.splice(0..0, ["--user", machine]);
         }
-        systemctl(&args).await.map(drop)
+        // A start blocks, so that a failure says why, for as long as the config allows.
+        let limit = if start { start_timeout_s } else { EXEC_S };
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        exec_within(limit, "/usr/bin/systemctl", &args)
+            .await
+            .map(drop)
     }
 
     /// The owner is in the name, so a reused id never shows another user's log.
@@ -1017,16 +1029,22 @@ async fn systemctl(args: &[&str]) -> Result<String> {
     exec("/usr/bin/systemctl", &args).await
 }
 
+/// Longer than systemd's own start timeout; nothing but a server waits longer.
+const EXEC_S: u64 = 120;
+
 /// An absolute program, no inherited environment, no shell.
 async fn exec(program: &str, args: &[String]) -> Result<String> {
+    exec_within(EXEC_S, program, args).await
+}
+
+async fn exec_within(limit_s: u64, program: &str, args: &[String]) -> Result<String> {
     let mut c = Command::new(program);
     c.args(args)
         .env_clear()
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
-    // Longer than systemd's own start timeout; nothing here waits for a stop.
-    let out = tokio::time::timeout(Duration::from_secs(120), c.output())
+    let out = tokio::time::timeout(Duration::from_secs(limit_s), c.output())
         .await
         .with_context(|| format!("{program} timed out"))?
         .with_context(|| program.to_string())?;

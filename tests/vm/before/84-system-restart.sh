@@ -40,7 +40,7 @@ eq "the daemon was left alone" "$(systemctl show -p MainPID --value vramd)" "$da
 
 # Without the helper: said so, nothing starts, nothing is lost.
 systemctl stop vramd-helper
-degraded() { sys bob status | grep -q '^ERROR: the helper cannot be asked'; }
+degraded() { sys bob status | grep '^ERROR: the helper cannot be asked' >/dev/null; }
 wait_for "degraded" degraded
 waiting=$(ssubmit bob --no-gpu -- true)
 sleep 2

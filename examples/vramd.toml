@@ -46,7 +46,7 @@ cpus = 4
 
 # An LLM server that gives up its GPU for renders and training.
 # Run the server itself on `backend`; point clients at `listen`.
-# (Not working in multi-user mode yet; see README.)
+# (In multi-user mode only `control = { systemd = .. }` works; see README.)
 [[service]]
 name = "llm"
 control = { systemd = "llama-server.service" }   # or { command = { start = [..], stop = [..] } }

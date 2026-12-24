@@ -4,6 +4,10 @@
 
 Read [Upgrading from 1.x](README.md#upgrading-from-1x) first.
 
+Databases of development builds of 2.0 are not read: end all jobs with that
+build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
+(`~/.local/state/vramd/jobs/`, or `/var/log/vramd/` in multi-user mode).
+
 ### Added
 
 - Multi-user (system) mode: one unprivileged daemon and a small root helper run

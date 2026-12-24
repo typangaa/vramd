@@ -31,6 +31,8 @@ pub(super) const NO_SUCH_JOB: &str = "no such job";
 /// Submits one user may make at once, and how many come back each second.
 const BURST: f64 = 200.0;
 const PER_SECOND: f64 = 5.0;
+/// Most gate keys one user may have.
+pub(super) const KEYS: usize = 100;
 /// Most bytes of specs one user may have unfinished, each array task counted.
 const SPEC_BYTES: usize = 64 << 20;
 
@@ -123,6 +125,7 @@ impl Job {
         self.rec.state = State::Queued;
         self.rec.gpus.clear();
         self.rec.started = None;
+        self.stop_since = None;
         self.rec.detail = why.into();
     }
 
@@ -158,7 +161,7 @@ impl Job {
 
 impl Inner {
     /// Take one submit out of the user's bucket, if there is one.
-    fn may_submit(&mut self, uid: u32) -> bool {
+    pub(super) fn may_submit(&mut self, uid: u32) -> bool {
         let at = Instant::now();
         let (left, then) = self.buckets.entry(uid).or_insert((BURST, at));
         *left = BURST.min(*left + at.duration_since(*then).as_secs_f64() * PER_SECOND);
@@ -181,7 +184,10 @@ impl Inner {
         self.fault = result.err().map(|e| format!("{e:#}"));
         let before = self.jobs.len();
         self.jobs.retain(|_, j| !j.saved.0.ended());
-        self.deps_dirty |= self.jobs.len() != before;
+        if self.jobs.len() != before {
+            // What was refused may fit now: a server must not come back before asking.
+            (self.deps_dirty, self.refused) = (true, Default::default());
+        }
         self.fault.is_none()
     }
 

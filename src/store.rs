@@ -280,7 +280,7 @@ impl Store {
         }
         let conn = check(path).with_context(|| {
             format!(
-                "cannot use {0}; it is left as it is. Upgrade vramd, or move {0}, {0}-wal and \
+                "cannot use {0}; it is left as it is. If it is damaged, move {0}, {0}-wal and \
                  {0}-shm away and restore a backup",
                 path.display()
             )
@@ -783,9 +783,15 @@ fn check(path: &Path) -> Result<Connection> {
     if version == 0 {
         bail!("damaged or not a vramd database");
     }
-    if version != VERSION {
-        let age = if version > VERSION { "newer" } else { "older" };
-        bail!("schema version {version} is {age} than this vramd understands ({VERSION})");
+    if version > VERSION {
+        bail!("schema version {version} is newer than this vramd understands: upgrade vramd");
+    }
+    if version < VERSION {
+        bail!(
+            "schema version {version} is older than this vramd reads: a development build of \
+             2.0 made it. End its jobs with that build, then remove the database (with its \
+             -wal and -shm files) and the job logs, which new ids would meet again"
+        );
     }
     let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if health != "ok" {
@@ -798,11 +804,13 @@ fn check(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Drop the environment (it may hold secrets) once no task needs it.
+/// Once no task needs it, drop the environment (it may hold secrets) and all but
+/// the head of the command, so that what has ended cannot fill the disk.
 fn forget_env(tx: &Transaction, spec: i64) -> Result<()> {
     tx.execute(
-        "UPDATE spec SET env = '[]' WHERE id = ?1 AND NOT EXISTS \
-         (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
+        "UPDATE spec SET env = '[]', cwd = substr(cwd, 1, 4096), cmd = CASE \
+         WHEN length(cmd) > 4096 THEN json_array(substr(cmd, 1, 4096), '(cut)') ELSE cmd END \
+         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
         [spec],
     )?;
     Ok(())
@@ -967,6 +975,20 @@ mod tests {
         assert!(job.ask.env.is_empty());
         assert_eq!(job.ask.cmd, ["python", "x.py"]);
         assert!(s.live().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ended_job_keeps_only_the_head_of_a_long_command() {
+        let (_dir, mut s) = fresh();
+        let mut new = new_job("a");
+        new.ask.cmd = vec!["x".repeat(900 << 10)];
+        let id = s.insert(&new).unwrap()[0];
+        s.transition(id, &to(State::Cancelled, 20)).unwrap();
+        let cmd = s.job(id).unwrap().unwrap().ask.cmd;
+        assert!(
+            cmd[0].starts_with("[\"xxx") && cmd[0].len() == 4096,
+            "{cmd:.40?}"
+        );
     }
 
     #[test]
@@ -1202,7 +1224,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 1").unwrap();
         drop(conn);
         let older = std::fs::read(&path).unwrap();
-        assert!(refused(&path).contains("older"));
+        assert!(refused(&path).contains("development build"));
         assert_eq!(std::fs::read(&path).unwrap(), older);
 
         let mut torn = good.clone();
