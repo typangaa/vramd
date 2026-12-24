@@ -2037,7 +2037,8 @@ fn watched(tools: &[(&str, &str)]) -> (Daemon, std::os::unix::net::UnixDatagram)
     let mut d = Daemon::start_in(dir, PLAIN, tools);
     let wait = Duration::from_secs(60);
     socket.set_read_timeout(Some(wait)).unwrap();
-    assert_eq!(said(&socket).unwrap(), "READY=1");
+    // The main loop starts beside the control socket and may speak first.
+    while said(&socket).expect("never ready") != "READY=1" {}
     assert!(d.child.try_wait().unwrap().is_none());
     (d, socket)
 }
