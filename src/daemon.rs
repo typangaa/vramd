@@ -829,18 +829,11 @@ impl Daemon {
         let log = self.log_path(id, rec.uid);
         let exit_file = self.exit_path(id);
         let spec = JobSpec {
-            id,
-            uid: rec.uid,
-            gid: rec.gid,
-            gpus: &rec.gpu_uuids,
+            job: &rec,
             unit: &unit,
-            cmd: &rec.ask.cmd,
-            cwd: &rec.ask.cwd,
             env: &env,
             log: &log,
             exit_file: &exit_file,
-            limits: &rec.limits,
-            class: rec.ask.class,
             grace: Duration::from_secs(self.config.daemon.grace_s),
         };
         // Nothing starts on a machine that is going down: it stays queued.
