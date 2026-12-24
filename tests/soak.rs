@@ -543,6 +543,20 @@ struct Attached {
     life: Duration,
 }
 
+/// Seconds the machine has spent suspended since it booted.
+fn suspended_s() -> i64 {
+    let read = |clock| {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the kernel fills the struct it is given.
+        unsafe { libc::clock_gettime(clock, &mut t) };
+        t.tv_sec * 1000 + t.tv_nsec / 1_000_000
+    };
+    (read(libc::CLOCK_BOOTTIME) - read(libc::CLOCK_MONOTONIC)) / 1000
+}
+
 #[derive(Default)]
 struct Totals {
     episodes: u64,
@@ -693,7 +707,7 @@ impl Episode {
         };
         let script = format!(
             "#!/bin/sh\npid='{d}/state/{unit}.pid'\necho \"$(date +%s%N) systemctl $*\" >> '{d}/events'\ncase \"$*\" in\n\
-             *start*) env -u VS_TAG setsid sh -c 'echo $$ > \"$0\"; exec sleep 3600' \"$pid\" </dev/null >/dev/null 2>&1 &\n\
+             *start*) kill -0 -- -$(cat \"$pid\") 2>/dev/null || env -u VS_TAG setsid sh -c 'echo $$ > \"$0\"; exec sleep 3600' \"$pid\" </dev/null >/dev/null 2>&1 &\n\
              sleep 0.1; touch '{d}/llm.up' ;;\n\
              *stop*) rm -f '{d}/llm.up'; kill -9 -- -$(cat \"$pid\") 2>/dev/null; rm -f \"$pid\" ;;\n\
              esac\nexit 0\n"
@@ -1543,6 +1557,7 @@ fn soak() {
             .unwrap();
         let mut ep = Episode::new(seed, dir.path().to_path_buf(), systemd);
         let began = Instant::now();
+        let slept = suspended_s();
         let mut checked = Instant::now();
         while began.elapsed() < chaos && ep.shared.violations.lock().unwrap().is_empty() {
             ep.step(&mut totals);
@@ -1569,7 +1584,14 @@ fn soak() {
         }
         let violations = ep.finish(&mut totals);
         totals.episodes += 1;
-        if !violations.is_empty() {
+        // Wall and monotonic clocks part ways over a suspend: not counted.
+        if !violations.is_empty() && suspended_s() > slept {
+            let kept = dir.keep();
+            eprintln!(
+                "seed {seed} spanned a suspend, kept {}: {violations:#?}",
+                kept.display()
+            );
+        } else if !violations.is_empty() {
             let kept = dir.keep();
             eprintln!(
                 "seed {seed} FAILED, kept {}: {violations:#?}",
