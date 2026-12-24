@@ -12,7 +12,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::config::{Control, Service};
+use crate::config::{self, Control, Service};
 use crate::helper::{self, Grant, Reply, Request, UnitKind};
 use crate::job_exec::Spec;
 use crate::model::Class;
@@ -111,6 +111,8 @@ async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
     // Longer than the helper gives systemd, except for what the main loop waits on.
     let limit = match request {
         Request::Show {} | Request::Devices { .. } => 10,
+        // The caller bounds this one, by the service's own start timeout.
+        Request::Service { start: true, .. } => config::MAX_SECS,
         _ => 150,
     };
     tokio::time::timeout(Duration::from_secs(limit), helper::call(socket, request))
@@ -467,6 +469,24 @@ mod tests {
             "{p}"
         );
         assert_eq!(pinned(&l, &["x".into()])[..3], ["taskset", "-c", "2,3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_start_is_not_cut_off_by_the_limit_on_the_helper() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap().0;
+            let _ = s.read(&mut [0; 256]).await;
+            tokio::time::sleep(Duration::from_secs(400)).await;
+            s.write_all(b"{\"ok\":true}\n").await.unwrap();
+        });
+        let name = "llm".into();
+        ask(&socket, &Request::Service { name, start: true })
+            .await
+            .unwrap();
     }
 
     #[test]
