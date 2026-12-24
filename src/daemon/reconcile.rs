@@ -67,8 +67,7 @@ pub(super) fn restore(
             && (!log.exists() || log.with_extension("new").exists());
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
-            job.rec.state = State::Failed;
-            job.rec.detail = "lost in a reboot".into();
+            job.fail("lost in a reboot");
         } else if unstarted || (interrupted && rec.ask.requeue) {
             job.requeue(match unstarted {
                 true => "queued again: it had not started",
@@ -95,6 +94,24 @@ impl Daemon {
         tokio::spawn(async move { runner.stop(&unit, force).await });
     }
 
+    /// Tell a running job to leave, however it is run.
+    pub(super) fn revoke(&self, job: &mut Job, why: &str) {
+        job.stop(why);
+        job.send(Event::Revoke {
+            grace_s: self.config.daemon.grace_s,
+        });
+        if job.rec.ask.kind == Kind::Submit {
+            self.stop_unit(job, false);
+        }
+    }
+
+    /// Stop the command of a client that is gone.
+    pub(super) fn abandon(&self, job: &mut Job) {
+        job.rec.state = State::Stopping;
+        job.stop_since = Some(Instant::now());
+        self.stop_unit(job, false);
+    }
+
     /// Notice ended jobs and kill those that outstayed their grace.
     pub(super) fn reap(&self, inner: &mut Inner, usage: &HashMap<String, Usage>, rebooting: bool) {
         let grace = Duration::from_secs(self.config.daemon.grace_s);
@@ -106,8 +123,7 @@ impl Daemon {
                 && job.exit.is_none()
                 && job.rec.client.is_some_and(Peer::alive);
             if attached && job.rec.state == State::Queued && job.events.is_none() && !away {
-                job.rec.state = State::Failed;
-                job.rec.detail = "client went away before it started".into();
+                job.fail("client went away before it started");
             }
             if !job.rec.state.holds() {
                 continue;
@@ -120,13 +136,7 @@ impl Daemon {
                 && job.rec.state == State::Running
                 && job.rec.time_limit_s.is_some_and(|t| ran > t)
             {
-                job.stop(TIMEOUT);
-                job.send(Event::Revoke {
-                    grace_s: grace.as_secs(),
-                });
-                if !attached {
-                    self.stop_unit(job, false);
-                }
+                self.revoke(job, TIMEOUT);
                 continue;
             }
             let overdue = job.stop_since.is_some_and(|t| t.elapsed() > grace);
@@ -143,9 +153,7 @@ impl Daemon {
                     // A bare hold's scope, unlike a lease, may outlive its connection.
                     if alive && (self.system || !job.rec.ask.cmd.is_empty()) {
                         // Its client died while we were away.
-                        job.rec.state = State::Stopping;
-                        job.stop_since = Some(Instant::now());
-                        self.stop_unit(job, false);
+                        self.abandon(job);
                     } else {
                         job.settle();
                     }
@@ -197,9 +205,8 @@ impl Daemon {
             } else {
                 job.settle();
                 if seen.is_some_and(|u| u.out_of_memory) && !job.rec.cancelled {
-                    job.rec.state = State::Failed;
                     let limit = job.rec.limits.ram_mib;
-                    job.rec.detail = format!("out of memory (RAM limit {limit} MiB)");
+                    job.fail(format!("out of memory (RAM limit {limit} MiB)"));
                 }
             }
         }

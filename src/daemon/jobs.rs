@@ -126,6 +126,11 @@ impl Job {
         self.rec.detail = why.into();
     }
 
+    pub fn fail(&mut self, detail: impl Into<String>) {
+        self.rec.state = State::Failed;
+        self.rec.detail = detail.into();
+    }
+
     /// End a job that never got to run, and tell an attached client why.
     pub fn refuse(&mut self, reason: String) {
         self.send(Event::Waiting {
@@ -133,8 +138,7 @@ impl Job {
         });
         self.send(Event::Revoke { grace_s: 0 });
         self.events = None;
-        self.rec.state = State::Failed;
-        self.rec.detail = reason;
+        self.fail(reason);
     }
 
     pub fn unit(&self) -> String {
@@ -444,16 +448,9 @@ impl Daemon {
         if let Some(job) = inner.jobs.get_mut(&id) {
             job.events = None;
             match job.rec.state {
-                State::Queued => {
-                    job.rec.state = State::Failed;
-                    job.rec.detail = "client went away before it started".into();
-                }
+                State::Queued => job.fail("client went away before it started"),
                 // In system mode the lease lasts as long as the scope.
-                State::Running if self.system || !job.rec.ask.cmd.is_empty() => {
-                    job.rec.state = State::Stopping;
-                    job.stop_since = Some(Instant::now());
-                    self.stop_unit(job, false);
-                }
+                State::Running if self.system || !job.rec.ask.cmd.is_empty() => self.abandon(job),
                 State::Running | State::Stopping if !self.system && job.rec.ask.cmd.is_empty() => {
                     job.settle();
                 }
@@ -467,7 +464,6 @@ impl Daemon {
 
     pub fn cancel(&self, who: &Caller, id: u64) -> Result<()> {
         let mut inner = self.lock();
-        let grace_s = self.config.daemon.grace_s;
         let job = inner.unfinished(who, id)?;
         if job.rec.state.ended() {
             bail!("job {id} has already ended");
@@ -480,13 +476,7 @@ impl Daemon {
                 job.send(Event::Revoke { grace_s: 0 });
                 job.events = None;
             }
-            State::Running => {
-                job.stop("cancelled");
-                job.send(Event::Revoke { grace_s });
-                if job.rec.ask.kind == Kind::Submit {
-                    self.stop_unit(job, false);
-                }
-            }
+            State::Running => self.revoke(job, "cancelled"),
             _ => {}
         }
         let recorded = inner.sync();

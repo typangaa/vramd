@@ -168,10 +168,7 @@ impl Daemon {
             store.new_boot()?;
         }
         // Where each job's output goes, to see whether it ever started.
-        let log = |id, uid| match system {
-            true => Path::new(helper::LOG_DIR).join(format!("{id}.{uid}.log")),
-            false => dir.join(format!("jobs/{id}.log")),
-        };
+        let log = |id, uid| system::log_file(system, &dir, id, uid);
         let jobs = reconcile::restore(&store, log, rebooted)?;
         let servers = config
             .services
@@ -413,17 +410,12 @@ impl Daemon {
             });
             Default::default()
         });
-        let Inner {
-            snapshot,
-            cards,
-            cards_known,
-            ..
-        } = &mut *inner;
-        for g in &snapshot.gpus {
-            let total = cards.entry(g.index).or_insert(0);
+        let i = &mut *inner;
+        for g in &i.snapshot.gpus {
+            let total = i.cards.entry(g.index).or_insert(0);
             *total = g.total_mib.max(*total);
         }
-        *cards_known |= snapshot.error.is_none();
+        i.cards_known |= i.snapshot.error.is_none();
         self.reap(&mut inner, &usage, rebooting);
         self.refuse_impossible(&mut inner);
         self.drain(&mut inner);
@@ -674,18 +666,10 @@ impl Daemon {
             if let Some(i) = server_of(*id) {
                 let s = &mut inner.servers[i];
                 if s.handle.state() == Svc::Running {
-                    s.drain_since = Some(Instant::now());
-                    s.yielded_to = Some(*waiter);
-                    s.handle.set_state(Svc::Draining);
+                    s.make_room(*waiter);
                 }
             } else if let Some(job) = inner.jobs.get_mut(id) {
-                job.stop(PREEMPTED);
-                job.send(Event::Revoke {
-                    grace_s: self.config.daemon.grace_s,
-                });
-                if job.rec.ask.kind == Kind::Submit {
-                    self.stop_unit(job, false);
-                }
+                self.revoke(job, PREEMPTED);
             }
         }
 
@@ -698,11 +682,8 @@ impl Daemon {
         for (id, gpus) in decision.grants {
             if let Some(index) = server_of(id) {
                 let s = &mut inner.servers[index];
-                s.active = true;
-                s.busy = true;
                 s.detail.clear();
-                s.handle.set_state(Svc::Starting);
-                tokio::spawn(self.clone().start_server(index, true));
+                self.spawn_start(index, s, true);
                 continue;
             }
             if inner.fault.is_none() {
@@ -896,9 +877,8 @@ impl Daemon {
                     }
                 }
                 Err(e) if job.rec.state == State::Running => {
-                    job.rec.state = State::Failed;
                     let detail = format!("could not start: {e:#}");
-                    job.rec.detail = detail.chars().take(500).collect();
+                    job.fail(detail.chars().take(500).collect::<String>());
                 }
                 Err(_) => job.never_ran(),
             }
