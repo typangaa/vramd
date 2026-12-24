@@ -29,7 +29,7 @@ enum Cmd {
     Daemon {
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Multi-user mode (preview): serve every local user and run each one's
+        /// Multi-user mode: serve every local user and run each one's
         /// jobs as them through `vramd helper`.
         #[arg(long)]
         system: bool,
@@ -45,7 +45,7 @@ enum Cmd {
     Submit {
         #[command(flatten)]
         job: JobArgs,
-        /// Queue it again if it is preempted.
+        /// Queue it again if it is preempted or the machine reboots.
         #[arg(long)]
         requeue: bool,
         /// Wait for jobs: ok:ID (it succeeded) or any:ID (it ended), comma-separated.
