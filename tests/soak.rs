@@ -1484,14 +1484,22 @@ impl Episode {
         self.shared.stop.store(true, SeqCst);
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
-        let pid = self
-            .shared
-            .dir
-            .join(format!("state/{}.pid", self.shared.unit));
-        if let Ok(Ok(pid)) = std::fs::read_to_string(pid).map(|p| p.trim().parse::<i32>()) {
-            if pid > 1 {
-                // SAFETY: a group our fake systemctl started.
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
+        // Every fake server of this episode: a killed daemon can leave a
+        // start running beside the next one, so the pid file may miss some.
+        for entry in std::fs::read_dir("/proc").unwrap().flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok())
+            else {
+                continue;
+            };
+            let path = entry.path();
+            if std::fs::read_link(path.join("cwd")).is_ok_and(|c| c == self.shared.dir)
+                && std::fs::read(path.join("cmdline")).is_ok_and(|c| c == b"sleep\x003600\x00")
+            {
+                // SAFETY: a process our fake systemctl started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }
         for a in &mut self.attached {
