@@ -342,6 +342,8 @@ impl Daemon {
                 continue;
             }
             if !s.active {
+                // Down after our stop: whatever answers from now on was started anew.
+                s.stopped_by_us &= ok;
                 // Up at startup, or its unit was started by someone else.
                 if ok && (alive == Some(true) || !s.stopped_by_us) {
                     s.active = true;

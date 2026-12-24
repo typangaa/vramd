@@ -244,15 +244,21 @@ fn free_port() -> String {
 }
 
 fn backend() -> String {
+    backend_while(Arc::new(true.into()))
+}
+
+/// Healthy for as long as `up` says so.
+fn backend_while(up: Arc<std::sync::atomic::AtomicBool>) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
+            let up = up.clone();
             std::thread::spawn(move || {
                 let mut buf = [0; 4096];
-                if stream.read(&mut buf).unwrap_or(0) > 0 {
+                if stream.read(&mut buf).unwrap_or(0) > 0 && up.load(SeqCst) {
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
                     );
@@ -2524,4 +2530,24 @@ fn a_user_cannot_make_keys_without_end() {
     probed(&d);
     let new = || request(&d, ALICE, "POST", "/v1/keys", "").contains("200 OK");
     assert_eq!((0..150).take_while(|_| new()).count(), 100);
+}
+
+#[test]
+fn a_stopped_server_started_by_hand_is_noticed() {
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (backend, listen) = (backend_while(up.clone()), free_port());
+    let d = Daemon::start(&with_server(&backend, &listen).replace("resident = true\n", ""));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    let is = |state: &str| d.until(state, |s| s["services"][0]["state"] == state);
+    is("running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    let job = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    d.job_state(job, "done");
+    is("stopped");
+    up.store(false, SeqCst);
+    pause(5000);
+    up.store(true, SeqCst);
+    is("running");
 }
