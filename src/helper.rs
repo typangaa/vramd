@@ -168,6 +168,9 @@ pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// It failed because a disk is full.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk_full: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Unit>,
     /// `log`: where the chunk starts and how long it is.
@@ -312,6 +315,10 @@ pub async fn call(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> 
         bail!("the helper closed the connection");
     }
     let reply: Reply = serde_json::from_str(&head)?;
+    if reply.disk_full {
+        let full = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        return Err(full).with_context(|| format!("helper: {}", reply.error));
+    }
     if !reply.ok {
         bail!("helper: {}", reply.error);
     }
@@ -345,6 +352,7 @@ impl Helper {
             let error = format!("{e:#}");
             let reply = Reply {
                 error,
+                disk_full: runner::disk_full(&e),
                 ..Reply::default()
             };
             (reply, Vec::new())

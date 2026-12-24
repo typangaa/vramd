@@ -26,7 +26,7 @@ use crate::model::{Class, GpuSelect, Request};
 use crate::policy;
 use crate::probe::{self, Snapshot};
 use crate::proto::{Ask, Event, Kind};
-use crate::runner::{unreachable, JobSpec, Limits, Runner, Usage};
+use crate::runner::{disk_full, unreachable, JobSpec, Limits, Runner, Usage};
 use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
 use crate::status::{self, Status};
@@ -863,6 +863,10 @@ impl Daemon {
         if matches!(&result, Some(Err(e)) if unreachable(e)) {
             result = None;
             why = "waiting: the helper is down";
+        }
+        if matches!(&result, Some(Err(e)) if disk_full(e)) {
+            result = None;
+            why = "waiting: the disk is full";
         }
         let mut inner = self.lock();
         if let Some(job) = inner.jobs.get_mut(&id) {

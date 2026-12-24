@@ -1029,6 +1029,23 @@ fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
 }
 
 #[test]
+fn a_job_that_a_full_disk_kept_from_starting_waits_and_runs_once() {
+    let d = Daemon::start(PLAIN);
+    // The disk is full only after the start was recorded.
+    let pid = d.path("state/vramd-job-1.service.pid");
+    std::os::unix::fs::symlink("/dev/full", &pid).unwrap();
+    let id = d.submit(&["--no-gpu"], "echo ran");
+    assert_eq!(id, 1);
+    d.until("waiting", |s| {
+        job(s, id)["detail"] == "waiting: the disk is full"
+    });
+    pause(1000);
+    std::fs::remove_file(&pid).unwrap();
+    d.job_state(id, "done");
+    assert_eq!(d.output(&["logs", "1"]).1, "ran\n");
+}
+
+#[test]
 fn old_jobs_are_pruned_with_their_logs_and_the_database_can_be_backed_up() {
     let mut d = Daemon::start(PLAIN);
     let old = d.submit(&["--no-gpu"], "echo old");
