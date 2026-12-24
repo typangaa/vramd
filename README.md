@@ -170,8 +170,9 @@ one printed; `cancel` ends one task at a time.
 
 Classes, highest first: `interactive` (and `hold`), LLM servers, `batch`. Within
 a class: priority, then fair share. A large request that cannot start yet keeps
-its claim, so smaller ones do not starve it; when the jobs in its way have time
-limits, shorter jobs that fit in front of it may run first (backfill). Setting
+its claim, so smaller ones do not starve it (only the first 64 waiting requests
+are reserved for, so one queued behind that many can still be passed); when
+the jobs in its way have time limits, shorter jobs that fit in front of it may run first (backfill). Setting
 `--time` therefore helps your own jobs start sooner.
 
 | Holder | Gives way to interactive | to batch | to another server |
