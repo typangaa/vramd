@@ -1,8 +1,9 @@
 //! Running jobs and servers. With systemd (the default) every job is a transient
 //! user unit with cgroup limits and survives a daemon restart. `Direct` uses
 //! plain process groups without limits, for machines without a user manager.
+//! In system mode `Helper` asks the root helper to run units as other users.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -11,12 +12,14 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 
-use crate::config::Control;
+use crate::config::{self, Control, Service};
+use crate::helper::{self, Grant, Reply, Request, UnitKind};
+use crate::job_exec::Spec;
 use crate::model::Class;
+use crate::store;
 
 /// Runs the command and records its exit status where a restarted daemon finds it.
-const WRAPPER: &str =
-    r#"trap : TERM INT; out=$1; shift; "$@"; code=$?; echo $code > "$out"; exit $code"#;
+const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; command -p rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
@@ -30,6 +33,11 @@ pub struct Limits {
 pub struct Usage {
     pub alive: bool,
     pub ram_mib: u64,
+    /// The rest is known from the helper only: how large the log is, and how a
+    /// finished unit ended (exit code, 128 + signal for a killed one).
+    pub log_bytes: u64,
+    pub exit: Option<i32>,
+    pub out_of_memory: bool,
 }
 
 pub fn oom_score(class: Class) -> i32 {
@@ -40,7 +48,7 @@ pub fn oom_score(class: Class) -> i32 {
     }
 }
 
-fn cpu_weight(class: Class) -> u32 {
+pub fn cpu_weight(class: Class) -> u32 {
     match class {
         Class::Interactive => 1000,
         Class::Service => 500,
@@ -72,15 +80,14 @@ pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
     out
 }
 
+/// A granted job, with what only the daemon can tell about it.
 pub struct JobSpec<'a> {
+    pub job: &'a store::Job,
     pub unit: &'a str,
-    pub cmd: &'a [String],
-    pub cwd: &'a str,
+    /// The job's environment and what it was granted.
     pub env: &'a [(String, String)],
     pub log: &'a Path,
     pub exit_file: &'a Path,
-    pub limits: &'a Limits,
-    pub class: Class,
     pub grace: Duration,
 }
 
@@ -89,18 +96,53 @@ pub enum Runner {
     Systemd,
     /// Holds the directory for pid files.
     Direct(PathBuf),
+    /// Holds the helper's socket.
+    Helper(PathBuf),
+}
+
+/// Whether the helper was never reached, so it cannot have done anything.
+pub fn unreachable(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    let io = e.downcast_ref::<std::io::Error>();
+    io.is_some_and(|e| matches!(e.kind(), ConnectionRefused | NotFound))
+}
+
+async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
+    // Longer than the helper gives systemd, except for what the main loop waits on.
+    let limit = match request {
+        Request::Show {} | Request::Devices { .. } => 10,
+        // The caller bounds this one, by the service's own start timeout.
+        Request::Service { start: true, .. } => config::MAX_SECS,
+        _ => 150,
+    };
+    tokio::time::timeout(Duration::from_secs(limit), helper::call(socket, request))
+        .await
+        .context("the helper does not answer")?
 }
 
 impl Runner {
-    pub fn detect(state_dir: &Path) -> Self {
-        if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() {
-            Runner::Direct(state_dir.to_path_buf())
-        } else {
-            Runner::Systemd
-        }
-    }
-
     pub async fn spawn(&self, job: &JobSpec<'_>) -> Result<()> {
+        let rec = job.job;
+        let (asked, limits) = (&rec.ask, &rec.limits);
+        if let Runner::Helper(socket) = self {
+            let start = Request::Start {
+                id: rec.id,
+                uid: rec.uid,
+                gid: rec.gid,
+                grant: Grant {
+                    class: asked.class,
+                    gpus: rec.gpu_uuids.clone(),
+                    limits: limits.clone(),
+                },
+                grace_s: job.grace.as_secs().clamp(1, 3600),
+                spec: Spec {
+                    argv: asked.cmd.clone(),
+                    cwd: asked.cwd.clone(),
+                    env: job.env.to_vec(),
+                },
+            };
+            return ask(socket, &start).await.map(drop);
+        }
         let _ = std::fs::remove_file(job.exit_file);
         let mut argv: Vec<String> = vec![
             "/bin/sh".into(),
@@ -109,25 +151,25 @@ impl Runner {
             "vramd".into(),
             job.exit_file.display().to_string(),
         ];
-        argv.extend(pinned(job.limits, job.cmd));
+        argv.extend(pinned(limits, &asked.cmd));
         match self {
             Runner::Systemd => {
                 let log = job.log.display();
                 let mut c = Command::new("systemd-run");
                 c.args(["--user", "--quiet", "--collect"])
                     .arg(format!("--unit={}", job.unit))
-                    .arg(format!("--working-directory={}", job.cwd))
+                    .arg(format!("--working-directory={}", asked.cwd))
                     .args(["-p", &format!("StandardOutput=append:{log}")])
                     .args(["-p", &format!("StandardError=append:{log}")])
                     .args(["-p", &format!("TimeoutStopSec={}", job.grace.as_secs())])
-                    .args(["-p", &format!("OOMScoreAdjust={}", oom_score(job.class))])
-                    .args(properties(job.limits, job.class));
+                    .args(["-p", &format!("OOMScoreAdjust={}", oom_score(asked.class))])
+                    .args(properties(limits, asked.class));
                 for (k, v) in job.env {
                     // Passing only the name keeps values out of the process list.
                     c.arg(format!("--setenv={k}")).env(k, v);
                 }
                 c.arg("--").args(argv.iter().map(|a| a.replace('$', "$$")));
-                run(c).await
+                execute(c, false).await
             }
             Runner::Direct(dir) => {
                 let log = std::fs::OpenOptions::new()
@@ -136,7 +178,7 @@ impl Runner {
                     .open(job.log)?;
                 let mut child = Command::new(&argv[0])
                     .args(&argv[1..])
-                    .current_dir(job.cwd)
+                    .current_dir(&asked.cwd)
                     .envs(job.env.iter().cloned())
                     .stdin(Stdio::null())
                     .stdout(log.try_clone()?)
@@ -149,15 +191,73 @@ impl Runner {
                 tokio::spawn(async move { child.wait().await });
                 Ok(())
             }
+            Runner::Helper(_) => unreachable!("handled above"),
         }
     }
 
-    /// State and memory use of several units at once.
+    /// Move a waiting `run`/`hold` client into its scope (system mode).
+    pub async fn adopt(&self, id: u64, uid: u32, pid: i32, grant: Grant, bare: bool) -> Result<()> {
+        let Runner::Helper(socket) = self else {
+            bail!("adoption needs the helper");
+        };
+        let adopt = Request::Adopt {
+            id,
+            uid,
+            pid: pid.try_into().context("bad pid")?,
+            grant,
+            bare_hold: bare,
+        };
+        ask(socket, &adopt).await.map(drop)
+    }
+
+    pub async fn devices(&self, cards: BTreeMap<String, Vec<u32>>) -> Result<()> {
+        let Runner::Helper(socket) = self else {
+            return Ok(());
+        };
+        ask(socket, &Request::Devices { cards }).await.map(drop)
+    }
+
+    /// Kill what is left of a unit and forget it, with its log if `drop_log`
+    /// names the owner. Only the helper keeps finished units.
+    pub async fn reap(&self, id: u64, kind: UnitKind, drop_log: Option<u32>) -> Result<()> {
+        let Runner::Helper(socket) = self else {
+            return Ok(());
+        };
+        let reap = Request::Reap { id, kind, drop_log };
+        ask(socket, &reap).await.map(drop)
+    }
+
+    /// A piece of a log, and where it starts (system mode).
+    pub async fn log(&self, id: u64, uid: u32, offset: u64, max: u32) -> Result<(u64, Vec<u8>)> {
+        let Runner::Helper(socket) = self else {
+            bail!("logs are read through the helper in system mode only");
+        };
+        let log = Request::Log {
+            id,
+            uid,
+            offset,
+            max,
+        };
+        let (reply, data) = ask(socket, &log).await?;
+        Ok((reply.offset, data))
+    }
+
+    /// State and memory use of several units at once. The helper also reports
+    /// every other unit of ours that systemd still knows.
     pub async fn usage(&self, units: &[String]) -> Result<HashMap<String, Usage>> {
-        if units.is_empty() {
+        if units.is_empty() && !matches!(self, Runner::Helper(_)) {
             return Ok(HashMap::new());
         }
         match self {
+            Runner::Helper(socket) => {
+                let (reply, _) = ask(socket, &Request::Show {}).await?;
+                // Only our own units are listed: services are judged by health.
+                let gone = units.iter().filter(|u| UnitKind::parse(u).is_some());
+                let gone = gone.map(|u| (u.clone(), Usage::default()));
+                let mut all: HashMap<String, Usage> = gone.collect();
+                all.extend(reply.units.iter().map(|u| (u.name.clone(), unit_usage(u))));
+                Ok(all)
+            }
             Runner::Systemd => {
                 let mut c = Command::new("systemctl");
                 c.args([
@@ -185,7 +285,11 @@ impl Runner {
                 .iter()
                 .map(|u| {
                     let alive = pid_of(dir, u).is_some_and(|p| signal_group(p, 0));
-                    (u.clone(), Usage { alive, ram_mib: 0 })
+                    let usage = Usage {
+                        alive,
+                        ..Usage::default()
+                    };
+                    (u.clone(), usage)
                 })
                 .collect()),
         }
@@ -198,13 +302,18 @@ impl Runner {
                 let mut c = Command::new("systemctl");
                 let signal = if force { "SIGKILL" } else { "SIGTERM" };
                 c.args(["--user", "kill", "-s", signal, unit]);
-                run(c).await
+                execute(c, false).await
             }
             Runner::Direct(dir) => {
                 if let Some(pid) = pid_of(dir, unit) {
                     signal_group(pid, if force { libc::SIGKILL } else { libc::SIGTERM });
                 }
                 Ok(())
+            }
+            Runner::Helper(socket) => {
+                let (id, kind) = UnitKind::parse(unit).context("not a job unit")?;
+                let signal = Request::Signal { id, kind, force };
+                ask(socket, &signal).await.map(drop)
             }
         }
     }
@@ -225,18 +334,22 @@ impl Runner {
         false
     }
 
-    pub async fn service(&self, control: &Control, start: bool) -> Result<()> {
-        let c = match control {
-            Control::Systemd(unit) => {
+    pub async fn service(&self, cfg: &Service, start: bool) -> Result<()> {
+        // We may not run systemctl for the system or for others; the helper may.
+        if let (Runner::Helper(socket), Control::Systemd { .. }) = (self, &cfg.control) {
+            let name = cfg.name.clone();
+            return ask(socket, &Request::Service { name, start })
+                .await
+                .map(drop);
+        }
+        let c = match &cfg.control {
+            Control::Systemd { systemd, .. } => {
                 let mut c = Command::new("systemctl");
-                c.args(["--user", if start { "start" } else { "stop" }, unit]);
+                c.args(["--user", if start { "start" } else { "stop" }, systemd]);
                 c
             }
-            Control::Command {
-                start: up,
-                stop: down,
-            } => {
-                let argv = if start { up } else { down };
+            Control::Command { command } => {
+                let argv = if start { &command.start } else { &command.stop };
                 // In a scope of its own, so that a server left behind does not
                 // die with our unit.
                 if start && matches!(self, Runner::Systemd) {
@@ -251,8 +364,31 @@ impl Runner {
                 }
             }
         };
-        run_detached(c).await
+        execute(c, true).await
     }
+}
+
+fn unit_usage(u: &helper::Unit) -> Usage {
+    Usage {
+        // A finished service stays `active` until reaped, so ask `SubState`.
+        alive: !matches!(u.sub.as_str(), "exited" | "failed" | "dead"),
+        ram_mib: cgroup_mib(&u.cgroup),
+        log_bytes: u.log_bytes,
+        exit: match u.code {
+            1 => Some(u.status),
+            2 | 3 => Some(128 + u.status),
+            _ => None,
+        },
+        out_of_memory: u.result == "oom-kill",
+    }
+}
+
+fn cgroup_mib(group: &str) -> u64 {
+    if group.is_empty() {
+        return 0;
+    }
+    std::fs::read_to_string(format!("/sys/fs/cgroup{group}/memory.stat"))
+        .map_or(0, |t| resident_mib(&t))
 }
 
 fn pid_of(dir: &Path, unit: &str) -> Option<i32> {
@@ -275,12 +411,8 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
                     state,
                     "active" | "activating" | "deactivating" | "reloading"
                 ),
-                ram_mib: get("ControlGroup=")
-                    .filter(|g| !g.is_empty())
-                    .and_then(|g| {
-                        std::fs::read_to_string(format!("/sys/fs/cgroup{g}/memory.stat")).ok()
-                    })
-                    .map_or(0, |t| resident_mib(&t)),
+                ram_mib: get("ControlGroup=").map_or(0, cgroup_mib),
+                ..Usage::default()
             };
             Some((get("Id=")?.to_string(), usage))
         })
@@ -299,36 +431,23 @@ fn resident_mib(memory_stat: &str) -> u64 {
         >> 20
 }
 
-/// For start and stop commands: no pipes, or a server left in the background
-/// would keep us waiting for as long as it lives.
-async fn run_detached(mut c: Command) -> Result<()> {
-    let status = c
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status()
-        .await
-        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
+/// `detached` is for start and stop commands: no pipes, or a server left in the
+/// background would keep us waiting for as long as it lives.
+async fn execute(mut c: Command, detached: bool) -> Result<()> {
+    c.stdin(Stdio::null()).kill_on_drop(true);
+    let out = match detached {
+        true => (c.stdout(Stdio::null()).stderr(Stdio::null()).status().await)
+            .map(|status| (status, Vec::new())),
+        false => c.output().await.map(|o| (o.status, o.stderr)),
+    };
+    let program = c.as_std().get_program();
+    let (status, why) = out.with_context(|| format!("run {program:?}"))?;
     if !status.success() {
-        bail!("{:?} failed: {status}", c.as_std().get_program());
-    }
-    Ok(())
-}
-
-async fn run(mut c: Command) -> Result<()> {
-    let out = c
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .with_context(|| format!("run {:?}", c.as_std().get_program()))?;
-    if !out.status.success() {
-        bail!(
-            "{:?} failed: {}",
-            c.as_std().get_program(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
+        let why = String::from_utf8_lossy(&why);
+        match detached {
+            true => bail!("{program:?} failed: {status}"),
+            false => bail!("{program:?} failed: {}", why.trim()),
+        }
     }
     Ok(())
 }
@@ -350,6 +469,24 @@ mod tests {
             "{p}"
         );
         assert_eq!(pinned(&l, &["x".into()])[..3], ["taskset", "-c", "2,3"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_start_is_not_cut_off_by_the_limit_on_the_helper() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            let mut s = listener.accept().await.unwrap().0;
+            let _ = s.read(&mut [0; 256]).await;
+            tokio::time::sleep(Duration::from_secs(400)).await;
+            s.write_all(b"{\"ok\":true}\n").await.unwrap();
+        });
+        let name = "llm".into();
+        ask(&socket, &Request::Service { name, start: true })
+            .await
+            .unwrap();
     }
 
     #[test]

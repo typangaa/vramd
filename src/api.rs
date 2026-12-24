@@ -1,6 +1,8 @@
-//! HTTP on two sockets: full control on a private unix socket, and a read-only
-//! dashboard on TCP.
+//! HTTP on two sockets: full control on a private unix socket, and the web
+//! interface on TCP.
 
+use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,31 +10,126 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::{ConnectInfo, Connected};
-use axum::extract::{Path as UrlPath, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
-use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
+use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
-use crate::daemon::Daemon;
+use crate::daemon::{Caller, Daemon, CHUNK};
+use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Event, Kind};
 use crate::store::Filter;
+
+/// Connections one user may have open at once, in system mode. An attached
+/// job holds one for as long as it lasts.
+const PER_USER: usize = 128;
 
 type App = State<Arc<Daemon>>;
 
 /// The process at the other end of the control socket.
-#[derive(Clone, Copy)]
-struct Client(Option<i32>);
+#[derive(Debug, Clone)]
+struct Client {
+    uid: u32,
+    gid: u32,
+    pid: Option<i32>,
+    groups: Vec<u32>,
+    /// Given back when the connection is over.
+    _slot: Arc<OwnedSemaphorePermit>,
+}
 
-impl Connected<IncomingStream<'_, UnixListener>> for Client {
-    fn connect_info(stream: IncomingStream<'_, UnixListener>) -> Self {
-        Client(stream.io().peer_cred().ok().and_then(|c| c.pid()))
+impl Connected<IncomingStream<'_, Capped>> for Client {
+    fn connect_info(stream: IncomingStream<'_, Capped>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+/// The control socket, dropping what one user opens beyond `max`.
+struct Capped {
+    socket: UnixListener,
+    max: usize,
+    /// One semaphore of `max` slots for each user seen.
+    open: HashMap<u32, Arc<Semaphore>>,
+}
+
+impl axum::serve::Listener for Capped {
+    type Io = UnixStream;
+    type Addr = Client;
+
+    async fn accept(&mut self) -> (UnixStream, Client) {
+        loop {
+            let stream = match self.socket.accept().await {
+                Ok((stream, _)) => stream,
+                Err(e) => {
+                    eprintln!("vramd: accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+            // Kernel-supplied, so it cannot be claimed.
+            let Ok(cred) = stream.peer_cred() else {
+                continue;
+            };
+            let uid = cred.uid();
+            let slots = self.open.entry(uid);
+            let slots = slots.or_insert_with(|| Arc::new(Semaphore::new(self.max)));
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let client = Client {
+                uid,
+                gid: cred.gid(),
+                pid: cred.pid(),
+                groups: peer_groups(&stream),
+                _slot: Arc::new(slot),
+            };
+            return (stream, client);
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Client> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Supplementary groups of the peer, as they were when it connected.
+fn peer_groups(stream: &UnixStream) -> Vec<u32> {
+    let mut groups = vec![0u32; 1024];
+    let mut len = std::mem::size_of_val(&groups[..]) as libc::socklen_t;
+    // SAFETY: the kernel writes at most `len` bytes into the buffer.
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERGROUPS,
+            groups.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    groups.truncate(match result {
+        0 => len as usize / std::mem::size_of::<u32>(),
+        _ => 0,
+    });
+    groups
+}
+
+/// Every handler on the control socket learns who is asking this way.
+impl FromRequestParts<Arc<Daemon>> for Caller {
+    type Rejection = StatusCode;
+
+    async fn from_request_parts(parts: &mut Parts, d: &Arc<Daemon>) -> Result<Self, StatusCode> {
+        let client = parts.extensions.get::<ConnectInfo<Client>>();
+        let ConnectInfo(c) = client.ok_or(StatusCode::FORBIDDEN)?;
+        // For tests, see `Daemon::caller`.
+        let fake = parts.headers.get("x-vramd-uid");
+        let fake = fake.and_then(|v| v.to_str().ok()?.parse().ok());
+        Ok(d.caller(c.uid, c.gid, c.pid, &c.groups, fake))
     }
 }
 
@@ -41,25 +138,30 @@ fn refuse(e: anyhow::Error) -> Response {
     (StatusCode::BAD_REQUEST, Json(body)).into_response()
 }
 
-async fn status(State(d): App) -> Response {
-    Json(d.status()).into_response()
+async fn status(State(d): App, who: Caller) -> Response {
+    Json(d.status_for(&who)).into_response()
 }
 
-async fn submit(State(d): App, Json(ask): Json<Ask>) -> Response {
+async fn submit(State(d): App, who: Caller, Json(ask): Json<Ask>) -> Response {
     if ask.kind != Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/lease for attached jobs"));
     }
-    match d.submit(ask, None, None) {
-        Ok(id) => Json(serde_json::json!({ "id": id })).into_response(),
+    reply(
+        d.submit(&who, ask, None)
+            .map(|id| serde_json::json!({ "id": id })),
+    )
+}
+
+/// 204, or why not.
+fn done(result: Result<()>) -> Response {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => refuse(e),
     }
 }
 
-async fn cancel(State(d): App, UrlPath(id): UrlPath<u64>) -> Response {
-    match d.cancel(id) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+async fn cancel(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    done(d.cancel(&who, id))
 }
 
 #[derive(serde::Deserialize)]
@@ -69,17 +171,47 @@ struct Page {
     limit: u32,
 }
 
-async fn history(State(d): App, Query(page): Query<Page>) -> Response {
+async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Response {
     let filter = Filter {
         uid: None,
         state: page.state,
         before: page.before,
         limit: page.limit.min(1000),
     };
-    match d.history(&filter) {
-        Ok(jobs) => Json(jobs).into_response(),
+    reply(d.history(&who, filter))
+}
+
+fn reply<T: serde::Serialize>(result: Result<T>) -> Response {
+    match result {
+        Ok(value) => Json(value).into_response(),
         Err(e) => refuse(e),
     }
+}
+
+async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
+    reply(d.why(&who, id))
+}
+
+#[derive(serde::Deserialize)]
+struct Since {
+    since: u64,
+}
+
+async fn usage(State(d): App, who: Caller, Query(q): Query<Since>) -> Response {
+    reply(d.usage(&who, q.since))
+}
+
+async fn drains(State(d): App, who: Caller) -> Response {
+    reply(d.drains(&who))
+}
+
+/// `[card, reason]`.
+async fn drain(State(d): App, who: Caller, Json((gpu, why)): Json<(String, String)>) -> Response {
+    reply(d.set_drain(&who, &gpu, Some(why)))
+}
+
+async fn undrain(State(d): App, who: Caller, UrlPath(gpu): UrlPath<String>) -> Response {
+    reply(d.set_drain(&who, &gpu, None))
 }
 
 #[derive(serde::Deserialize)]
@@ -87,11 +219,20 @@ struct Backup {
     path: std::path::PathBuf,
 }
 
-async fn backup(State(d): App, Json(to): Json<Backup>) -> Response {
-    match d.backup(&to.path) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response {
+    done(d.backup(&who, &to.path))
+}
+
+async fn key_new(State(d): App, who: Caller) -> Response {
+    reply(d.new_key(&who))
+}
+
+async fn key_list(State(d): App, who: Caller) -> Response {
+    reply(d.list_keys(&who))
+}
+
+async fn key_revoke(State(d): App, who: Caller, UrlPath(id): UrlPath<i64>) -> Response {
+    reply(d.revoke_key(&who, id))
 }
 
 #[derive(serde::Deserialize)]
@@ -99,25 +240,77 @@ struct Exit {
     code: i32,
 }
 
-async fn exit(State(d): App, UrlPath(id): UrlPath<u64>, Json(e): Json<Exit>) -> Response {
-    match d.exited(id, e.code) {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => refuse(e),
-    }
+async fn exit(
+    State(d): App,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Json(e): Json<Exit>,
+) -> Response {
+    done(d.exited(&who, id, e.code))
 }
 
-/// A stream of events; dropping it gives the lease back.
-async fn lease(
+#[derive(serde::Deserialize)]
+struct Follow {
+    #[serde(default)]
+    follow: bool,
+}
+
+/// A submitted job's output so far; with `follow`, until it ends.
+async fn log(
     State(d): App,
-    ConnectInfo(client): ConnectInfo<Client>,
-    Json(mut ask): Json<Ask>,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Query(q): Query<Follow>,
 ) -> Response {
+    let mut next = match d.log(&who, id, 0).await {
+        Ok(first) => Ok(first),
+        Err(e) => return refuse(e),
+    };
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    tokio::spawn(async move {
+        let mut offset = 0;
+        loop {
+            match next {
+                Ok((data, after, ended)) => {
+                    offset = after;
+                    let full = data.len() == CHUNK as usize;
+                    let empty = data.is_empty();
+                    if !empty && tx.send(Ok(data.into())).await.is_err() {
+                        return;
+                    }
+                    if !full && !q.follow || empty && ended {
+                        return;
+                    }
+                    if full {
+                        next = d.log(&who, id, offset).await;
+                        continue;
+                    }
+                }
+                // Following rides out a restart of the helper.
+                Err(e) if !q.follow || !crate::runner::unreachable(&e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    return;
+                }
+                Err(_) => {}
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                () = tx.closed() => return,
+            }
+            next = d.log(&who, id, offset).await;
+        }
+    });
+    let kind = [(header::CONTENT_TYPE, "application/octet-stream")];
+    (kind, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+async fn lease(State(d): App, who: Caller, Json(mut ask): Json<Ask>) -> Response {
     if ask.kind == Kind::Submit {
         return refuse(anyhow::anyhow!("use /v1/jobs to submit"));
     }
     ask.env.clear();
     let (tx, rx) = mpsc::unbounded_channel();
-    match d.submit(ask, Some(tx), client.0) {
+    match d.submit(&who, ask, Some(tx)) {
         Ok(id) => stream(d, id, rx),
         Err(e) => refuse(e),
     }
@@ -130,17 +323,18 @@ struct Again {
 
 async fn reattach(
     State(d): App,
-    ConnectInfo(client): ConnectInfo<Client>,
+    who: Caller,
     UrlPath(id): UrlPath<u64>,
     Json(again): Json<Again>,
 ) -> Response {
     let (tx, rx) = mpsc::unbounded_channel();
-    match d.reattach(id, client.0, again.waiting, tx) {
+    match d.reattach(&who, id, again.waiting, tx) {
         Ok(()) => stream(d, id, rx),
         Err(e) => refuse(e),
     }
 }
 
+/// A stream of events; dropping it gives the lease back.
 fn stream(d: Arc<Daemon>, id: u64, rx: mpsc::UnboundedReceiver<Event>) -> Response {
     // Release when the client goes away, noticed through the pings.
     let lease = Lease(d, id);
@@ -174,8 +368,18 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
+        .route("/v1/jobs/{id}/why", get(why))
+        .route("/v1/usage", get(usage))
+        .route("/v1/drains", get(drains).post(drain))
+        .route("/v1/drains/{gpu}", delete(undrain))
+        .route("/v1/jobs/{id}/log", get(log))
+        .route("/v1/web/code", post(crate::web::code))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
+        .route("/v1/keys", post(key_new).get(key_list))
+        .route("/v1/keys/{id}", delete(key_revoke))
+        // A job must fit one request to the helper.
+        .layer(DefaultBodyLimit::max(MAX_SPEC as usize - 65536))
         .with_state(d)
 }
 
@@ -184,36 +388,43 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let name = match host.rsplit_once(':') {
-        Some((n, port)) if port.parse::<u16>().is_ok() => n,
+    is_local_name(host)
+}
+
+/// Whether `host[:port]` names this machine.
+pub(crate) fn is_local_name(host: &str) -> bool {
+    matches!(without_port(host), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+pub(crate) fn without_port(host: &str) -> &str {
+    match host.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
         _ => host,
-    };
-    matches!(name, "127.0.0.1" | "localhost" | "[::1]")
-}
-
-/// Refuse other host names, so that a web page cannot read us by DNS rebinding.
-async fn local_only(req: Request, next: Next) -> Response {
-    if is_local_host(req.headers()) {
-        next.run(req).await
-    } else {
-        StatusCode::FORBIDDEN.into_response()
     }
 }
 
-fn dashboard(d: Arc<Daemon>, loopback: bool) -> Router {
-    let router = Router::new()
-        .route("/", get(|| async { Html(crate::web::DASHBOARD) }))
-        .route("/v1/status", get(status))
-        .route(
-            "/metrics",
-            get(|State(d): App| async move { crate::web::metrics(&d.status()) }),
-        )
-        .with_state(d);
-    if loopback {
-        router.layer(middleware::from_fn(local_only))
-    } else {
-        router
+/// Serve on `addr` once it is ours: another program holding it, perhaps another
+/// user's, costs only what listens there, and `status` says so.
+async fn listen<F, S>(d: &Arc<Daemon>, addr: String, serve: S)
+where
+    S: FnOnce(TcpListener) -> F + Send + 'static,
+    F: std::future::IntoFuture<IntoFuture: Send> + Send + 'static,
+{
+    let mut bound = TcpListener::bind(&addr).await;
+    if let Err(e) = &bound {
+        eprintln!("vramd: cannot listen on {addr}, will keep trying: {e}");
+        d.unbound.lock().expect("lock").insert(addr.clone());
     }
+    let d = d.clone();
+    tokio::spawn(async move {
+        while bound.is_err() {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            bound = TcpListener::bind(&addr).await;
+        }
+        d.unbound.lock().expect("lock").remove(&addr);
+        eprintln!("vramd: listening on {addr}");
+        let _ = serve(bound.expect("bound")).into_future().await;
+    });
 }
 
 /// Bind everything, then schedule until SIGINT or SIGTERM.
@@ -225,39 +436,63 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     let unix = UnixListener::bind(socket).with_context(|| socket.display().to_string())?;
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600))?;
+        let mode = if daemon.system() { 0o666 } else { 0o600 };
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))?;
     }
 
     let addr = daemon.config.daemon.dashboard.clone();
     if !addr.is_empty() {
-        let tcp = TcpListener::bind(&addr)
-            .await
-            .with_context(|| addr.clone())?;
-        let loopback = tcp.local_addr()?.ip().is_loopback();
-        let app = dashboard(daemon.clone(), loopback);
-        tokio::spawn(async move { axum::serve(tcp, app).await });
-        eprintln!("vramd: dashboard on http://{addr}");
+        let app = crate::web::router(daemon.clone());
+        listen(&daemon, addr, |tcp| axum::serve(tcp, app)).await;
     }
 
     for (cfg, handle) in daemon.handles() {
-        let listener = TcpListener::bind(&cfg.listen)
-            .await
-            .with_context(|| format!("service {}: {}", cfg.name, cfg.listen))?;
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
-        tokio::spawn(crate::gate::serve(
-            listener,
-            cfg.backend,
-            handle,
-            cfg.health_path,
-            Duration::from_secs(cfg.max_hold_s),
-            Duration::from_secs(cfg.response_timeout_s),
-        ));
+        let access = crate::gate::Access {
+            keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
+            backend_key: cfg
+                .backend_key_file
+                .as_ref()
+                .map(|f| {
+                    anyhow::Ok(format!("Bearer {}", std::fs::read_to_string(f)?.trim()).parse()?)
+                })
+                .transpose()
+                .context("backend_key_file")?,
+        };
+        let reserved = [&cfg.resize, &cfg.restore]
+            .into_iter()
+            .flatten()
+            .filter_map(|h| h.path_prefix())
+            .collect();
+        listen(&daemon, cfg.listen, move |tcp| {
+            crate::gate::serve(
+                tcp,
+                cfg.backend,
+                handle,
+                cfg.health_path,
+                reserved,
+                Duration::from_secs(cfg.max_hold_s),
+                Duration::from_secs(cfg.response_timeout_s),
+                access,
+            )
+        })
+        .await;
     }
 
     tokio::spawn(daemon.clone().run());
     let app = control(daemon.clone()).into_make_service_with_connect_info::<Client>();
+    let unix = Capped {
+        socket: unix,
+        max: if daemon.system() {
+            PER_USER
+        } else {
+            Semaphore::MAX_PERMITS
+        },
+        open: HashMap::new(),
+    };
     tokio::spawn(async move { axum::serve(unix, app).await });
     eprintln!("vramd: control socket {}", socket.display());
+    crate::daemon::notify("READY=1");
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {

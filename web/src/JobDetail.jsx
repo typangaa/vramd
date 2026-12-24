@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api, usePoll } from './api.js'
-import { ENDED, canCancel, cleanLog, duration, size, time } from './format.js'
+import { ENDED, canCancel, cleanLog, duration, size, time, vram } from './format.js'
 import { Alert, Badge, CancelButton, Loaded, useAction } from './ui.jsx'
 
 const LOG_LIMIT = 200_000
@@ -28,7 +28,7 @@ export default function JobDetail({ id }) {
             )}
             {canCancel(job) && <p><CancelButton job={job} action={action} /></p>}
             <Facts job={job} />
-            <Log path={`${path}/log`} />
+            {job.kind === 'submit' && <Log path={`${path}/log`} />}
           </>
         )}
       </Loaded>
@@ -42,7 +42,7 @@ function Facts({ job }) {
     ['User', job.user],
     ['Kind', `${job.kind}, ${job.class}`],
     ['GPUs', job.gpus.join(', ') || '—'],
-    ['VRAM', size(job.vram_mib)],
+    ['VRAM', vram(job)],
     ['RAM', size(job.ram_mib)],
     ['CPUs', job.cpus],
     ['Submitted', time(job.submitted_at)],
@@ -51,12 +51,11 @@ function Facts({ job }) {
     ['Run time', job.started_at ? duration(Math.max(end - job.started_at, 0)) : '—'],
     ['Time limit', job.time_limit_s ? duration(job.time_limit_s) : 'none'],
   ]
-  if (job.state === 'queued') facts.push(['Estimated start', time(job.estimated_start_at)])
   return (
     <dl className="facts card">
       {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       <div className="full"><dt>Command</dt><dd><code>{job.cmd.map(quote).join(' ') || '—'}</code></dd></div>
-      <div className="full"><dt>Directory</dt><dd><code>{job.cwd}</code></dd></div>
+      <div className="full"><dt>Directory</dt><dd><code>{job.cwd || '—'}</code></dd></div>
     </dl>
   )
 }
@@ -78,11 +77,12 @@ function useLog(path) {
       try {
         const chunk = await api(offset === null ? path : `${path}?offset=${offset}`, { signal: abort.signal })
         if (abort.signal.aborted) return
+        // A large step in bytes means there is more waiting.
+        if (offset !== null && chunk.next_offset - offset >= 32768) wait = 100
         offset = chunk.next_offset
         text = (text + chunk.data).slice(-LOG_LIMIT)
         setLog({ text, eof: chunk.eof, error: null })
         if (chunk.eof) return
-        if (chunk.data.length >= 32768) wait = 100
       } catch (e) {
         if (abort.signal.aborted) return
         setLog((l) => ({ ...l, error: e.message }))

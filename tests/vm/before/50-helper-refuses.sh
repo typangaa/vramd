@@ -38,7 +38,7 @@ refused "$(start_job 202 "$alice" / '[]' '["true"]' '[["A=B","x"]]')"
 refused "$(start_job 202 "$alice" / '[]' '["true"]' '[["A\nUser","root"]]')"
 refused "$(python3 -c 'print("{\"verb\":\"show\",\"x\":\"" + "a" * 1500000 + "\"}")')"
 eq "helper still up" "$(systemctl is-active vramd-helper)" active
-eq "no unit was made" "$(helper '{"verb":"show"}')" '{"ok":true,"size":0,"offset":0,"len":0}'
+eq "no unit was made" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 
 # Strings that a shell or systemd would expand arrive as they are.
 ok "$(start_job 203 "$alice" /home/alice '[]' \

@@ -2,18 +2,24 @@
 # System mode: the unprivileged daemon. (../vramd.service is the single-user unit.)
 [Unit]
 Description=vramd GPU scheduler
-Requires=vramd-helper.service
+# Not Requires: a helper restart must not restart the daemon.
+Wants=vramd-helper.service
 After=vramd-helper.service
 
 [Service]
+Type=notify
+# Longest one step of the scheduling loop may take: a helper that does not
+# answer is given up after 150 s, twice in the worst case.
+WatchdogSec=360
 User=vramd
 Group=vramd
-ExecStart=/usr/bin/vramd daemon
+ExecStart=/usr/bin/vramd daemon --system
 Environment=PATH=/usr/bin:/bin
 Environment=VRAMD_CONFIG=/etc/vramd/config.toml
 Environment=VRAMD_STATE_DIR=/var/lib/vramd
 Environment=VRAMD_SOCKET=/run/vramd/vramd.sock
 Restart=on-failure
+LimitNOFILE=65536
 StateDirectory=vramd
 StateDirectoryMode=0700
 RuntimeDirectory=vramd

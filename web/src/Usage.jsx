@@ -27,7 +27,7 @@ export default function Usage({ admin }) {
               <strong>{hours(sum(usage.days, 'gpu_hours'))}</strong> GPU-hours ·{' '}
               <strong>{hours(sum(usage.days, 'cpu_hours'))}</strong> CPU-hours
             </p>
-            {admin && <Users users={usage.users} />}
+            {admin && usage.users.length > 0 && <Users users={usage.users} />}
             <Days days={usage.days} />
           </>
         )}

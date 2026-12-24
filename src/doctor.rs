@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use tokio::process::Command;
 
-use crate::config::Config;
+use crate::config::{Config, Control, Service};
+use crate::daemon::entry;
+use crate::probe::GpuInfo;
+use crate::status::Status;
 use crate::{helper, paths, probe};
 
 #[derive(Default)]
@@ -60,10 +63,24 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         Ok(s) => match s.error {
             Some(e) => r.fail(format!("GPU driver: {e}")),
             None if s.gpus.is_empty() => r.warn("no GPU found: only CPU and RAM are scheduled"),
-            None => r.ok(format!("GPU driver answers: {} card(s)", s.gpus.len())),
+            None => {
+                r.ok(format!("GPU driver answers: {} card(s)", s.gpus.len()));
+                for wrong in config.services.iter().flat_map(|c| misfits(c, &s.gpus)) {
+                    r.fail(wrong);
+                }
+            }
         },
     }
+    if !system {
+        unit_checks(&mut r, &config).await;
+    }
     database_check(&mut r, system);
+    // What the running daemon knows to be wrong, such as a port held by another.
+    let socket = paths::client_socket();
+    let asked = crate::client::json::<Status>(&socket, "GET", "/v1/status", vec![]);
+    if let Some(error) = asked.await.ok().and_then(|s| s.error) {
+        r.fail(format!("the daemon reports: {error}"));
+    }
     Ok(i32::from(r.failed))
 }
 
@@ -190,11 +207,8 @@ async fn user_checks(r: &mut Report) {
         r.warn("/proc is mounted with hidepid: the vramd user needs its gid= group to tell whose GPU process is whose");
     }
     for group in ["docker", "lxd", "incus-admin", "disk"] {
-        let found = Command::new("getent").args(["group", group]).output().await;
-        let line = found.map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-        let line = line.unwrap_or_default();
-        let members = line.trim().rsplit(':').next().unwrap_or_default();
-        if !members.is_empty() {
+        // The last field of the entry.
+        if let Some(members) = entry("group", group, 3).filter(|m| !m.is_empty()) {
             r.warn(format!(
                 "group {group} ({members}) can become root, past every limit"
             ));
@@ -222,6 +236,33 @@ fn backend_checks(r: &mut Report, config: &Config, system: bool) {
             }
         } else {
             r.ok(format!("backend of {:?} is not exposed", s.name));
+        }
+    }
+}
+
+/// Cards a service names that are missing or too small for it.
+fn misfits<'a>(s: &'a Service, cards: &'a [GpuInfo]) -> impl Iterator<Item = String> + 'a {
+    s.gpus.iter().filter_map(move |&i| {
+        let why = match cards.iter().find(|g| g.index == i) {
+            None => "does not exist".to_string(),
+            Some(g) if s.vram > g.total_mib => format!("has only {} MiB", g.total_mib),
+            Some(_) => return None,
+        };
+        Some(format!("service {:?} cannot start: card {i} {why}", s.name))
+    })
+}
+
+async fn unit_checks(r: &mut Report, config: &Config) {
+    for s in &config.services {
+        let Control::Systemd { systemd, .. } = &s.control else {
+            continue;
+        };
+        let shown = Command::new("systemctl")
+            .args(["--user", "show", "-p", "LoadState", "--value", systemd])
+            .output()
+            .await;
+        if shown.is_ok_and(|o| o.stdout.starts_with(b"not-found")) {
+            r.fail(format!("service {:?}: no unit {systemd}", s.name));
         }
     }
 }
@@ -268,6 +309,33 @@ fn database_check(r: &mut Report, system: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_services_that_cannot_start() {
+        let config: Config = toml::from_str(
+            r#"[[service]]
+            name = "llm"
+            control = { systemd = "llm.service" }
+            gpus = [0, 1, 5]
+            vram = "20G"
+            listen = "127.0.0.1:1"
+            backend = "127.0.0.1:2""#,
+        )
+        .unwrap();
+        let card = |index, total_mib| GpuInfo {
+            index,
+            uuid: String::new(),
+            name: String::new(),
+            total_mib,
+            free_mib: 0,
+            util_pct: 0,
+        };
+        let cards = [card(0, 24_000), card(1, 16_000)];
+        let wrong: Vec<String> = misfits(&config.services[0], &cards).collect();
+        assert_eq!(wrong.len(), 2, "{wrong:?}");
+        assert!(wrong[0].contains("card 1 has only 16000 MiB"));
+        assert!(wrong[1].contains("card 5 does not exist"));
+    }
 
     #[test]
     fn finds_exposed_listeners() {

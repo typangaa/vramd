@@ -1,13 +1,16 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{bail, Context, Result};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use anyhow::{bail, Result};
+use clap::{Args, Parser, Subcommand};
+use serde_json::Value;
 
-use vramd::config::{parse_mib, Config};
+use vramd::config::{parse_array, parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
+use vramd::policy;
 use vramd::proto::{Ask, Kind};
-use vramd::status::{Past, Status};
+use vramd::status::{Past, Status, Why};
+use vramd::store::DayUsage;
 use vramd::{api, client, daemon::Daemon, doctor, helper, job_exec, paths};
 
 #[derive(Parser)]
@@ -26,6 +29,10 @@ enum Cmd {
     Daemon {
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Multi-user mode: serve every local user and run each one's
+        /// jobs as them through `vramd helper`.
+        #[arg(long)]
+        system: bool,
     },
     /// Wait for resources, then run a command here.
     Run {
@@ -38,9 +45,15 @@ enum Cmd {
     Submit {
         #[command(flatten)]
         job: JobArgs,
-        /// Queue it again if it is preempted.
+        /// Queue it again if it is preempted or the machine reboots.
         #[arg(long)]
         requeue: bool,
+        /// Wait for jobs: ok:ID (it succeeded) or any:ID (it ended), comma-separated.
+        #[arg(long)]
+        after: Option<String>,
+        /// Run N tasks (0 to N-1) or A-B, with %L to run L at once; see VRAMD_ARRAY_INDEX.
+        #[arg(long)]
+        array: Option<String>,
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
     },
@@ -53,6 +66,9 @@ enum Cmd {
         cpus: Option<u32>,
         #[arg(long)]
         ram: Option<String>,
+        /// Longest it may last, e.g. 2h.
+        #[arg(long, value_parser = parse_duration)]
+        time: Option<u64>,
         #[arg(last = true)]
         cmd: Vec<String>,
     },
@@ -75,6 +91,22 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Give a card no new work (nothing running is stopped); without CARD, list them.
+    Drain {
+        /// Index or UUID.
+        gpu: Option<String>,
+        #[arg(long, default_value = "")]
+        reason: String,
+    },
+    /// Let a drained card take work again.
+    Undrain { gpu: String },
+    /// Why a job waits, or how it ended.
+    Why { id: u64 },
+    /// What users reserved: GPU-hours and CPU-hours (admins see everyone).
+    Usage {
+        #[arg(long, default_value_t = 30)]
+        days: u64,
+    },
     /// Manage the daemon's database.
     #[command(subcommand)]
     Admin(Admin),
@@ -84,6 +116,8 @@ enum Cmd {
         #[arg(short, long)]
         follow: bool,
     },
+    /// Print a one-time link that logs you in to the web interface.
+    Web,
     /// Check the configuration file.
     CheckConfig {
         #[arg(long)]
@@ -103,6 +137,9 @@ enum Cmd {
         gpu_proc: PathBuf,
         #[arg(long, default_value = "/dev")]
         dev: PathBuf,
+        /// Services it may start and stop are those named here.
+        #[arg(long, default_value = "/etc/vramd/config.toml")]
+        config: PathBuf,
         /// Start no job for members of this group (repeatable).
         #[arg(long, value_name = "NAME")]
         refuse_group: Vec<String>,
@@ -116,18 +153,25 @@ enum Cmd {
     /// First process of a job; reads it from stdin.
     #[command(hide = true)]
     JobExec,
+    /// Manage keys for the LLM gates.
+    #[command(subcommand)]
+    Key(KeyCmd),
+}
+
+#[derive(Subcommand)]
+enum KeyCmd {
+    /// Make a key and print it once.
+    New,
+    /// List your keys (an admin: all).
+    List,
+    /// Remove a key at once.
+    Revoke { id: i64 },
 }
 
 #[derive(Subcommand)]
 enum Admin {
     /// Write a copy of the database; FILE must not exist.
     Backup { file: PathBuf },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum ClassArg {
-    Interactive,
-    Batch,
 }
 
 #[derive(Args)]
@@ -150,10 +194,13 @@ struct JobArgs {
     #[arg(long)]
     ram: Option<String>,
     #[arg(long, default_value = "batch")]
-    class: ClassArg,
-    /// Higher goes first within a class.
+    class: Class,
+    /// Higher goes first within a class; below 0 goes after the others.
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     priority: i32,
+    /// Longest it may run, e.g. 2h; stopped with its grace after that.
+    #[arg(long, value_parser = parse_duration)]
+    time: Option<u64>,
     #[arg(long)]
     name: Option<String>,
     /// May be stopped when a more important request needs the room.
@@ -171,19 +218,13 @@ impl JobArgs {
         } else {
             GpuSelect::Any(self.gpus.unwrap_or(1))
         };
-        let name = self.name.unwrap_or_else(|| {
-            let first = cmd.first().map(String::as_str).unwrap_or("job");
-            first.rsplit('/').next().unwrap_or(first).to_string()
-        });
+        let name = self.name.unwrap_or_else(|| name_of(&cmd, "job"));
         let vram_mib = self.vram.as_deref().map(size).transpose()?;
         let ram_mib = self.ram.as_deref().map(size).transpose()?;
         Ok(Ask {
             kind,
             name,
-            class: match self.class {
-                ClassArg::Interactive => Class::Interactive,
-                ClassArg::Batch => Class::Batch,
-            },
+            class: self.class,
             priority: self.priority,
             request: Request {
                 exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
@@ -194,11 +235,21 @@ impl JobArgs {
             },
             preemptible: self.preemptible || requeue,
             requeue,
+            time_s: self.time,
+            after: Vec::new(),
+            array: None,
             cmd,
             cwd: String::new(),
             env: Vec::new(),
         })
     }
+}
+
+/// A name taken from a command, cut to what the daemon accepts.
+fn name_of(cmd: &[String], unnamed: &str) -> String {
+    let first = cmd.first().map_or(unnamed, String::as_str);
+    let name = first.rsplit('/').next().unwrap_or(first);
+    name.chars().filter(|c| !c.is_control()).take(32).collect()
 }
 
 /// A size given on the command line. Zero would reserve or limit nothing.
@@ -237,8 +288,8 @@ fn print_status(s: &Status) {
     );
     for v in &s.services {
         println!(
-            "service {}  {}  cards {:?}  {} in flight, {} waiting  {}",
-            v.name, v.state, v.gpus, v.in_flight, v.waiting, v.detail
+            "service {}  {}  cards {:?}  {}/{} MiB  {} in flight, {} waiting  {}",
+            v.name, v.state, v.gpus, v.current_mib, v.vram_mib, v.in_flight, v.waiting, v.detail
         );
     }
     for j in &s.jobs {
@@ -249,49 +300,33 @@ fn print_status(s: &Status) {
     }
 }
 
-async fn follow(socket: &std::path::Path, id: u64, follow: bool) -> Result<()> {
-    use std::io::{Read, Seek, Write};
-    let mut position = 0;
-    loop {
-        let status: Status = client::json(socket, "GET", "/v1/status", Vec::new()).await?;
-        let job = status
-            .jobs
-            .iter()
-            .find(|j| j.id == id)
-            .context("no such job")?;
-        let path = job.log.as_ref().context("only submitted jobs have logs")?;
-        let ended = matches!(job.state.as_str(), "done" | "failed");
-        if let Ok(mut file) = std::fs::File::open(path) {
-            file.seek(std::io::SeekFrom::Start(position))?;
-            let mut chunk = Vec::new();
-            position += file.read_to_end(&mut chunk)? as u64;
-            std::io::stdout().write_all(&chunk)?;
-            std::io::stdout().flush()?;
-        }
-        if !follow || ended {
-            return Ok(());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-}
-
 async fn dispatch(cli: Cli) -> Result<i32> {
-    let socket = cli.socket.unwrap_or_else(paths::socket);
+    let socket = cli.socket.clone().unwrap_or_else(paths::client_socket);
     match cli.command {
-        Cmd::Daemon { config } => {
+        Cmd::Daemon { config, system } => {
             let config = Config::load(&config.unwrap_or_else(paths::config))?;
-            let daemon = Daemon::new(config, paths::state_dir())?;
-            api::serve(daemon, &socket).await?;
+            let daemon = Daemon::new(config, paths::state_dir(), system)?;
+            api::serve(daemon, &cli.socket.unwrap_or_else(paths::socket)).await?;
         }
         Cmd::Run { job, cmd } => {
             return client::lease(&socket, job.ask(Kind::Run, cmd, false)?).await;
         }
-        Cmd::Submit { job, requeue, cmd } => {
+        Cmd::Submit {
+            job,
+            requeue,
+            after,
+            array,
+            cmd,
+        } => {
             let mut ask = job.ask(Kind::Submit, cmd, requeue)?;
+            ask.after = after
+                .map_or(Ok(Vec::new()), |a| policy::parse_after(&a))
+                .map_err(anyhow::Error::msg)?;
+            ask.array = array.as_deref().map(parse_array).transpose()?;
             ask.cwd = std::env::current_dir()?.display().to_string();
             ask.env = std::env::vars_os()
                 .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .filter(|(k, _)| k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|(k, _)| job_exec::env_name(k))
                 .collect();
             let body = serde_json::to_vec(&ask)?;
             let reply: serde_json::Value = client::json(&socket, "POST", "/v1/jobs", body).await?;
@@ -301,6 +336,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             gpu,
             cpus,
             ram,
+            time,
             cmd,
         } => {
             if gpu.is_empty() {
@@ -308,10 +344,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             }
             let ask = Ask {
                 kind: Kind::Hold,
-                name: cmd.first().map_or_else(
-                    || "hold".into(),
-                    |c| c.rsplit('/').next().unwrap_or(c).to_string(),
-                ),
+                name: name_of(&cmd, "hold"),
                 class: Class::Interactive,
                 priority: 0,
                 request: Request {
@@ -323,6 +356,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 },
                 preemptible: false,
                 requeue: false,
+                time_s: time,
+                after: Vec::new(),
+                array: None,
                 cmd,
                 cwd: String::new(),
                 env: Vec::new(),
@@ -365,12 +401,62 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Cmd::Drain { gpu: None, .. } => {
+            let list: Value = client::json(&socket, "GET", "/v1/drains", Vec::new()).await?;
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        }
+        Cmd::Drain {
+            gpu: Some(gpu),
+            reason,
+        } => {
+            let body = serde_json::to_vec(&[gpu, reason])?;
+            client::call(&socket, "POST", "/v1/drains", body).await?;
+        }
+        Cmd::Undrain { gpu } => {
+            client::call(&socket, "DELETE", &format!("/v1/drains/{gpu}"), Vec::new()).await?;
+        }
+        Cmd::Why { id } => {
+            let path = format!("/v1/jobs/{id}/why");
+            let w: Why = client::json(&socket, "GET", &path, Vec::new()).await?;
+            println!("job {id}: {}, {}", w.state, w.detail);
+            if let Some(s) = w.score {
+                println!(
+                    "score {:.2} (fair share {:.2}, waiting {:.2})",
+                    s.total, s.fair, s.age
+                );
+            }
+        }
+        Cmd::Usage { days } => {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let since = now.as_secs().saturating_sub(days.saturating_mul(86_400));
+            let path = format!("/v1/usage?since={since}");
+            let rows: Vec<DayUsage> = client::json(&socket, "GET", &path, Vec::new()).await?;
+            let mut sums = std::collections::BTreeMap::<&str, (u64, u64)>::new();
+            for r in &rows {
+                let sum = sums.entry(&r.user).or_default();
+                *sum = (sum.0 + r.gpu_s, sum.1 + r.cpu_s);
+            }
+            let hours = |s: u64| s as f64 / 3600.0;
+            for (user, (gpu, cpu)) in sums {
+                println!(
+                    "{user:<16} {:>9.1} GPU-h {:>9.1} CPU-h",
+                    hours(gpu),
+                    hours(cpu)
+                );
+            }
+        }
         Cmd::Admin(Admin::Backup { file }) => {
             let path = std::env::current_dir()?.join(file);
             let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
             client::call(&socket, "POST", "/v1/admin/backup", body).await?;
         }
-        Cmd::Logs { id, follow: f } => follow(&socket, id, f).await?,
+        Cmd::Web => {
+            let v: serde_json::Value =
+                client::json(&socket, "POST", "/v1/web/code", Vec::new()).await?;
+            eprintln!("Open this link in your browser within 5 minutes; it works once:");
+            println!("{}", v["url"].as_str().unwrap_or_default());
+        }
+        Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
         Cmd::CheckConfig { config } => {
             let path = config.unwrap_or_else(paths::config);
             let c = Config::load(&path)?;
@@ -380,6 +466,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Helper {
             gpu_proc,
             dev,
+            config,
             refuse_group,
             enforce_devices,
             always,
@@ -389,9 +476,22 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 log_dir: helper::LOG_DIR.into(),
                 gpu_proc,
                 dev,
+                config,
                 enforce: enforce_devices.then_some(always),
             };
             helper::run(settings, &refuse_group).await?;
+        }
+        Cmd::Key(KeyCmd::New) => {
+            let (_, key): (i64, String) = client::json(&socket, "POST", "/v1/keys", vec![]).await?;
+            println!("{key}");
+        }
+        Cmd::Key(KeyCmd::List) => {
+            let keys: Vec<(i64, u32)> = client::json(&socket, "GET", "/v1/keys", vec![]).await?;
+            keys.iter()
+                .for_each(|(id, uid)| println!("{id:>4}  uid {uid}"));
+        }
+        Cmd::Key(KeyCmd::Revoke { id }) => {
+            client::call(&socket, "DELETE", &format!("/v1/keys/{id}"), vec![]).await?;
         }
         Cmd::JobExec => {
             let (code, e) = job_exec::run();
@@ -404,7 +504,13 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match dispatch(Cli::parse()).await {
+    let cli = Cli::parse();
+    // `vramd status | head` ends quietly, not with a panic.
+    if matches!(cli.command, Cmd::Status { .. } | Cmd::History { .. }) {
+        // SAFETY: restores the default before anything is written.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
+    match dispatch(cli).await {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("vramd: {e:#}");

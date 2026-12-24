@@ -48,28 +48,32 @@ pub(super) fn open_store(dir: &Path) -> Result<Store> {
 
 /// The unfinished jobs as they are now. `rebooted` says that the machine, and
 /// so every process, is new since they were recorded.
-pub(super) fn restore(store: &Store, dir: &Path, rebooted: bool) -> Result<BTreeMap<u64, Job>> {
+pub(super) fn restore(
+    store: &Store,
+    log: impl Fn(u64, u32) -> PathBuf,
+    rebooted: bool,
+) -> Result<BTreeMap<u64, Job>> {
     let jobs = store.live()?.into_iter().map(|rec| {
         let id = rec.id;
         let mut job = Job::new(rec, None);
-        let rec = &mut job.rec;
+        let rec = &job.rec;
         let submit = rec.ask.kind == Kind::Submit;
-        // Recorded as started, but its output was never opened: it never ran.
-        let unstarted =
-            submit && rec.state == State::Running && !dir.join(format!("jobs/{id}.log")).exists();
-        let interrupted = rebooted && rec.state.holds() && !rec.cancelled;
+        // Recorded as started, but it never ran: no output, or (a requeued job
+        // has a log) the marker of `grant` is still there. System mode tells by
+        // the unit, in `reap`.
+        let log = log(id, rec.uid);
+        let unstarted = submit
+            && rec.state == State::Running
+            && (!log.exists() || log.with_extension("new").exists());
+        let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
-            rec.state = State::Failed;
-            rec.detail = "lost in a reboot".into();
+            job.fail("lost in a reboot");
         } else if unstarted || (interrupted && rec.ask.requeue) {
-            rec.state = State::Queued;
-            rec.gpus.clear();
-            rec.detail = match unstarted {
-                true => "queued again: it had not started".into(),
-                false => "queued again after a reboot".into(),
-            };
+            job.requeue(match unstarted {
+                true => "queued again: it had not started",
+                false => "queued again after a reboot",
+            });
             job.spawned = false;
-            job.stop_since = None;
         }
         (id, job)
     });
@@ -84,9 +88,27 @@ impl Daemon {
         seen.unwrap_or_else(|| !self.exit_path(job.rec.id).exists())
     }
 
-    fn stop_unit(&self, job: &Job, force: bool) {
+    pub(super) fn stop_unit(&self, job: &Job, force: bool) {
         let (runner, unit) = (self.runner.clone(), job.unit());
         tokio::spawn(async move { runner.stop(&unit, force).await });
+    }
+
+    /// Tell a running job to leave, however it is run.
+    pub(super) fn revoke(&self, job: &mut Job, why: &str) {
+        job.stop(why);
+        job.send(Event::Revoke {
+            grace_s: self.config.daemon.grace_s,
+        });
+        if job.rec.ask.kind == Kind::Submit {
+            self.stop_unit(job, false);
+        }
+    }
+
+    /// Stop the command of a client that is gone.
+    pub(super) fn abandon(&self, job: &mut Job) {
+        job.rec.state = State::Stopping;
+        job.stop_since = Some(Instant::now());
+        self.stop_unit(job, false);
     }
 
     /// Notice ended jobs and kill those that outstayed their grace.
@@ -100,10 +122,22 @@ impl Daemon {
                 && job.exit.is_none()
                 && job.rec.client.is_some_and(Peer::alive);
             if attached && job.rec.state == State::Queued && job.events.is_none() && !away {
-                job.rec.state = State::Failed;
-                job.rec.detail = "client went away before it started".into();
+                job.fail("client went away before it started");
             }
             if !job.rec.state.holds() {
+                continue;
+            }
+            let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
+            // One that has ended (perhaps while we were away) did not outstay it.
+            // A listening client is proof too: a bare hold has no unit in user mode.
+            let live = job.exit.is_none()
+                && (job.events.is_some()
+                    || (attached || job.spawned) && self.alive(job, Some(usage)));
+            if live
+                && job.rec.state == State::Running
+                && job.rec.time_limit_s.is_some_and(|t| ran > t)
+            {
+                self.revoke(job, TIMEOUT);
                 continue;
             }
             let overdue = job.stop_since.is_some_and(|t| t.elapsed() > grace);
@@ -117,11 +151,10 @@ impl Daemon {
                     if job.events.is_some() || away {
                         continue;
                     }
-                    if alive && !job.rec.ask.cmd.is_empty() {
+                    // A bare hold's scope, unlike a lease, may outlive its connection.
+                    if alive && (self.system || !job.rec.ask.cmd.is_empty()) {
                         // Its client died while we were away.
-                        job.rec.state = State::Stopping;
-                        job.stop_since = Some(Instant::now());
-                        self.stop_unit(job, false);
+                        self.abandon(job);
                     } else {
                         job.settle();
                     }
@@ -137,8 +170,15 @@ impl Daemon {
             if !job.spawned {
                 continue;
             }
+            let seen = usage.get(&job.unit());
             if self.alive(job, Some(usage)) {
+                let max = self.config.daemon.max_log;
+                let size = self.log_bytes(job, seen);
                 if overdue {
+                    self.stop_unit(job, true);
+                } else if max > 0 && job.rec.state == State::Running && size > max << 20 {
+                    job.stop(LOG_OVER);
+                    // At once: a job that ignores SIGTERM would fill the disk meanwhile.
                     self.stop_unit(job, true);
                 }
                 continue;
@@ -147,17 +187,28 @@ impl Daemon {
                 // Still `running` on disk, so queued again after the reboot.
                 continue;
             }
-            job.exit = std::fs::read_to_string(self.exit_path(job.rec.id))
-                .ok()
-                .and_then(|t| t.trim().parse().ok());
+            // The helper reports the end of a unit; otherwise the wrapper did.
+            job.exit = seen.and_then(|u| u.exit).or_else(|| {
+                let text = std::fs::read_to_string(self.exit_path(job.rec.id)).ok()?;
+                text.trim().parse().ok()
+            });
             job.spawned = false;
             job.stop_since = None;
-            if job.preempted() && !job.rec.cancelled && job.rec.ask.requeue {
-                job.rec.state = State::Queued;
-                job.rec.gpus.clear();
-                job.rec.detail = "preempted, queued again".into();
+            // The helper knows no unit of it, and an old log proves nothing: a
+            // requeued job may have been recorded as started just before a crash.
+            let unknown = self.system && seen.is_some_and(|u| u.exit.is_none());
+            let requeue = job.rec.ask.requeue && !job.rec.cancelled && !job.at_fault();
+            if requeue && (job.preempted() || unknown) {
+                job.requeue(match unknown && !job.preempted() {
+                    true => "queued again: it had not started",
+                    false => "preempted, queued again",
+                });
             } else {
                 job.settle();
+                if seen.is_some_and(|u| u.out_of_memory) && !job.rec.cancelled {
+                    let limit = job.rec.limits.ram_mib;
+                    job.fail(format!("out of memory (RAM limit {limit} MiB)"));
+                }
             }
         }
     }

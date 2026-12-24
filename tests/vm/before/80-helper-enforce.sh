@@ -18,13 +18,12 @@ devices() { helper "{\"verb\":\"devices\",\"cards\":$1}"; }
 acls() { python3 -c 'import os,sys; print([os.listxattr(p) for p in sys.argv[1:]])' $dev/*; }
 
 # Off: the verb changes nothing.
-eq "reply when off" "$(devices '{}')" '{"ok":true,"size":0,"offset":0,"len":0}'
+eq "reply when off" "$(devices '{}')" '{"ok":true,"offset":0,"len":0}'
 eq "modes when off" "$(stat -c %a $dev/* | sort -u)" 666
 eq "ACLs when off" "$(acls)" '[[], [], []]'
 
 sed -i '/^ExecStart=\/usr/ s/$/ --enforce-devices --always carol/' "$conf"
-systemctl daemon-reload && systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 # Closed from the start, before the daemon has said anything.
 eq "alice without a lease" "$(probe alice)" "$closed"
 eq "alice from systemd-run --user" "$(in_session alice)" "$closed"
@@ -49,7 +48,7 @@ eq "always user next to it" "$(probe carol)" "$all"
 chmod 660 $dev/*
 eq "after chmod" "$(probe alice)" "$card_a"
 
-eq "release" "$(devices '{}')" '{"ok":true,"size":0,"offset":0,"len":0,"enforced":true}'
+eq "release" "$(devices '{}')" '{"ok":true,"offset":0,"len":0,"enforced":true}'
 eq "alice after the lease" "$(probe alice)" "$closed"
 eq "always user after it" "$(probe carol)" "$all"
 
@@ -67,13 +66,11 @@ eq "revoked after kill -9" "$(probe alice)" "$closed"
 remake() { rm "$dev/nvidia$1" && mknod -m 666 "$dev/nvidia$1" c 195 "$1"; }
 remake 0
 eq "a new node is open" "$(probe alice | sed -n 2p)" "nvidia0 ENXIO"
-systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 eq "closed after restart" "$(probe alice)" "$closed"
 # Created closed, as with the driver set to 0660: `always` users get in too.
 remake 0 && chmod 660 $dev/nvidia0
-systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 eq "always user, closed new node" "$(probe carol)" "$all"
 remake 0 && remake 1
 devices "$lease" >/dev/null

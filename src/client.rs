@@ -12,8 +12,8 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 
-use crate::proto::{Ask, Event, Kind};
-use crate::runner::{self, Limits};
+use crate::proto::{Ask, Event, Grant, Kind};
+use crate::runner::{self, Runner};
 
 /// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
@@ -95,12 +95,18 @@ impl Events {
     }
 }
 
-struct Grant {
-    id: u64,
-    unit: String,
-    gpus: Vec<u32>,
-    env: Vec<(String, String)>,
-    limits: Limits,
+/// Print a submitted job's output, with `follow` until it ends.
+pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
+    use std::io::Write;
+    let path = format!("/v1/jobs/{id}/log?follow={follow}");
+    let mut body = call(socket, "GET", &path, Vec::new()).await?.into_body();
+    while let Some(frame) = body.frame().await {
+        if let Ok(data) = frame.context("the log was cut off")?.into_data() {
+            std::io::stdout().write_all(&data)?;
+            std::io::stdout().flush()?;
+        }
+    }
+    Ok(())
 }
 
 /// Take the lease up again, waiting for the daemon to come back. Fails when it
@@ -117,42 +123,21 @@ async fn reattach(socket: &Path, id: u64, waiting: bool) -> Result<Events> {
     }
 }
 
-/// `None` when the daemon has gone. `job` is filled in once known.
-async fn wait_for_grant(events: &mut Events, job: &mut u64) -> Result<Option<Grant>> {
-    while let Some(event) = events.next().await {
-        match event {
-            Event::Queued { id } => {
-                *job = id;
-                eprintln!("vramd: job {id} queued");
-            }
-            Event::Waiting { reason } => eprintln!("vramd: {reason}"),
-            Event::Granted {
-                unit,
-                gpus,
-                env,
-                limits,
-            } => {
-                return Ok(Some(Grant {
-                    id: *job,
-                    unit,
-                    gpus,
-                    env,
-                    limits,
-                }))
-            }
-            Event::Revoke { .. } => bail!("cancelled"),
-            Event::Ping => {}
-        }
-    }
-    Ok(None)
-}
-
-/// The grant, riding out a restart of the daemon.
-async fn granted(socket: &Path, events: &mut Events) -> Result<Grant> {
+/// The job's id and grant, riding out a restart of the daemon.
+async fn granted(socket: &Path, events: &mut Events) -> Result<(u64, Grant)> {
     let mut job = 0;
     loop {
-        if let Some(grant) = wait_for_grant(events, &mut job).await? {
-            return Ok(grant);
+        while let Some(event) = events.next().await {
+            match event {
+                Event::Queued { id } => {
+                    job = id;
+                    eprintln!("vramd: job {id} queued");
+                }
+                Event::Waiting { reason } => eprintln!("vramd: {reason}"),
+                Event::Granted(grant) => return Ok((job, grant)),
+                Event::Revoke { .. } => bail!("cancelled"),
+                Event::Ping => {}
+            }
         }
         if job == 0 {
             bail!("lost the daemon while waiting");
@@ -172,7 +157,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let mut events = Events::new(res);
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
-    let grant = tokio::select! {
+    let (id, grant) = tokio::select! {
         g = granted(socket, &mut events) => g?,
         _ = interrupt.recv() => return Ok(130),
         _ = terminate.recv() => return Ok(143),
@@ -191,7 +176,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
                         eprintln!("vramd: lost the daemon; still holding");
                     }
                 },
-                again = reattach(socket, grant.id, false), if !connected => {
+                again = reattach(socket, id, false), if !connected => {
                     events = again?;
                     connected = true;
                 }
@@ -201,7 +186,8 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
     }
 
-    let systemd = std::env::var_os("VRAMD_NO_SYSTEMD").is_none();
+    // An adopted client is limited already, and so is what it starts.
+    let systemd = !grant.adopted && std::env::var_os("VRAMD_NO_SYSTEMD").is_none();
     let argv = runner::pinned(&grant.limits, &ask.cmd);
     let mut command = if systemd {
         let mut c = Command::new("systemd-run");
@@ -240,11 +226,11 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
             status = child.wait() => break status?,
             // Ctrl-C reaches the child from the terminal by itself.
             _ = interrupt.recv() => {}
-            _ = terminate.recv() => send_signal(systemd, &grant.unit, pid, libc::SIGTERM).await,
+            _ = terminate.recv() => send_signal(systemd, &grant, pid, libc::SIGTERM).await,
             e = events.next(), if connected => match e {
                 Some(Event::Revoke { grace_s }) => {
                     eprintln!("vramd: told to make room; stopping in {grace_s}s");
-                    send_signal(systemd, &grant.unit, pid, libc::SIGTERM).await;
+                    send_signal(systemd, &grant, pid, libc::SIGTERM).await;
                     kill_at = Some(tokio::time::Instant::now() + Duration::from_secs(grace_s));
                 }
                 Some(_) => {}
@@ -253,7 +239,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
                     eprintln!("vramd: lost the daemon; the command keeps running");
                 }
             },
-            again = reattach(socket, grant.id, false), if !connected && !refused => match again {
+            again = reattach(socket, id, false), if !connected && !refused => match again {
                 Ok(stream) => {
                     events = stream;
                     connected = true;
@@ -266,7 +252,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
             () = tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)),
                 if kill_at.is_some() =>
             {
-                send_signal(systemd, &grant.unit, pid, libc::SIGKILL).await;
+                send_signal(systemd, &grant, pid, libc::SIGKILL).await;
                 kill_at = None;
             }
         }
@@ -278,7 +264,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     // Tell the daemon while we still hold the lease: without this the job
     // counts as failed. It may be restarting, so try for a while.
     let report = async {
-        let path = format!("/v1/jobs/{}/exit", grant.id);
+        let path = format!("/v1/jobs/{id}/exit");
         let body = serde_json::to_vec(&serde_json::json!({ "code": code }))?;
         while let Err(e) = call(socket, "POST", &path, body.clone()).await {
             if e.to_string().starts_with('4') {
@@ -292,14 +278,31 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     Ok(code)
 }
 
-async fn send_signal(systemd: bool, unit: &str, pid: i32, sig: i32) {
+/// Signal the command: its whole unit or scope where there is one.
+async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     if systemd {
-        let _ = Command::new("systemctl")
-            .args(["--user", "kill", "-s", &sig.to_string(), unit])
-            .output()
-            .await;
-    } else if pid > 1 {
-        // SAFETY: kill() has no memory effects.
-        unsafe { libc::kill(pid, sig) };
+        let force = sig == libc::SIGKILL;
+        let _ = Runner::Systemd.stop(&grant.unit, force).await;
+        return;
     }
+    let peers = grant.adopted.then(|| scope_peers(&grant.unit)).flatten();
+    for pid in peers.unwrap_or_else(|| vec![pid]) {
+        if pid > 1 {
+            // SAFETY: kill() has no memory effects.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+}
+
+/// The other processes in our scope, if we are in `unit`.
+fn scope_peers(unit: &str) -> Option<Vec<i32>> {
+    let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let group = group.trim_end().strip_prefix("0::")?;
+    if !group.ends_with(&format!("/{unit}")) {
+        return None;
+    }
+    let procs = std::fs::read_to_string(format!("/sys/fs/cgroup{group}/cgroup.procs")).ok()?;
+    let me = std::process::id() as i32;
+    let others = procs.lines().filter_map(|l| l.parse().ok());
+    Some(others.filter(|&p| p != me).collect())
 }

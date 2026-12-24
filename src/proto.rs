@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Class, Request};
+use crate::policy::After;
 use crate::runner::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,16 +15,6 @@ pub enum Kind {
     Submit,
     /// Cards held for a person.
     Hold,
-}
-
-impl Kind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Kind::Run => "run",
-            Kind::Submit => "submit",
-            Kind::Hold => "hold",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +31,15 @@ pub struct Ask {
     /// Go back into the queue after being preempted (submit only).
     #[serde(default)]
     pub requeue: bool,
+    /// Seconds it may run; the user's default when left out.
+    #[serde(default)]
+    pub time_s: Option<u64>,
+    /// Jobs to wait for (submit only).
+    #[serde(default)]
+    pub after: Vec<(After, u64)>,
+    /// First and last task index, and how many may run at once (submit only).
+    #[serde(default)]
+    pub array: Option<(u32, u32, u32)>,
     #[serde(default)]
     pub cmd: Vec<String>,
     #[serde(default)]
@@ -48,24 +48,25 @@ pub struct Ask {
     pub env: Vec<(String, String)>,
 }
 
+/// What a granted client runs its command with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Grant {
+    pub unit: String,
+    pub gpus: Vec<u32>,
+    pub env: Vec<(String, String)>,
+    pub limits: Limits,
+    /// System mode: the client is already in its limited scope.
+    #[serde(default)]
+    pub adopted: bool,
+}
+
 /// One line of the lease stream.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "lowercase")]
 pub enum Event {
-    Queued {
-        id: u64,
-    },
-    Waiting {
-        reason: String,
-    },
-    Granted {
-        unit: String,
-        gpus: Vec<u32>,
-        env: Vec<(String, String)>,
-        limits: Limits,
-    },
-    Revoke {
-        grace_s: u64,
-    },
+    Queued { id: u64 },
+    Waiting { reason: String },
+    Granted(Grant),
+    Revoke { grace_s: u64 },
     Ping,
 }

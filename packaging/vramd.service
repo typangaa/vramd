@@ -3,6 +3,9 @@
 Description=vramd GPU scheduler
 
 [Service]
+Type=notify
+# nvidia-smi and systemctl are each given up after 10 s.
+WatchdogSec=120
 ExecStart=%h/.local/bin/vramd daemon
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure

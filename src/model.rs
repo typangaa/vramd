@@ -9,12 +9,15 @@ pub const MAX_CPUS: u32 = 1 << 16;
 pub const MAX_CARDS: u32 = 1 << 10;
 
 /// Priority class. Smaller is more important.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, clap::ValueEnum,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Class {
     /// A person at the keyboard. Never preempted.
     Interactive,
     /// A long-running server such as an LLM.
+    #[value(skip)]
     Service,
     /// Renders, training, encodes.
     Batch,

@@ -17,17 +17,19 @@ clap = { version = "4", features = ["derive", "env"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1", "server-graceful"] }
+indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["time"] }
 toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
-serde_json = "1"
+tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 lto = true

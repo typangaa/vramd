@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -34,7 +36,10 @@ impl Daemon {
 
     /// `tools` are stand-ins put first in `PATH`, see [`command`].
     fn start_with(config: &str, tools: &[(&str, &str)]) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::start_in(tempfile::tempdir().unwrap(), config, tools)
+    }
+
+    fn start_in(dir: tempfile::TempDir, config: &str, tools: &[(&str, &str)]) -> Self {
         for (name, script) in tools {
             use std::os::unix::fs::PermissionsExt;
             let bin = dir.path().join("bin");
@@ -117,7 +122,12 @@ fn command(dir: &Path) -> Command {
         .env("VRAMD_STATE_DIR", dir.join("state"))
         .env("VRAMD_SOCKET", dir.join("sock"))
         .env("VRAMD_CONFIG", dir.join("config.toml"))
+        .env("VRAMD_FAKE_USERS", "1")
         .current_dir(dir);
+    let notify = dir.join("notify");
+    if notify.exists() {
+        c.env("NOTIFY_SOCKET", notify);
+    }
     let bin = dir.join("bin");
     if bin.exists() {
         let path = std::env::var("PATH").unwrap_or_default();
@@ -234,15 +244,21 @@ fn free_port() -> String {
 }
 
 fn backend() -> String {
+    backend_while(Arc::new(true.into()))
+}
+
+/// Healthy for as long as `up` says so.
+fn backend_while(up: Arc<std::sync::atomic::AtomicBool>) -> String {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let mut stream = stream;
+            let up = up.clone();
             std::thread::spawn(move || {
                 let mut buf = [0; 4096];
-                if stream.read(&mut buf).unwrap_or(0) > 0 {
+                if stream.read(&mut buf).unwrap_or(0) > 0 && up.load(SeqCst) {
                     let _ = stream.write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
                     );
@@ -512,33 +528,7 @@ fn a_failing_nvidia_smi_leaves_cpu_work_alone() {
 
 #[test]
 fn a_failing_systemctl_stops_neither_grants_nor_reaping_nor_sigkill() {
-    // Enough of systemd: `run` starts a process group, `kill` signals it, and
-    // `show` fails while the file `broken` exists.
-    let run = r#"#!/bin/sh
-dir=$(dirname "$0")
-for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
-while [ "$1" != -- ]; do shift; done; shift
-n=$#
-while [ $n -gt 0 ]; do
-  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
-done
-setsid "$@" >/dev/null 2>&1 &
-echo $! > "$dir/$unit.pid"
-"#;
-    let ctl = r#"#!/bin/sh
-dir=$(dirname "$0")
-case $2 in
-  show)
-    [ -e "$dir/broken" ] && exit 1
-    shift 8
-    for u; do
-      state=inactive
-      kill -0 "$(cat "$dir/$u.pid")" 2>/dev/null && state=active
-      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
-    done ;;
-  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
-esac
-"#;
+    let (run, ctl) = (SYSTEMD_RUN, SYSTEMCTL);
     let d = Daemon::start_with(PLAIN, &[("systemd-run", run), ("systemctl", ctl)]);
     std::fs::write(d.path("bin/broken"), "").unwrap();
     let quick = d.submit(&["--no-gpu"], "true");
@@ -1048,4 +1038,1543 @@ fn version_1_state_is_set_aside_but_unfinished_jobs_are_not_dropped() {
     d.until("daemon up", |_| true);
     assert_eq!(d.submit(&["--no-gpu"], "true"), 42);
     assert!(state.join("jobs.json.v1").exists() && !state.join("jobs.json").exists());
+}
+
+/// One raw request as user `uid`; uid 0 is an admin. Only the status line and
+/// the body matter, so no two answers differ by their date.
+fn request(d: &Daemon, uid: u32, method: &str, path: &str, body: &str) -> String {
+    use std::io::{Read, Write};
+    let mut s = std::os::unix::net::UnixStream::connect(d.path("sock")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: vramd\r\nx-vramd-uid: {uid}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let _ = s.write_all(body.as_bytes());
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    format!("{}\n{body}", head.lines().next().unwrap_or(""))
+}
+
+const ALICE: u32 = 2001;
+const BOB: u32 = 2002;
+
+#[test]
+fn every_route_answers_only_for_your_own_jobs() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let submit = |uid, name: &str, script: &str, priority: i32| {
+        let body = format!(
+            r#"{{"kind":"submit","name":"{name}","class":"batch","priority":{priority},"cmd":["sh","-c","{script}"],"cwd":"/","env":[["SECRET","hunter2"]],"request":{{"gpus":{{"pinned":[0]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}}}"#
+        );
+        request(&d, uid, "POST", "/v1/jobs", &body)
+    };
+    assert!(submit(
+        ALICE,
+        "alices-secret-name",
+        "echo alices-output; sleep 30",
+        0
+    )
+    .contains("\"id\":1"));
+    assert!(submit(ALICE, "alices-waiting", "true", 0).contains("\"id\":2"));
+    d.until("started", |_| {
+        d.output(&["logs", "1"]).1.contains("alices-output")
+    });
+
+    // Bob learns that a card is taken, and nothing else.
+    let seen = request(&d, BOB, "GET", "/v1/status", "");
+    for secret in ["alice", "hunter2", "2001", "jobs/1.log", "submit"] {
+        assert!(!seen.contains(secret), "{secret}: {seen}");
+    }
+    let s: Value = serde_json::from_str(seen.split_once('\n').unwrap().1).unwrap();
+    assert_eq!(jobs(&s), 1, "{s}");
+    let taken = &s["jobs"][0];
+    assert_eq!(
+        (&taken["id"], &taken["state"]),
+        (&0.into(), &"running".into())
+    );
+    assert!(request(&d, BOB, "GET", "/v1/history?limit=100", "").ends_with("[]"));
+
+    // Acting on her jobs, running or queued, answers as for one that never was.
+    for (method, path, body) in [
+        ("DELETE", "/v1/jobs/{}", ""),
+        ("POST", "/v1/jobs/{}/exit", r#"{"code":0}"#),
+        ("GET", "/v1/jobs/{}/log", ""),
+        ("GET", "/v1/jobs/{}/log?follow=true", ""),
+        ("GET", "/v1/jobs/{}/why", ""),
+        ("POST", "/v1/lease/{}", r#"{"waiting":false}"#),
+    ] {
+        let none = request(&d, BOB, method, &path.replace("{}", "999"), body);
+        assert!(
+            none.starts_with("HTTP/1.1 400") && none.contains("no such job"),
+            "{none}"
+        );
+        for id in ["1", "2"] {
+            let hers = request(&d, BOB, method, &path.replace("{}", id), body);
+            assert_eq!(hers, none, "{method} {path} {id}");
+        }
+    }
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+
+    // Admin only.
+    let copy = format!(r#"{{"path":"{}"}}"#, d.path("copy.db").display());
+    assert!(request(&d, BOB, "POST", "/v1/admin/backup", &copy).contains("only an admin"));
+    assert!(!d.path("copy.db").exists());
+    assert!(submit(BOB, "x", "true", 1).contains("needs an admin"));
+    let lease = r#"{"kind":"run","name":"x","class":"batch","priority":1,"cmd":["true"],"request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
+    assert!(request(&d, BOB, "POST", "/v1/lease", lease).contains("needs an admin"));
+
+    // Hers to see and end.
+    assert!(request(&d, ALICE, "GET", "/v1/status", "").contains("alices-waiting"));
+    assert!(request(&d, ALICE, "GET", "/v1/jobs/1/log", "").contains("alices-output"));
+    assert!(request(&d, ALICE, "DELETE", "/v1/jobs/2", "").starts_with("HTTP/1.1 204"));
+    assert!(request(&d, ALICE, "GET", "/v1/history?limit=100", "").contains("alices-waiting"));
+    // And an admin's.
+    assert!(request(&d, 0, "GET", "/v1/status", "").contains("alices-secret-name"));
+    assert!(request(&d, 0, "POST", "/v1/admin/backup", &copy).starts_with("HTTP/1.1 204"));
+    assert!(request(&d, 0, "DELETE", "/v1/jobs/1", "").starts_with("HTTP/1.1 204"));
+    d.job_state(1, "failed");
+}
+
+#[test]
+fn oversized_requests_and_names_are_refused() {
+    let d = Daemon::start(PLAIN);
+    let cpu = r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}"#;
+    let huge = ask(cpu).replace("\"true\"", &format!("\"{}\"", "a".repeat(1 << 20)));
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &huge).starts_with("HTTP/1.1 413"));
+    for name in ["n".repeat(129), "a\\u001b[2J".into()] {
+        let body = ask(cpu).replace("\"name\":\"x\"", &format!("\"name\":\"{name}\""));
+        assert!(request(&d, BOB, "POST", "/v1/jobs", &body).contains("the name must"));
+    }
+    assert_eq!(jobs(&d.status().unwrap()), 0);
+}
+
+#[test]
+fn logs_follow_to_the_end_and_a_log_too_large_stops_the_job() {
+    let d = Daemon::start("[daemon]\ndashboard = ''\ngrace_s = 2\nmax_log = '1M'\n");
+    let id = d.submit(&["--no-gpu"], "echo one; sleep 1; echo two");
+    let (code, out) = d.output(&["logs", "-f", &id.to_string()]);
+    assert_eq!((code, out.as_str()), (0, "one\ntwo\n"));
+    let id = d.submit(&["--no-gpu"], "head -c 1500000 /dev/zero; sleep 30");
+    let s = d.job_state(id, "failed");
+    let detail = job(&s, id)["detail"].to_string();
+    assert!(detail.contains("log larger than max_log"), "{detail}");
+    // More than one read, all of it.
+    assert!(d.output(&["logs", &id.to_string()]).1.len() >= 1_500_000);
+}
+
+#[test]
+fn a_log_too_large_kills_at_once_a_job_that_ignores_sigterm() {
+    let d = Daemon::start("[daemon]\ndashboard = ''\ngrace_s = 60\nmax_log = '1M'\n");
+    let id = d.submit(
+        &["--no-gpu"],
+        "trap '' TERM; head -c 1500000 /dev/zero; sleep 90",
+    );
+    // Waits less than the grace period.
+    d.job_state(id, "failed");
+}
+
+// Enough of systemd: `run` starts a process group, `kill` signals it, `show`
+// fails while the file `broken` exists, and llm.service is always active.
+const SYSTEMD_RUN: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+while [ "$1" != -- ]; do shift; done; shift
+n=$#
+while [ $n -gt 0 ]; do
+  a=$(printf '%s' "$1" | sed 's/\$\$/$/g'); shift; set -- "$@" "$a"; n=$((n - 1))
+done
+setsid "$@" >/dev/null 2>&1 &
+echo $! > "$dir/$unit.pid"
+"#;
+const SYSTEMCTL: &str = r#"#!/bin/sh
+dir=$(dirname "$0")
+case $2 in
+  start) [ -e "$dir/stopped" ] || exit 0; rm -f "$dir/stopped"; echo start >> "$dir/control.log"; cp "$dir/../up.json" "$dir/../probe.json" ;;
+  stop) touch "$dir/stopped"; echo stop >> "$dir/control.log"; cp "$dir/../down.json" "$dir/../probe.json" ;;
+  show)
+    [ -e "$dir/broken" ] && exit 1
+    shift 8
+    for u; do
+      state=inactive
+      [ "$u" = llm.service ] && [ ! -e "$dir/stopped" ] && state=active
+      kill -0 "$(cat "$dir/$u.pid" 2>/dev/null)" 2>/dev/null && state=active
+      printf 'Id=%s\nActiveState=%s\nControlGroup=\n\n' "$u" "$state"
+    done ;;
+  kill) kill -s "${4#SIG}" -- "-$(cat "$dir/$5.pid")" ;;
+esac
+"#;
+
+const FULL: u64 = 20_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mood {
+    Works,
+    Refuses,
+    Lies,
+}
+
+/// A fake elastic server on card 0 of the fake machine.
+#[derive(Clone)]
+struct Llm {
+    /// Where the fake probe is, once known.
+    dir: Arc<Mutex<PathBuf>>,
+    resizes: Arc<AtomicUsize>,
+    /// Non-zero: refuses to resize, whatever its mood.
+    refusing: Arc<AtomicUsize>,
+}
+
+fn holding(size: u64) -> String {
+    let process = format!(
+        r#""processes":[{{"uuid":"GPU-0","pid":1,"used_mib":{size},"cgroup":"/x/llm.service"}}],"#
+    );
+    probe([24000 - size, 24000]).replacen('{', &format!("{{{process}"), 1)
+}
+
+impl Llm {
+    fn report(&self, size: u64) {
+        let dir = self.dir.lock().unwrap().clone();
+        std::fs::write(dir.join("probe.new"), holding(size)).unwrap();
+        std::fs::rename(dir.join("probe.new"), dir.join("probe.json")).unwrap();
+    }
+
+    /// `/slow` answers after three seconds.
+    fn serve(&self, mood: Mood, request: &str) -> &'static str {
+        if request.starts_with("POST /v1/vram") {
+            self.resizes.fetch_add(1, SeqCst);
+            if self.refusing.load(SeqCst) > 0 {
+                return "400 Bad Request";
+            }
+            match mood {
+                Mood::Refuses => return "400 Bad Request",
+                Mood::Lies => {}
+                Mood::Works => {
+                    let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+                    let body: Value = serde_json::from_str(body).unwrap();
+                    let free = body["reserve_mib"].as_u64();
+                    self.report(free.map_or(FULL, |f| (24000 - f).min(FULL)));
+                }
+            }
+        }
+        if request.starts_with("GET /health") && self.dir.lock().unwrap().join("sick").exists() {
+            return "503 Service Unavailable";
+        }
+        if request.starts_with("GET /slow") {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        "200 OK"
+    }
+}
+
+fn elastic(mood: Mood) -> (Daemon, Llm, String) {
+    use std::io::{Read, Write};
+    let llm = Llm {
+        dir: Arc::default(),
+        resizes: Arc::default(),
+        refusing: Arc::default(),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (backend, listen) = (listener.local_addr().unwrap().to_string(), free_port());
+    let server = llm.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let server = server.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n > 0 {
+                    let status = server.serve(mood, &String::from_utf8_lossy(&buf[..n]));
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+                    );
+                }
+            });
+        }
+    });
+    let config = format!(
+        "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '{FULL}M'\nlisten = '{listen}'\n\
+         backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
+         control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
+         resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
+         restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n"
+    );
+    let tools = [("systemd-run", SYSTEMD_RUN), ("systemctl", SYSTEMCTL)];
+    let d = Daemon::start_with(&config, &tools);
+    *llm.dir.lock().unwrap() = d.dir.path().to_path_buf();
+    std::fs::write(d.path("up.json"), holding(FULL)).unwrap();
+    std::fs::write(d.path("down.json"), probe([24000, 24000])).unwrap();
+    llm.report(FULL);
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    (d, llm, listen)
+}
+
+fn size(s: &Value) -> u64 {
+    s["services"][0]["current_mib"].as_u64().unwrap()
+}
+
+fn control_log(d: &Daemon) -> String {
+    std::fs::read_to_string(d.path("bin/control.log")).unwrap_or_default()
+}
+
+/// An 8 GiB job that will not wait for the server to be idle.
+fn job_beside(d: &Daemon, seconds: u32) -> u64 {
+    let flags = ["--gpu", "0", "--vram", "8G", "--class", "interactive"];
+    d.submit(&flags, &format!("sleep {seconds}"))
+}
+
+fn through(listen: &str, path: &'static str) -> std::thread::JoinHandle<String> {
+    use std::io::{Read, Write};
+    let listen = listen.to_string();
+    std::thread::spawn(move || {
+        let mut s = std::net::TcpStream::connect(listen).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    })
+}
+
+#[test]
+fn a_job_fits_by_shrinking_and_the_server_grows_back() {
+    let (d, _llm, listen) = elastic(Mood::Works);
+    let flying = through(&listen, "/slow");
+    d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+    let id = job_beside(&d, 3);
+    d.until("resizing", |s| s["services"][0]["state"] == "resizing");
+    // Up, though held; and its control routes are not for clients.
+    let health = through(&listen, "/health").join().unwrap();
+    assert!(health.contains("resizing"), "{health}");
+    let reserved = through(&listen, "/v1/vram").join().unwrap();
+    assert!(reserved.starts_with("HTTP/1.1 403"), "{reserved}");
+    let held = through(&listen, "/v1/x");
+    d.until("held", |s| s["services"][0]["waiting"] == 1);
+    for answer in [flying.join().unwrap(), held.join().unwrap()] {
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+    let s = d.job_state(id, "running");
+    assert!(size(&s) < 16_000, "{s}");
+    assert_eq!(s["services"][0]["vram_mib"], FULL);
+    d.until("grown back", |s| {
+        job(s, id)["state"] == "done" && size(s) == FULL
+    });
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn a_server_that_will_not_shrink_is_stopped_instead() {
+    for mood in [Mood::Refuses, Mood::Lies] {
+        let (d, llm, listen) = elastic(mood);
+        let flying = through(&listen, "/slow");
+        d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+        let id = job_beside(&d, 2);
+        d.until("resizing", |s| s["services"][0]["state"] == "resizing");
+        let held = through(&listen, "/v1/x");
+        for answer in [flying.join().unwrap(), held.join().unwrap()] {
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        }
+        d.job_state(id, "done");
+        assert_eq!(llm.resizes.load(SeqCst), 1);
+        assert_eq!(control_log(&d), "stop\nstart\n");
+    }
+}
+
+#[test]
+fn a_shrunk_server_is_known_after_restarts() {
+    let (mut d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 8);
+    let small = size(&d.job_state(id, "running"));
+    assert!(small < 16_000);
+    d.restart("-KILL");
+    d.until("still small", |s| {
+        s["services"][0]["state"] == "running" && size(s) == small
+    });
+    // The server restarts and forgets.
+    let before = llm.resizes.load(SeqCst);
+    llm.report(FULL);
+    d.until("shrunk again", |s| {
+        llm.resizes.load(SeqCst) > before && size(s) == small
+    });
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+    // Backed off after that, then restored.
+    let start = Instant::now();
+    while size(&d.status().unwrap()) != FULL {
+        assert!(start.elapsed() < Duration::from_secs(60), "not restored");
+        pause(500);
+    }
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn growing_back_waits_for_requests_to_finish() {
+    let (d, llm, listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 1);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    let flying = through(&listen, "/slow");
+    d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+    let s = d.job_state(id, "done");
+    assert_eq!(
+        (s["services"][0]["state"].as_str(), llm.resizes.load(SeqCst)),
+        (Some("running"), 1)
+    );
+    assert!(size(&s) < FULL, "{s}");
+    assert!(flying.join().unwrap().starts_with("HTTP/1.1 200"));
+    d.until("grown back", |s| size(s) == FULL);
+}
+
+#[test]
+fn a_server_that_cannot_be_shrunk_again_beside_a_job_is_stopped() {
+    let (d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 20);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    // It restarts at full size and now refuses.
+    llm.refusing.store(1, SeqCst);
+    llm.report(FULL);
+    d.until("stopped", |s| {
+        control_log(&d).starts_with("stop") && s["services"][0]["state"] != "running"
+    });
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+}
+
+/// A job that holds card `gpu` for 30 s, as `uid`.
+fn hold_card(d: &Daemon, uid: u32, gpu: u32) -> String {
+    let card = format!(
+        r#"{{"gpus":{{"pinned":[{gpu}]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}"#
+    );
+    let body = ask(&card).replace(r#""cmd":["true"]"#, r#""cmd":["sleep","30"]"#);
+    request(d, uid, "POST", "/v1/jobs", &body)
+}
+
+#[test]
+fn a_user_over_quota_waits_without_blocking_anybody() {
+    let d = Daemon::start(&format!("{PLAIN}[limits]\nmax_gpus = 1\nmax_queued = 3\n"));
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 1).contains("\"id\":2"));
+    assert!(hold_card(&d, BOB, 1).contains("\"id\":3"));
+    // Card 1 is free, but Alice may not use it: Bob may.
+    let s = d.job_state(3, "running");
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+    assert!(
+        job(&s, 2)["detail"].as_str().unwrap().contains("limit"),
+        "{s}"
+    );
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":4"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":5"));
+    let refused = hold_card(&d, ALICE, 0);
+    assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+    assert!(refused.contains("3 jobs queued"), "{refused}");
+    // More than a user may ever hold is refused at once.
+    let two = r#"{"gpus":{"any":2},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}"#;
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &ask(two)).contains("never fits"));
+}
+
+#[test]
+fn a_job_is_stopped_at_its_time_limit_also_over_a_restart() {
+    let mut d = Daemon::start(&format!("{PLAIN}[limits]\nmax_time = '1h'\n"));
+    let (code, _) = d.output(&[
+        "submit", "--time", "2h", "--no-gpu", "--ram", "100M", "--", "true",
+    ]);
+    assert_ne!(code, 0);
+    let id = d.submit(&["--gpu", "0", "--time", "4s"], "sleep 30");
+    d.job_state(id, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let row = history(&d, &[])
+            .into_iter()
+            .find(|j| j["id"] == id)
+            .unwrap();
+        if row["state"] == "timeout" {
+            assert!(
+                row["detail"].as_str().unwrap().starts_with("time limit"),
+                "{row}"
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{row}");
+        pause(200);
+    }
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn why_and_usage_are_for_your_own_jobs() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":1"));
+    assert!(hold_card(&d, ALICE, 0).contains("\"id\":2"));
+    d.job_state(1, "running");
+    let why = request(&d, ALICE, "GET", "/v1/jobs/2/why", "");
+    assert!(
+        why.starts_with("HTTP/1.1 200") && why.contains("\"score\":{"),
+        "{why}"
+    );
+    assert!(request(&d, 0, "GET", "/v1/jobs/2/why", "").contains("\"score\":{"));
+    assert!(d.output(&["why", "2"]).1.contains("job 2: queued"));
+    let rows = |uid| request(&d, uid, "GET", "/v1/usage?since=0", "");
+    assert!(rows(BOB).ends_with("[]"), "{}", rows(BOB));
+    for uid in [ALICE, 0] {
+        assert!(rows(uid).contains("\"uid\":2001"), "{}", rows(uid));
+    }
+}
+
+#[test]
+fn dependencies_and_arrays_hold_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    let array = d.submit(
+        &["--no-gpu", "--array", "0-3%2"],
+        "echo i=$VRAMD_ARRAY_INDEX; sleep 2",
+    );
+    assert_eq!(array, 1);
+    let last = d.submit(&["--no-gpu", "--after", "ok:1"], "true");
+    d.job_state(1, "running");
+    d.restart("-KILL");
+    let start = Instant::now();
+    loop {
+        let s = d.status().unwrap();
+        let state = |i| job(&s, i)["state"].clone();
+        assert!(
+            (1..=4).filter(|&i| state(i) == "running").count() <= 2,
+            "{s}"
+        );
+        if (1..=4).all(|i| state(i) == "done") {
+            break;
+        }
+        // It waits for every task, not just the first.
+        assert_eq!(state(last), "queued", "{s}");
+        assert!(start.elapsed() < Duration::from_secs(20), "{s}");
+        pause(100);
+    }
+    d.job_state(last, "done");
+    assert_eq!(d.output(&["logs", "4"]).1, "i=3\n");
+    let failed = d.submit(&["--no-gpu"], "exit 1");
+    let never = d.submit(&["--no-gpu", "--after", &format!("ok:{failed}")], "true");
+    let s = d.job_state(never, "failed");
+    assert!(
+        job(&s, never)["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("never runs"),
+        "{s}"
+    );
+    let any = d.submit(&["--no-gpu", "--after", &format!("any:{failed}")], "true");
+    d.job_state(any, "done");
+    // Nobody waits for, or sees, another user's job.
+    let body = ask(r#"{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}"#);
+    let body = body.replace(r#""kind""#, r#""after":[["ok",1]],"kind""#);
+    assert!(request(&d, BOB, "POST", "/v1/jobs", &body).contains("no such job"));
+    assert!(d.output(&["submit", "--array", "5-2", "--", "true"]).0 != 0);
+}
+
+#[test]
+fn a_drained_card_gets_no_new_work_and_stays_drained_over_a_restart() {
+    let mut d = Daemon::start(PLAIN);
+    probed(&d);
+    let running = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(running, "running");
+    assert_eq!(d.output(&["drain", "0", "--reason", "fan"]).0, 0);
+    let waiting = d.submit(&["--gpu", "0"], "true");
+    d.restart("-KILL");
+    assert!(d.output(&["drain"]).1.contains("GPU-0") && d.output(&["drain"]).1.contains("fan"));
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, running)["state"], "running", "{s}");
+    assert_eq!(job(&s, waiting)["state"], "queued", "{s}");
+    assert!(
+        job(&s, waiting)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("drained"),
+        "{s}"
+    );
+    let other = d.submit(&["--gpu", "1"], "true");
+    d.job_state(other, "done");
+    for (method, path, body) in [
+        ("POST", "/v1/drains", r#"["1","x"]"#),
+        ("DELETE", "/v1/drains/GPU-0", ""),
+    ] {
+        let answer = request(&d, BOB, method, path, body);
+        assert!(answer.contains("only an admin"), "{answer}");
+    }
+    assert_eq!(d.output(&["cancel", &running.to_string()]).0, 0);
+    pause(1000);
+    assert_eq!(job(&d.status().unwrap(), waiting)["state"], "queued");
+    assert_eq!(d.output(&["undrain", "GPU-0"]).0, 0);
+    d.job_state(waiting, "done");
+}
+
+#[test]
+fn keys_are_each_users_own() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let made = request(&d, ALICE, "POST", "/v1/keys", "");
+    assert!(
+        made.starts_with("HTTP/1.1 200") && made.contains("\"vk_"),
+        "{made}"
+    );
+    let id = made.split(['[', ',']).nth(1).unwrap();
+    assert!(!request(&d, BOB, "GET", "/v1/keys", "").contains("vk_"));
+    assert!(request(&d, BOB, "GET", "/v1/keys", "").contains("[]"));
+    assert!(request(&d, ALICE, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    let path = format!("/v1/keys/{id}");
+    assert!(request(&d, BOB, "DELETE", &path, "").starts_with("HTTP/1.1 400"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains(&format!("[{id},{ALICE}")));
+    assert!(request(&d, ALICE, "DELETE", &path, "").starts_with("HTTP/1.1 200"));
+    assert!(request(&d, 0, "GET", "/v1/keys", "").contains("[]"));
+    // The CLI prints the key once.
+    let (code, out) = d.output(&["key", "new"]);
+    assert!(code == 0 && out.trim().starts_with("vk_"), "{out}");
+}
+
+/// One HTTP request to the web port: the head (status line and headers) and the body.
+fn web(
+    port: u16,
+    host: &str,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let auth = if token.is_empty() {
+        String::new()
+    } else {
+        format!("authorization: Bearer {token}\r\n")
+    };
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{auth}content-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    (head.to_string(), body.to_string())
+}
+
+/// The web port of a daemon, and a way to log in as a user.
+struct Site {
+    d: Daemon,
+    port: u16,
+    host: String,
+}
+
+impl Site {
+    fn start() -> Self {
+        let host = free_port();
+        let port = host.rsplit(':').next().unwrap().parse().unwrap();
+        let d = Daemon::start(&format!("[daemon]\ndashboard = '{host}'\ngrace_s = 2\n"));
+        probed(&d);
+        Self { d, port, host }
+    }
+
+    fn get(&self, token: &str, path: &str) -> (String, String) {
+        web(self.port, &self.host, "GET", path, token, "")
+    }
+
+    fn post(&self, token: &str, path: &str, body: &str) -> (String, String) {
+        web(self.port, &self.host, "POST", path, token, body)
+    }
+
+    /// The one-time code `vramd web` would print for `uid`.
+    fn code(&self, uid: u32) -> String {
+        let link = request(&self.d, uid, "POST", "/v1/web/code", "");
+        let code = link
+            .split("#code=")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{link}"));
+        code.split('"').next().unwrap().to_string()
+    }
+
+    fn login(&self, uid: u32) -> String {
+        let (head, body) = self.post(
+            "",
+            "/api/session",
+            &format!(r#"{{"code":"{}"}}"#, self.code(uid)),
+        );
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}{body}");
+        serde_json::from_str::<Value>(&body).unwrap()["token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+}
+
+fn status_of(r: &(String, String)) -> &str {
+    r.0.split(' ').nth(1).unwrap()
+}
+
+fn submit_as(d: &Daemon, uid: u32, name: &str, script: &str) {
+    let body = format!(
+        r#"{{"kind":"submit","name":"{name}","class":"batch","cmd":["sh","-c","{script}"],"cwd":"/","env":[["SECRET","hunter2"]],"request":{{"gpus":{{"pinned":[0]}},"vram_mib":0,"ram_mib":100,"cpus":1,"exclusive":true}}}}"#
+    );
+    assert!(request(d, uid, "POST", "/v1/jobs", &body).contains("\"id\""));
+}
+
+#[test]
+fn web_login_is_one_use_and_every_answer_is_hardened() {
+    let site = Site::start();
+    // No token, or a wrong one: 401.
+    assert_eq!(status_of(&site.get("", "/api/status")), "401");
+    assert_eq!(status_of(&site.get("nope", "/api/jobs")), "401");
+    let code = site.code(ALICE);
+    let body = format!(r#"{{"code":"{code}"}}"#);
+    let (head, text) = site.post("", "/api/session", &body);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}{text}");
+    let session: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (session["user"].as_str(), session["admin"].as_bool()),
+        (Some("2001"), Some(false))
+    );
+    assert_eq!(session["token"].as_str().unwrap().len(), 64);
+    // The code worked once.
+    assert_eq!(status_of(&site.post("", "/api/session", &body)), "401");
+    let token = session["token"].as_str().unwrap();
+    let (head, text) = site.get(token, "/api/status");
+    assert_eq!(status_of(&(head, text.clone())), "200");
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["gpus"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    // Logging out ends the session.
+    assert_eq!(
+        status_of(&web(
+            site.port,
+            &site.host,
+            "DELETE",
+            "/api/session",
+            token,
+            ""
+        )),
+        "200"
+    );
+    assert_eq!(status_of(&site.get(token, "/api/status")), "401");
+
+    let page = site.get("", "/");
+    assert_eq!(status_of(&page), "200");
+    let lower = page.0.to_lowercase();
+    for want in [
+        "content-security-policy: default-src 'self'",
+        "frame-ancestors 'none'",
+        "x-content-type-options: nosniff",
+        "referrer-policy: no-referrer",
+    ] {
+        assert!(lower.contains(want), "{want}: {}", page.0);
+    }
+    assert!(page.1.contains("/assets/app.js"));
+    assert!(!page.1.contains("<script>"));
+    assert_eq!(status_of(&site.get("", "/assets/app.js")), "200");
+    assert_eq!(status_of(&site.get("", "/assets/app.css")), "200");
+    assert_eq!(status_of(&site.get("", "/favicon.ico")), "204");
+    // A name pointing here from elsewhere is refused (DNS rebinding).
+    let alien = web(site.port, "evil.example", "GET", "/", "", "");
+    assert_eq!(status_of(&alien), "403");
+    assert_eq!(
+        status_of(&web(site.port, "localhost", "GET", "/favicon.ico", "", "")),
+        "204"
+    );
+    assert!(site.get("", "/metrics").1.contains("vramd_cpus"));
+    // No cookie, ever.
+    for r in [&page, &alien, &site.get("", "/api/status")] {
+        assert!(!r.0.to_lowercase().contains("set-cookie"), "{}", r.0);
+    }
+}
+
+#[test]
+fn web_sessions_see_only_their_own_jobs_and_only_admins_drain() {
+    let site = Site::start();
+    submit_as(
+        &site.d,
+        ALICE,
+        "alices-secret-name",
+        "echo alices-output; sleep 30",
+    );
+    submit_as(&site.d, ALICE, "alices-waiting", "true");
+    site.d.until("started", |_| {
+        site.d.output(&["logs", "1"]).1.contains("alices-output")
+    });
+    let (alice, bob, root) = (site.login(ALICE), site.login(BOB), site.login(0));
+
+    let nothing = site.get(&bob, "/api/jobs/999");
+    assert_eq!(status_of(&nothing), "404");
+    let routes = [
+        ("GET", "/api/jobs/{}", ""),
+        ("POST", "/api/jobs/{}/cancel", ""),
+        ("GET", "/api/jobs/{}/log", ""),
+        ("GET", "/api/jobs/{}/log?offset=0", ""),
+    ];
+    for (method, path, body) in routes {
+        let none = web(
+            site.port,
+            &site.host,
+            method,
+            &path.replace("{}", "999"),
+            &bob,
+            body,
+        );
+        assert_eq!(status_of(&none), "404", "{method} {path}");
+        for id in ["1", "2"] {
+            let hers = web(
+                site.port,
+                &site.host,
+                method,
+                &path.replace("{}", id),
+                &bob,
+                body,
+            );
+            assert_eq!(hers.1, none.1, "{method} {path} {id}");
+            assert_eq!(status_of(&hers), "404");
+        }
+    }
+    // Bob's list is empty and the card shows as taken, nothing more.
+    assert_eq!(
+        site.get(&bob, "/api/jobs").1.replace(' ', ""),
+        r#"{"jobs":[],"next_before":null}"#
+    );
+    let seen = site.get(&bob, "/api/status").1;
+    for secret in ["alice", "hunter2", "2001", "alices-"] {
+        assert!(!seen.contains(secret), "{secret}: {seen}");
+    }
+    assert!(seen.contains(r#""job_id":null"#), "{seen}");
+    let s = site.d.status().unwrap();
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
+    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
+
+    // Alice sees her own; a job that has not started has an empty log.
+    let one = site.get(&alice, "/api/jobs/1");
+    let one: Value = serde_json::from_str(&one.1).unwrap();
+    assert_eq!(
+        (one["id"].as_str(), one["name"].as_str()),
+        (Some("1"), Some("alices-secret-name"))
+    );
+    assert_eq!(one["cmd"][0], "sh");
+    assert!(one["started_at"].as_u64().is_some(), "{one}");
+    let waiting = site.get(&alice, "/api/jobs/2/log");
+    assert_eq!(status_of(&waiting), "200");
+    let waiting: Value = serde_json::from_str(&waiting.1).unwrap();
+    assert_eq!(
+        (
+            waiting["data"].as_str(),
+            waiting["next_offset"].as_u64(),
+            waiting["eof"].as_bool()
+        ),
+        (Some(""), Some(0), Some(false))
+    );
+    let list: Value = serde_json::from_str(&site.get(&alice, "/api/jobs?limit=1").1).unwrap();
+    assert_eq!(
+        (
+            list["jobs"].as_array().unwrap().len(),
+            list["next_before"].as_str()
+        ),
+        (1, Some("2"))
+    );
+    let usage = site.get(&alice, "/api/usage?days=7");
+    assert_eq!(status_of(&usage), "200");
+
+    // Draining is for admins.
+    for who in [&alice, &bob] {
+        assert_eq!(
+            status_of(&site.post(who, "/api/gpus/1/drain", r#"{"reason":"x"}"#)),
+            "403"
+        );
+        assert_eq!(status_of(&site.post(who, "/api/gpus/1/resume", "")), "403");
+    }
+    assert_eq!(
+        status_of(&site.post(
+            &root,
+            "/api/gpus/1/drain",
+            r#"{"reason":"fan","now":false}"#
+        )),
+        "200"
+    );
+    let status: Value = serde_json::from_str(&site.get(&bob, "/api/status").1).unwrap();
+    assert_eq!(status["gpus"][1]["drained"]["reason"], "fan");
+    assert_eq!(
+        status_of(&site.post(&root, "/api/gpus/1/resume", "")),
+        "200"
+    );
+    assert_eq!(
+        status_of(&site.post(&root, "/api/gpus/9/resume", "")),
+        "404"
+    );
+    // An admin sees and may cancel it.
+    assert_eq!(status_of(&site.get(&root, "/api/jobs/1")), "200");
+    assert_eq!(
+        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
+        "200"
+    );
+    assert_eq!(
+        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
+        "409"
+    );
+}
+
+#[test]
+fn web_log_pieces_end_on_a_character_boundary() {
+    let site = Site::start();
+    // 65535 bytes, then a two-byte letter that straddles the 64 KiB piece.
+    submit_as(&site.d, ALICE, "wide", "printf '%65535s' x; printf 'é\\n'");
+    site.d.job_state(1, "done");
+    let alice = site.login(ALICE);
+    let first: Value =
+        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=0").1).unwrap();
+    assert_eq!(first["data"].as_str().unwrap().len(), 65535);
+    assert_eq!(
+        (first["next_offset"].as_u64(), first["eof"].as_bool()),
+        (Some(65535), Some(false))
+    );
+    let second: Value =
+        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=65535").1).unwrap();
+    assert_eq!(second["data"], "é\n");
+    assert_eq!(
+        (second["next_offset"].as_u64(), second["eof"].as_bool()),
+        (Some(65538), Some(true))
+    );
+    // Without an offset: the last 64 KiB, although the last piece read is 2 bytes.
+    let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
+    assert_eq!(tail["data"].as_str().unwrap().len(), 65536);
+    assert!(tail["data"].as_str().unwrap().ends_with("xé\n"), "{tail}");
+    assert_eq!(
+        (tail["next_offset"].as_u64(), tail["eof"].as_bool()),
+        (Some(65538), Some(true))
+    );
+}
+
+#[tokio::test]
+async fn system_mode_does_not_call_an_unlisted_service_dead() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    tokio::spawn(async move {
+        let mut s = BufReader::new(listener.accept().await.unwrap().0);
+        s.read_line(&mut String::new()).await.unwrap();
+        // The helper only ever lists vramd's own units.
+        s.write_all(b"{\"ok\":true}\n").await.unwrap();
+    });
+    let runner = vramd::runner::Runner::Helper(sock);
+    let usage = runner.usage(&["llm.service".into()]).await.unwrap();
+    assert!(!usage.contains_key("llm.service"));
+}
+
+#[test]
+fn an_old_snapshot_does_not_repeat_a_resize() {
+    let (d, llm, _listen) = elastic(Mood::Works);
+    // A slow `show`, so that resizes end between a tick's probe and its lock.
+    let ctl = SYSTEMCTL.replace("  show)\n", "  show)\n    sleep 0.4\n");
+    std::fs::write(d.path("bin/systemctl"), ctl).unwrap();
+    for _ in 0..3 {
+        let before = llm.resizes.load(SeqCst);
+        let id = job_beside(&d, 1);
+        d.until("running", |s| job(s, id)["state"] != "queued");
+        assert_eq!(llm.resizes.load(SeqCst) - before, 1);
+        d.until("grown", |s| {
+            job(s, id)["state"] == "done"
+                && size(s) == FULL
+                && s["services"][0]["state"] == "running"
+        });
+        pause(300);
+    }
+}
+
+#[test]
+fn a_shrunk_server_sick_at_a_daemon_restart_still_grows_back() {
+    let (mut d, _llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 4);
+    d.job_state(id, "running");
+    std::fs::write(d.path("sick"), "").unwrap();
+    d.restart("-KILL");
+    d.until("waiting for health", |s| {
+        s["services"][0]["state"] == "starting"
+    });
+    std::fs::remove_file(d.path("sick")).unwrap();
+    d.job_state(id, "done");
+    d.until("grown", |_| {
+        let real = std::fs::read_to_string(d.path("probe.json")).unwrap();
+        real.contains(&format!("\"used_mib\":{FULL},"))
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("sock");
+    // Listens, and never answers.
+    let _listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let runner = vramd::runner::Runner::Helper(sock);
+    let start = tokio::time::Instant::now();
+    assert!(runner.usage(&[]).await.is_err());
+    assert!(runner.devices(Default::default()).await.is_err());
+    assert!(start.elapsed() < Duration::from_secs(30));
+}
+
+/// A daemon with a stand-in for systemd's notification socket.
+fn watched(tools: &[(&str, &str)]) -> (Daemon, std::os::unix::net::UnixDatagram) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    let mut d = Daemon::start_in(dir, PLAIN, tools);
+    let wait = Duration::from_secs(60);
+    socket.set_read_timeout(Some(wait)).unwrap();
+    // The main loop starts beside the control socket and may speak first.
+    while said(&socket).expect("never ready") != "READY=1" {}
+    assert!(d.child.try_wait().unwrap().is_none());
+    (d, socket)
+}
+
+fn said(socket: &std::os::unix::net::UnixDatagram) -> Option<String> {
+    let mut buf = [0; 64];
+    let n = socket.recv(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+/// `WatchdogSec` of a shipped unit.
+fn watchdog_of(unit: &str) -> Duration {
+    let line = unit.lines().find_map(|l| l.strip_prefix("WatchdogSec="));
+    Duration::from_secs(line.unwrap().parse().unwrap())
+}
+
+#[test]
+fn a_stuck_scheduling_loop_stops_feeding_the_watchdog() {
+    let (d, socket) = watched(&[]);
+    assert_eq!(said(&socket).unwrap(), "WATCHDOG=1");
+    // Reading a FIFO that nobody writes to never ends.
+    let fifo = d.path("fifo");
+    assert!(Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::rename(fifo, d.path("probe.json")).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(4)))
+        .unwrap();
+    let start = Instant::now();
+    while said(&socket).is_some() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still fed");
+    }
+    // The rest of the daemon is alive: only the loop is stuck.
+    assert!(d.status().is_some());
+}
+
+#[test]
+fn a_slow_loop_still_feeds_the_watchdog_in_time() {
+    // Both queries of every probe run into their 10 s limit.
+    let (_d, socket) = watched(&[("nvidia-smi", "#!/bin/sh\nexec sleep 30\n")]);
+    said(&socket).unwrap();
+    let start = Instant::now();
+    said(&socket).unwrap();
+    said(&socket).unwrap();
+    let step = start.elapsed();
+    assert!(step > Duration::from_secs(15), "not slow: {step:?}");
+    for unit in [
+        include_str!("../packaging/vramd.service"),
+        include_str!("../packaging/system/vramd.service"),
+    ] {
+        assert!(step < watchdog_of(unit) / 2, "{step:?}");
+    }
+}
+
+#[test]
+fn a_big_queue_still_feeds_the_watchdog_in_time() {
+    let (d, socket) = watched(&[]);
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0,1", "--", "sleep", "60"])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    d.until("held", |s| job(s, 1)["state"] == "running");
+    for uid in 5001..5011 {
+        let ask = serde_json::json!({
+            "kind": "submit", "name": "q", "class": "batch", "priority": 0,
+            "request": {"gpus": {"any": 1}, "vram_mib": 1000, "ram_mib": 100, "cpus": 1, "exclusive": false},
+            "preemptible": false, "requeue": false, "array": [0, 999, 1000], "cmd": ["true"], "cwd": "/", "env": [],
+        });
+        let reply = request(&d, uid, "POST", "/v1/jobs", &ask.to_string());
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    // Drop what was said before the queue was full.
+    socket.set_nonblocking(true).unwrap();
+    while said(&socket).is_some() {}
+    socket.set_nonblocking(false).unwrap();
+    let start = Instant::now();
+    for _ in 0..6 {
+        said(&socket).unwrap();
+    }
+    let took = start.elapsed();
+    let limit = watchdog_of(include_str!("../packaging/vramd.service"));
+    assert!(took < limit / 2, "{took:?}");
+    let _ = hold.kill();
+    let _ = hold.wait();
+}
+
+/// A queued job asked for by `uid`, with `env_kib` of environment.
+fn ask_as(d: &Daemon, uid: u32, env_kib: usize) -> String {
+    let env = vec![("E", "x".repeat(1024)); env_kib];
+    let body = serde_json::json!({ "kind": "submit", "name": "n", "class": "batch",
+        "cmd": ["true"], "cwd": "/", "env": env,
+        "request": { "gpus": { "pinned": [0] }, "vram_mib": 0, "ram_mib": 100, "cpus": 1, "exclusive": true } });
+    request(d, uid, "POST", "/v1/jobs", &body.to_string())
+}
+
+#[test]
+fn one_users_flood_of_submits_is_held_back() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..400)
+        .take_while(|_| ask_as(&d, ALICE, 0).contains("200 OK"))
+        .count();
+    assert!((200..300).contains(&taken), "{taken}");
+    let no = ask_as(&d, ALICE, 0);
+    assert!(
+        no.contains("200 OK") || no.contains("submitting too fast"),
+        "{no}"
+    );
+    assert!(ask_as(&d, BOB, 0).contains("200 OK"));
+    assert!(ask_as(&d, 0, 0).contains("200 OK"));
+}
+
+#[test]
+fn one_users_unfinished_specs_are_capped() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    d.submit(&["--gpu", "0"], "sleep 60");
+    let taken = (0..100)
+        .take_while(|_| ask_as(&d, ALICE, 900).contains("200 OK"))
+        .count();
+    assert_eq!(taken, 72);
+    let no = ask_as(&d, ALICE, 900);
+    assert!(no.contains("at most 64 MiB"), "{no}");
+    assert!(ask_as(&d, BOB, 900).contains("200 OK"));
+}
+
+#[test]
+fn only_admins_see_who_drained_a_card() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let drained = request(&d, 0, "POST", "/v1/drains", r#"["0","fan"]"#);
+    assert!(drained.contains("200 OK"), "{drained}");
+    let admin = request(&d, 0, "GET", "/v1/drains", "");
+    assert!(admin.contains("by_uid") && admin.contains("fan"), "{admin}");
+    let user = request(&d, ALICE, "GET", "/v1/drains", "");
+    assert!(!user.contains("by_uid") && user.contains("fan"), "{user}");
+}
+
+#[test]
+fn a_job_that_ended_inside_its_limit_while_the_daemon_was_away_is_done() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1s"], "sleep 0.5");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    pause(2500);
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}
+
+#[test]
+fn a_job_past_its_time_limit_is_not_run_again_after_a_reboot() {
+    let config = PLAIN.replace("grace_s = 2", "grace_s = 20");
+    let tools = [("systemd-run", FAKE_RUN), ("systemctl", FAKE_CTL)];
+    let mut d = Daemon::start_with(&config, &tools);
+    let flags = ["--no-gpu", "--requeue", "--time", "1s"];
+    let id = d.submit(&flags, "trap '' TERM; sleep 30");
+    d.job_state(id, "stopping");
+    kill9(&mut d);
+    let pid = std::fs::read_to_string(d.path("bin/vramd-job-1.service.pid")).unwrap();
+    let group = format!("-{}", pid.trim());
+    let kill = Command::new("kill").args(["-KILL", "--", &group]).status();
+    assert!(kill.unwrap().success());
+    std::fs::write(d.path("state/boot_id"), "an earlier boot").unwrap();
+    d.child = spawn(d.dir.path());
+    let s = d.job_state(id, "failed"); // how `status` shows a timeout
+    assert_eq!(job(&s, id)["detail"], "time limit");
+}
+
+#[test]
+fn suspended_time_counts_neither_against_a_time_limit_nor_as_usage() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu", "--time", "1h"], "sleep 30");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As after 2 h asleep: the wall clock has moved on, the monotonic one not.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    for table in ["job", "run"] {
+        let sql = format!("UPDATE {table} SET started = started - 7200");
+        db.execute(&sql, []).unwrap();
+    }
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500);
+    assert_eq!(job(&d.status().unwrap(), id)["state"], "running");
+    let usage = d.output(&["usage"]).1;
+    let cpu_h = usage.split_whitespace().rev().nth(1).unwrap();
+    assert!(cpu_h.parse::<f64>().unwrap() < 0.1, "{usage}");
+    d.output(&["cancel", &id.to_string()]);
+}
+
+#[test]
+fn a_requeued_job_has_no_start_time_in_history() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--gpu", "0", "--requeue"], "sleep 30");
+    d.job_state(id, "running");
+    let started = |d: &Daemon| history(d, &[]).pop().unwrap()["started"].clone();
+    assert!(started(&d).as_u64().is_some());
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "0", "--", "sleep", "3"])
+        .spawn()
+        .unwrap();
+    d.job_state(id, "queued");
+    assert_eq!(history(&d, &[]).last().unwrap()["id"], id);
+    let row = history(&d, &[]).pop().unwrap();
+    assert!(row["started"].is_null(), "{row}");
+    hold.wait().unwrap();
+    d.output(&["cancel", &id.to_string()]);
+}
+
+#[test]
+fn card_hours_in_a_long_window_still_count_after_a_restart() {
+    let config = format!("{PLAIN}history_days = 100\n[limits]\ngpu_hours = 1\nwindow_days = 90\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "true");
+    d.job_state(first, "done");
+    kill9(&mut d);
+    // Two hours on a card, 40 days ago.
+    let db = rusqlite::Connection::open(d.path("state/vramd.db")).unwrap();
+    let ago = "strftime('%s','now') - 40 * 86400";
+    let sql = format!("UPDATE run SET started = {ago}, ended = {ago} + 7200, secs = 7200");
+    db.execute(&sql, []).unwrap();
+    d.child = spawn(d.dir.path());
+    d.until("back", |_| true);
+    pause(1500); // usage is worked out before anyone submits
+    let next = d.submit(&["--gpu", "0"], "true");
+    pause(1500);
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, next)["state"], "queued", "{s}");
+}
+
+#[test]
+fn a_requeued_job_the_daemon_died_before_starting_is_queued_again() {
+    let hang = "#!/bin/sh\nexec sleep 5\n";
+    let mut d = Daemon::start_with(PLAIN, &[("systemd-run", hang), ("systemctl", FAKE_CTL)]);
+    let id = d.submit(&["--no-gpu", "--requeue"], "true");
+    d.job_state(id, "running");
+    kill9(&mut d);
+    // As left by an earlier run.
+    std::fs::write(d.path("state/jobs/1.log"), "first run\n").unwrap();
+    std::fs::write(d.path("bin/systemd-run"), FAKE_RUN).unwrap();
+    d.child = spawn(d.dir.path());
+    d.job_state(id, "done");
+}
+
+#[test]
+fn a_restart_in_the_same_boot_does_not_rewrite_boot_id() {
+    use std::os::unix::fs::MetadataExt;
+    let mut d = Daemon::start(PLAIN);
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    let inode = |d: &Daemon| std::fs::metadata(d.path("state/boot_id")).unwrap().ino();
+    let before = inode(&d);
+    let path = d.path("state/boot_id");
+    let old = std::fs::metadata(&path).unwrap().modified().unwrap();
+    pause(20);
+    d.restart("-KILL");
+    d.job_state(d.submit(&["--no-gpu"], "true"), "done");
+    assert_eq!(inode(&d), before);
+    assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), old);
+}
+
+/// The resident server is up, and card 1 is the only other card with room.
+fn resident(config: impl Fn(String) -> String) -> (Daemon, String) {
+    let (backend, listen) = (backend(), free_port());
+    let d = Daemon::start(&config(with_server(&backend, &listen)));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    (d, listen)
+}
+
+#[test]
+fn a_held_job_does_not_keep_the_server_down() {
+    let (d, _) = resident(|c| c);
+    let long = d.submit(&["--no-gpu"], "sleep 60");
+    let after = format!("ok:{long}");
+    let held = d.submit(&["--gpu", "0", "--vram", "1G", "--after", &after], "true");
+    let render = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    d.job_state(render, "done");
+    d.until("llm back", |s| {
+        s["services"][0]["state"] == "running" && job(s, held)["state"] == "queued"
+    });
+}
+
+#[test]
+fn a_server_that_yielded_to_a_job_then_held_still_serves() {
+    let (d, listen) = resident(|c| c.replace("cp down.json", "sleep 2; cp down.json"));
+    let both = d.submit(&["--gpu", "0,1", "--vram", "8G"], "true");
+    d.until("stopping", |s| s["services"][0]["state"] == "stopping");
+    // The other card is drained before the job could start.
+    assert_eq!(d.output(&["drain", "1"]).0, 0);
+    d.until("stopped", |s| s["services"][0]["state"] != "stopping");
+    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert_eq!(job(&d.status().unwrap(), both)["state"], "queued");
+}
+
+#[test]
+fn a_queued_job_above_a_lowered_quota_fails() {
+    let mut d = Daemon::start(PLAIN);
+    let block = d.submit(&["--gpu", "0"], "sleep 2");
+    d.job_state(block, "running");
+    let two = d.submit(&["--gpus", "2"], "true");
+    let lower = format!("{PLAIN}[limits]\nmax_gpus = 1\n");
+    std::fs::write(d.path("config.toml"), lower).unwrap();
+    d.restart("-KILL");
+    let status = d.job_state(two, "failed");
+    let detail = job(&status, two)["detail"].clone();
+    assert_eq!(detail, "never fits: above your limit of 1 cards");
+}
+
+#[test]
+fn spent_card_hours_do_not_hold_cpu_only_jobs() {
+    let config = format!("{PLAIN}history_days = 90\n[limits]\ngpu_hours = 0.0001\n");
+    let mut d = Daemon::start(&config);
+    let first = d.submit(&["--gpu", "0"], "sleep 1");
+    d.job_state(first, "done");
+    // Usage is worked out again when the daemon starts.
+    d.restart("-KILL");
+    let card = d.submit(&["--gpu", "0"], "true");
+    let cpu = d.submit(&["--no-gpu"], "true");
+    let status = d.job_state(cpu, "done");
+    let detail = job(&status, card)["detail"].to_string();
+    assert!(detail.contains("card-hours"), "{detail}");
+}
+
+/// Ports held by another program cost what listens on them, and nothing else.
+#[test]
+fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
+    let hold = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (web, gate) = (hold(), hold());
+    let addr = |l: &std::net::TcpListener| l.local_addr().unwrap().to_string();
+    let (web_at, gate_at) = (addr(&web), addr(&gate));
+    let d = Daemon::start(&format!(
+        "[daemon]\ndashboard = '{web_at}'\ngrace_s = 2\n\
+         [[service]]\nname = 'llm'\ngpus = [0]\nvram = '1G'\nlisten = '{gate_at}'\n\
+         backend = '{}'\ncontrol = {{ command = {{ start = ['true'], stop = ['true'] }} }}\n",
+        free_port()
+    ));
+    let s = d.status().unwrap();
+    assert!(s["error"]
+        .as_str()
+        .unwrap()
+        .contains("another program holds"));
+    assert_eq!(s["services"][0]["state"], "unavailable");
+    assert_ne!(d.output(&["web"]).0, 0, "a link to someone else's port");
+    let (code, said) = d.output(&["doctor"]);
+    assert!(
+        code != 0 && said.contains("another program holds"),
+        "{said}"
+    );
+    // The rest works meanwhile.
+    let id = d.submit(&["--no-gpu"], "true");
+    d.job_state(id, "done");
+
+    drop(web);
+    d.until("the web port is ours", |_| d.output(&["web"]).0 == 0);
+    assert_eq!(d.status().unwrap()["services"][0]["state"], "unavailable");
+    drop(gate);
+    let s = d.until("all ports ours", |s| s["error"].is_null());
+    assert_eq!(s["services"][0]["state"], "stopped");
+}
+
+#[test]
+fn a_server_ready_during_a_probe_keeps_its_memory() {
+    let (backend, listen) = (free_port(), free_port());
+    let config = with_server(&backend, &listen).replace("max_hold_s", "start_timeout_s");
+    let d = Daemon::start(&config);
+    d.until("starting", |s| s["services"][0]["state"] == "starting");
+    // The next probe does not return until it is fed.
+    let fifo = d.path("probe.fifo");
+    let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+    assert!(made.success());
+    std::fs::rename(&fifo, d.path("probe.json")).unwrap();
+    pause(1500);
+    let listener = std::net::TcpListener::bind(&backend).unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        for mut stream in listener.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        }
+    });
+    d.until("llm running", |s| s["services"][0]["state"] == "running");
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    // What the card looked like before the server had loaded.
+    let mut stale = std::fs::OpenOptions::new()
+        .write(true)
+        .open(d.path("probe.json"))
+        .unwrap();
+    std::fs::write(d.path("loaded.json"), probe([4000, 24000])).unwrap();
+    std::fs::rename(d.path("loaded.json"), d.path("probe.json")).unwrap();
+    std::io::Write::write_all(&mut stale, probe([24000, 24000]).as_bytes()).unwrap();
+    drop(stale);
+    pause(1500);
+    let s = d.status().unwrap();
+    assert!(
+        job(&s, id)["state"] == "queued",
+        "started beside a server that fills the card: {s}"
+    );
+}
+
+#[test]
+fn a_log_that_cannot_be_written_stops_nothing() {
+    let mut d = Daemon::start(PLAIN);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    std::fs::write(d.path("config.toml"), dead_server("false", "false", 1)).unwrap();
+    d.child = d
+        .command()
+        .arg("daemon")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Every write to the log now fails.
+    drop(d.child.stderr.take());
+    let s = d.until("given up", |s| s["services"][0]["state"] == "stopped");
+    let detail = s["services"][0]["detail"].to_string();
+    assert!(detail.contains("stop failed (try 3/3)"), "{detail}");
+}
+
+#[test]
+fn status_into_a_closed_pipe_does_not_panic() {
+    let d = Daemon::start(PLAIN);
+    let mut status = d
+        .command()
+        .arg("status")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(status.stdout.take());
+    let out = status.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn an_attached_job_ends_at_its_time_limit() {
+    let d = Daemon::start(PLAIN);
+    for (id, args) in [(1, &["hold"][..]), (2, &["run", "--", "sleep", "30"][..])] {
+        let mut args = args.to_vec();
+        args.splice(1..1, ["--gpu", "0", "--time", "2s"]);
+        let mut c = d.command();
+        c.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut client = c.spawn().unwrap();
+        d.job_state(id, "running");
+        d.job_state(id, "failed");
+        client.wait().unwrap();
+    }
+}
+
+#[test]
+fn a_server_stays_down_between_array_tasks_and_chained_jobs() {
+    let (d, _) = resident(|c| c);
+    let card = ["--gpu", "0", "--vram", "8G"];
+    let a = d.submit(&[&card[..], &["--array", "0-1%1"]].concat(), "sleep 2");
+    let after = format!("ok:{}", a + 1);
+    let c = d.submit(&[&card[..], &["--after", &after]].concat(), "sleep 1");
+    d.job_state(c, "done");
+    d.until("llm back", |s| s["services"][0]["state"] == "running");
+    let steps = std::fs::read_to_string(d.path("control.log")).unwrap();
+    assert_eq!(steps, "down\nup\n");
+}
+
+#[test]
+fn a_job_without_rm_in_its_path_is_not_run_twice() {
+    let mut d = Daemon::start(PLAIN);
+    let mut c = d.command();
+    c.env("PATH", "/nonexistent")
+        .args(["submit", "--no-gpu", "--ram", "100M", "--cpus", "1", "--"])
+        .args(["/bin/sh", "-c", "echo x >> runs; exec /bin/sleep 6"]);
+    assert!(c.output().unwrap().status.success());
+    d.until("began", |_| d.path("runs").exists());
+    d.restart("-KILL");
+    pause(2500);
+    assert_eq!(std::fs::read_to_string(d.path("runs")).unwrap(), "x\n");
+}
+
+#[test]
+fn a_user_cannot_make_keys_without_end() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let new = || request(&d, ALICE, "POST", "/v1/keys", "").contains("200 OK");
+    assert_eq!((0..150).take_while(|_| new()).count(), 100);
+}
+
+#[test]
+fn a_stopped_server_started_by_hand_is_noticed() {
+    let up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (backend, listen) = (backend_while(up.clone()), free_port());
+    let d = Daemon::start(&with_server(&backend, &listen).replace("resident = true\n", ""));
+    for (name, free) in [("up", [2000, 24000]), ("down", [24000, 24000])] {
+        std::fs::write(d.path(&format!("{name}.json")), probe(free)).unwrap();
+    }
+    let is = |state: &str| d.until(state, |s| s["services"][0]["state"] == state);
+    is("running");
+    std::fs::write(d.path("probe.json"), probe([2000, 24000])).unwrap();
+    let job = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    d.job_state(job, "done");
+    is("stopped");
+    up.store(false, SeqCst);
+    pause(5000);
+    up.store(true, SeqCst);
+    is("running");
+}
+
+#[test]
+fn the_first_look_at_many_servers_feeds_the_watchdog() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = std::os::unix::net::UnixDatagram::bind(dir.path().join("notify")).unwrap();
+    // Accepts connections and never answers.
+    let mute = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mute = mute.local_addr().map(|a| (mute, a.to_string())).unwrap();
+    let config: String = (0..4)
+        .map(|i| {
+            with_server(&mute.1, &free_port())
+                .replace(PLAIN, "")
+                .replace("llm", &format!("s{i}"))
+        })
+        .collect();
+    let _d = Daemon::start_in(dir, &format!("{PLAIN}{config}"), &[]);
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let start = Instant::now();
+    let mut fed = 0;
+    while fed < 3 && start.elapsed() < Duration::from_secs(7) {
+        fed += u32::from(said(&socket).as_deref() == Some("WATCHDOG=1"));
+    }
+    assert_eq!(fed, 3, "not fed between servers");
 }

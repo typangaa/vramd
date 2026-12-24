@@ -1,58 +1,59 @@
 # Changelog
 
-## Unreleased
+## 2.0.0 (not yet released)
+
+Read [Upgrading from 1.x](README.md#upgrading-from-1x) first.
+
+Databases of development builds of 2.0 are not read: end all jobs with that
+build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
+(`~/.local/state/vramd/jobs/`, or `/var/log/vramd/` in multi-user mode).
 
 ### Added
 
-- Jobs are stored in SQLite (`vramd.db` in the state directory). A submission is
-  acknowledged only once it is on disk. If the database cannot be written (full
-  disk), new jobs are refused and nothing is started, running jobs are still
-  reaped and killed, `status` shows the error, and vramd recovers by itself.
-- `vramd history` (`--state`, `--before`, `--limit`, `--json`) and
-  `vramd admin backup FILE`.
-- `[daemon] history_days` (default 30, 0 for ever): older jobs and their logs
-  are deleted.
-- `vramd doctor`: read-only checks of an installation.
-- Root helper: optional host-wide device enforcement (`--enforce-devices`,
-  `--always USER`, off by default) through ACLs on the NVIDIA device nodes. The
-  daemon does not call it yet.
+- Multi-user (system) mode: one unprivileged daemon and a small root helper run
+  each user's jobs as that user; users see only their own jobs; `admin_group`.
+  `vramd doctor` checks an installation. Optional device enforcement
+  (`--enforce-devices`, off by default).
+- Per-user limits and card-hour quotas (`[limits]`), time limits (`--time`,
+  state `timeout`), fair share, `vramd why`, `vramd usage`.
+- `submit --after` and `--array`; `vramd drain` and `undrain`.
+- Elastic LLM servers (`min_vram`, `resize`, `restore`): shrunk for a job instead
+  of stopped.
+- LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,
+  `backend_key_file`, `response_timeout_s` (`504`).
+- Web interface with one-time login (`vramd web`), `public_url`.
+- `vramd history` and `vramd admin backup`; `history_days`, `max_log`.
+- systemd watchdog: the units are `Type=notify`, and a daemon whose scheduling
+  loop stops is restarted.
+- Debian package (`scripts/build-deb.sh`, attached to releases).
 
 ### Changed
 
-- `jobs.json` and `last_id` are no longer used. vramd refuses to start while
-  `jobs.json` holds unfinished jobs: let the old version finish them or cancel
-  them first. Otherwise both files are renamed to `*.v1`, ids continue, and the
-  old jobs and their logs are not shown or pruned.
-- A grace period running over a restart is no longer started again.
-- A request that can never fit (VRAM, cards, RAM, CPUs) is refused at once, exit
-  2. A queued job that stops fitting fails after 10 seconds.
-- `--vram 0`, `--ram 0`, `--cpus 0` and absurdly large values are refused, also
-  by the daemon. `[defaults] ram`/`cpus` and a service's `vram` must be above 0.
-- A `run` or `hold` with a command is `done` only if the command exits 0.
-  Upgrade clients with the daemon: an older client reports no exit code, so its
-  jobs end as `failed`.
-- A job whose client leaves before it starts is `failed`, not `done`.
-- A cancelled or preempted `submit` job is `failed` even if it exits 0.
-- `run` and `hold` leases outlive a daemon restart; clients reconnect.
-- Services have `response_timeout_s` (default 600): the gate answers `504` when
-  no response headers arrive, and `502` when it cannot connect within 10 s.
-- A start command of a `command` service runs in its own systemd scope, so
-  restarting vramd leaves the server running.
+- Jobs are stored in SQLite. `jobs.json` and `last_id` are renamed to `*.v1`;
+  vramd refuses to start while `jobs.json` holds unfinished jobs.
+- The read-only HTML dashboard and its `/v1/status` on TCP are removed.
+  `/metrics` stays, for loopback hosts.
+- A request that can never fit is refused at once (exit 2); sizes and counts of 0
+  are refused.
+- A `run` or `hold` with a command is `done` only if the command exits 0. Upgrade
+  clients with the daemon.
+- A job whose client leaves before it starts is `failed`; a preempted `submit`
+  job is `failed` even if it exits 0; a cancelled one is `cancelled` in
+  `history` and `failed` in `status`.
+- `run` and `hold` outlive a daemon restart; clients reconnect.
+- A start command of a `command` service runs in its own systemd scope.
 
 ### Fixed
 
-- Huge sizes no longer overflow the scheduler; release builds check overflow.
+- Huge sizes no longer overflow the scheduler.
 - One unreadable card, or a failing `nvidia-smi` or `systemctl`, no longer stops
   CPU-only grants, reaping or SIGKILL after grace.
 - A second daemon on the same state directory is refused.
 - A job queued for another card no longer keeps a resident server stopped.
-- A hanging stop command cannot wedge a server: each try is bounded by
-  `start_timeout_s`, three tries, the error shown in `status`.
-- A server still loading when vramd restarts keeps its cards and is not started
-  again.
-- A reboot no longer marks `--requeue` jobs as failed, and jobs still queued are
-  not started (and failed) while the machine goes down.
-- History keeps the jobs that ended last, not those with the highest ids.
+- A hanging stop command cannot wedge a server.
+- A server still loading when vramd restarts is not started again.
+- A reboot no longer marks `--requeue` jobs as failed, and queued jobs are not
+  started while the machine goes down.
 
 ## 1.0.0
 

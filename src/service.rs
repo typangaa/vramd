@@ -16,6 +16,8 @@ pub enum State {
     Running,
     /// New requests are held while the in-flight ones finish.
     Draining,
+    /// Held while its VRAM changes; the server is up.
+    Resizing,
     Stopping,
 }
 
@@ -25,12 +27,6 @@ pub struct Handle {
     in_flight: AtomicUsize,
     waiting: AtomicUsize,
     last_active: Mutex<Instant>,
-}
-
-/// Why a request was not let through.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Busy {
-    pub retry_after_s: u64,
 }
 
 /// One forwarded request. Keep it alive until the response body ends.
@@ -73,6 +69,11 @@ impl Handle {
         self.state.send_replace(state);
     }
 
+    /// Running again after a resize, which is no sign of use.
+    pub fn resume(&self) {
+        self.state.send_replace(State::Running);
+    }
+
     pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
     }
@@ -96,7 +97,8 @@ impl Handle {
 
     /// Wait until the server is running, then count one request in flight.
     /// Waiting is also how the daemon learns that the server is wanted.
-    pub async fn enter(self: &Arc<Self>, max_hold: Duration) -> Result<InFlight, Busy> {
+    /// `None` when it did not come within `max_hold`.
+    pub async fn enter(self: &Arc<Self>, max_hold: Duration) -> Option<InFlight> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let _waiting = Waiting(self);
         let mut state = self.state.subscribe();
@@ -114,10 +116,7 @@ impl Handle {
             }
         })
         .await;
-        match entered {
-            Ok(Some(guard)) => Ok(guard),
-            _ => Err(Busy { retry_after_s: 30 }),
-        }
+        entered.ok().flatten()
     }
 }
 
@@ -146,7 +145,7 @@ mod tests {
     #[tokio::test]
     async fn gives_up_after_max_hold() {
         let h = Handle::new(State::Draining);
-        assert!(h.enter(Duration::from_millis(20)).await.is_err());
+        assert!(h.enter(Duration::from_millis(20)).await.is_none());
         assert_eq!(h.waiting(), 0);
     }
 }

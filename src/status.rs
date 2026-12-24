@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::policy::Score;
 use crate::probe::GpuInfo;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -37,6 +38,14 @@ pub struct Job {
     pub log: Option<String>,
 }
 
+/// `GET /v1/jobs/{id}/why`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Why {
+    pub state: String,
+    pub detail: String,
+    pub score: Option<Score>,
+}
+
 /// One line of `GET /v1/history`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Past {
@@ -54,10 +63,13 @@ pub struct Past {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub name: String,
-    /// "stopped", "starting", "running", "draining" or "stopping".
+    /// "stopped", "starting", "running", "draining", "resizing" or "stopping".
     pub state: String,
     pub gpus: Vec<u32>,
     pub vram_mib: u64,
+    /// What it holds now; below `vram_mib` when shrunk, 0 when stopped.
+    #[serde(default)]
+    pub current_mib: u64,
     pub in_flight: usize,
     pub waiting: usize,
     pub listen: String,

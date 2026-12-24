@@ -15,11 +15,13 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::policy::{After, Outcome};
 use crate::proto::Ask;
 use crate::runner::Limits;
 
-/// One entry per schema version; only ever append.
-const MIGRATIONS: &[&str] = &["
+/// The only schema this build reads. Unreleased builds used 1 to 5.
+const VERSION: usize = 6;
+const SCHEMA: &str = "
 CREATE TABLE spec(id INTEGER PRIMARY KEY, cmd TEXT NOT NULL, cwd TEXT NOT NULL, env TEXT NOT NULL);
 CREATE TABLE job(
   id INTEGER PRIMARY KEY AUTOINCREMENT, uid INTEGER NOT NULL, gid INTEGER NOT NULL,
@@ -32,7 +34,10 @@ CREATE TABLE job(
   exit INTEGER, signal INTEGER, gpu_uuids TEXT NOT NULL DEFAULT '[]',
   cost_rate REAL NOT NULL DEFAULT 0,
   -- The attached client, and the order in which jobs ended.
-  client TEXT, end_seq INTEGER);
+  client TEXT, end_seq INTEGER,
+  -- CLOCK_MONOTONIC (no suspend, no clock steps) of the start in this boot;
+  -- `stopping` is monotonic too.
+  started_mono INTEGER);
 CREATE INDEX job_end_seq ON job(end_seq);
 -- Rewritten to see whether writes work.
 CREATE TABLE probe(n INTEGER NOT NULL);
@@ -41,24 +46,29 @@ CREATE INDEX job_state ON job(state);
 CREATE INDEX job_uid ON job(uid, id);
 CREATE INDEX job_ended ON job(ended);
 CREATE INDEX job_spec ON job(spec_id);
+CREATE INDEX job_array ON job(array_id);
 -- One row per start, so a requeued job keeps what it already used.
 CREATE TABLE run(
   job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
   started INTEGER NOT NULL, ended INTEGER,
-  cards INTEGER NOT NULL, cpus INTEGER NOT NULL, cost_rate REAL NOT NULL);
+  cards INTEGER NOT NULL, cpus INTEGER NOT NULL, cost_rate REAL NOT NULL,
+  -- How long it really ran.
+  secs INTEGER);
 CREATE INDEX run_job ON run(job_id);
 CREATE INDEX run_ended ON run(ended);
-CREATE TABLE dep(
-  job_id INTEGER NOT NULL REFERENCES job(id) ON DELETE CASCADE,
+-- Dependencies once per submission, naming a job or a whole array: rows per
+-- pair of tasks would grow with the square of the array size.
+CREATE TABLE need(spec_id INTEGER NOT NULL REFERENCES spec(id) ON DELETE CASCADE,
   on_id INTEGER NOT NULL, kind TEXT NOT NULL);
-CREATE INDEX dep_job ON dep(job_id);
+CREATE INDEX need_spec ON need(spec_id);
+CREATE TABLE gate_key(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL);
 CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEGER NOT NULL,
   since INTEGER NOT NULL);
-"];
+";
 
 const DAY: u64 = 86_400;
 /// Rows removed by one `prune` call.
-const PRUNE_BATCH: u32 = 200;
+const PRUNE_BATCH: u32 = 20;
 const SELECT: &str = "SELECT job.*, spec.cmd, spec.cwd, spec.env FROM job \
                       JOIN spec ON spec.id = job.spec_id";
 
@@ -93,13 +103,6 @@ impl State {
             _ => false,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DepKind {
-    Ok,
-    Any,
 }
 
 /// A process, told apart from a later one with the same pid.
@@ -139,7 +142,7 @@ pub struct NewJob {
     pub time_limit_s: Option<u64>,
     /// Task indices and how many may run at once.
     pub array: Option<(Vec<u32>, u32)>,
-    pub after: Vec<(u64, DepKind)>,
+    pub after: Vec<(After, u64)>,
     pub created: u64,
 }
 
@@ -172,11 +175,11 @@ pub struct Job {
     pub created: u64,
     pub eligible: Option<u64>,
     pub started: Option<u64>,
-    /// When it was told to stop: grace periods survive a restart.
+    pub started_mono: Option<u64>,
+    /// When it was told to stop, monotonic: grace periods survive a restart.
     pub stopping: Option<u64>,
     pub ended: Option<u64>,
     pub exit: Option<i32>,
-    pub signal: Option<i32>,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
 }
@@ -188,12 +191,13 @@ pub struct Change {
     pub state: State,
     pub detail: String,
     pub at: u64,
+    /// The same moment on CLOCK_MONOTONIC.
+    pub mono: u64,
     pub gpus: Vec<u32>,
     pub limits: Limits,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
     pub exit: Option<i32>,
-    pub signal: Option<i32>,
     /// Sticky: once set it stays.
     pub cancelled: bool,
 }
@@ -208,7 +212,7 @@ pub struct Filter {
 }
 
 /// What one user reserved on one UTC day.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DayUsage {
     /// `YYYY-MM-DD`.
     pub date: String,
@@ -218,11 +222,16 @@ pub struct DayUsage {
     pub cpu_s: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A run: uid, start, end, cards and charge rate.
+type RunRow = (u32, u64, Option<u64>, u32, f64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Drain {
     pub gpu_uuid: String,
     pub reason: String,
-    pub by_uid: u32,
+    /// Told to admins only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub by_uid: Option<u32>,
     pub since: u64,
 }
 
@@ -243,29 +252,35 @@ pub struct Store {
     _lock: File,
 }
 
+/// Take the lock file at `path`, held until the result is dropped. A child that
+/// a killed owner was just starting can hold it for a moment longer, so wait.
+pub(crate) fn lock(path: &Path) -> Result<File> {
+    let file = (OpenOptions::new().create(true).truncate(false).write(true))
+        .mode(0o600)
+        .open(path)
+        .with_context(|| path.display().to_string())?;
+    for _ in 0..20 {
+        // SAFETY: flock on a descriptor we own; no memory is involved.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(file);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    bail!("{} is in use by another vramd", path.display())
+}
+
 impl Store {
-    /// Open or create the database, check it and migrate it. A damaged, newer
+    /// Open or create the database and check it. A damaged, other-version
     /// or foreign file is an error; it is never replaced. Fsyncs; also reads
     /// the whole database, so call it once at start.
     pub fn open(path: &Path) -> Result<Self> {
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(suffixed(path, ".lock"))
-            .with_context(|| format!("create the lock for {}", path.display()))?;
-        // SAFETY: flock on a descriptor we own; no memory is involved.
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            let e = std::io::Error::last_os_error();
-            bail!("{} is in use by another vramd: {e}", path.display());
-        }
+        let lock = lock(&suffixed(path, ".lock"))?;
         if !path.try_exists()? {
             create(path)?;
         }
         let conn = check(path).with_context(|| {
             format!(
-                "cannot use {0}; it is left as it is. Upgrade vramd, or move {0}, {0}-wal and \
+                "cannot use {0}; it is left as it is. If it is damaged, move {0}, {0}-wal and \
                  {0}-shm away and restore a backup",
                 path.display()
             )
@@ -273,9 +288,15 @@ impl Store {
         Ok(Store { conn, _lock: lock })
     }
 
-    /// Record a submission; acknowledge it only if this returns `Ok`. All
-    /// tasks of an array are stored or none. Fsyncs once.
+    /// [`Store::add`], for those who need only the ids.
     pub fn insert(&mut self, new: &NewJob) -> Result<Vec<u64>> {
+        Ok(self.add(new)?.iter().map(|j| j.id).collect())
+    }
+
+    /// Record a submission; acknowledge it only if this returns `Ok`. All
+    /// tasks of an array are stored or none, and read back before the commit:
+    /// nothing can fail once they are in. Fsyncs once.
+    pub fn add(&mut self, new: &NewJob) -> Result<Vec<Job>> {
         let ask = &new.ask;
         let tasks: Vec<Option<u32>> = match &new.array {
             None => vec![None],
@@ -325,20 +346,26 @@ impl Store {
             if index.is_some() && ids.is_empty() {
                 tx.execute("UPDATE job SET array_id = id WHERE id = ?1", [id])?;
             }
-            for (on, kind) in &new.after {
-                // Only older jobs can be named, so there are no cycles.
-                let n = tx.execute(
-                    "INSERT INTO dep SELECT ?1, id, ?3 FROM job WHERE id = ?2 AND spec_id != ?4",
-                    params![id, on, word(kind)?, spec],
-                )?;
-                if n == 0 {
-                    bail!("dependency on unknown job {on}");
-                }
-            }
             ids.push(id);
         }
+        for (kind, on) in &new.after {
+            // Only older jobs can be named, so there are no cycles.
+            let n = tx.execute(
+                "INSERT INTO need SELECT ?1, ?2, ?3 WHERE EXISTS \
+                 (SELECT 1 FROM job WHERE (id = ?2 OR array_id = ?2) AND spec_id != ?1)",
+                params![spec, on, word(kind)?],
+            )?;
+            if n == 0 {
+                bail!("dependency on unknown job {on}");
+            }
+        }
+        let sql = format!("{SELECT} WHERE spec_id = ?1 ORDER BY job.id");
+        let jobs = tx
+            .prepare(&sql)?
+            .query_and_then([spec], read_job)?
+            .collect::<Result<_>>()?;
         tx.commit()?;
-        Ok(ids)
+        Ok(jobs)
     }
 
     /// Move a job to another state, or fail without changing anything if that
@@ -358,9 +385,9 @@ impl Store {
         }
         let starting = c.state == State::Running;
         tx.execute(
-            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, signal = ?5, \
-             cancelled = cancelled OR ?6 WHERE id = ?1",
-            params![id, word(&c.state)?, c.detail, c.exit, c.signal, c.cancelled],
+            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, \
+             cancelled = cancelled OR ?5 WHERE id = ?1",
+            params![id, word(&c.state)?, c.detail, c.exit, c.cancelled],
         )?;
         if starting {
             let mut wanted: Wanted = serde_json::from_str(&wanted)?;
@@ -368,20 +395,28 @@ impl Store {
             wanted.gpus = c.gpus.clone();
             wanted.limits = c.limits.clone();
             tx.execute(
-                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5 \
-                 WHERE id = ?1",
-                params![id, c.at, json(&c.gpu_uuids)?, c.cost_rate, json(&wanted)?],
+                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5, \
+                 started_mono = ?6 WHERE id = ?1",
+                params![
+                    id,
+                    c.at,
+                    json(&c.gpu_uuids)?,
+                    c.cost_rate,
+                    json(&wanted)?,
+                    c.mono
+                ],
             )?;
             tx.execute(
-                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5)",
+                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL)",
                 params![id, c.at, c.gpu_uuids.len(), cpus, c.cost_rate],
             )?;
         } else if c.state == State::Stopping {
-            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.at])?;
+            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.mono])?;
         } else {
             tx.execute(
-                "UPDATE run SET ended = ?2 WHERE job_id = ?1 AND ended IS NULL",
-                [id, c.at],
+                "UPDATE run SET ended = ?2, secs = ifnull(max(0, ?3 - (SELECT started_mono \
+                 FROM job WHERE id = ?1)), secs) WHERE job_id = ?1 AND ended IS NULL",
+                [id, c.at, c.mono],
             )?;
             if c.state == State::Queued {
                 tx.execute(
@@ -402,6 +437,27 @@ impl Store {
         Ok(())
     }
 
+    /// Note how long the open runs have run, for usage and in case the machine
+    /// goes down. Fsyncs if there are any.
+    pub fn checkpoint(&mut self, mono: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE run SET secs = ifnull(max(0, ?1 - (SELECT started_mono FROM job \
+             WHERE id = job_id)), secs) WHERE ended IS NULL",
+            [mono],
+        )?;
+        Ok(())
+    }
+
+    /// Monotonic times of an earlier boot mean nothing now: open runs keep what
+    /// was last noted. Fsyncs.
+    pub fn new_boot(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "BEGIN; UPDATE run SET secs = ifnull(secs, 0) WHERE ended IS NULL;
+             UPDATE job SET started_mono = NULL; COMMIT;",
+        )?;
+        Ok(())
+    }
+
     /// Note that a job being stopped was also cancelled. Fsyncs.
     pub fn cancel(&mut self, id: u64) -> Result<()> {
         self.conn
@@ -415,10 +471,14 @@ impl Store {
         Ok(())
     }
 
-    /// Note when a job's dependencies were met. Fsyncs.
+    /// Note when the dependencies of a job, and so of every task submitted with
+    /// it, were met. Fsyncs, unless that is already noted.
     pub fn set_eligible(&mut self, id: u64, at: u64) -> Result<()> {
-        self.conn
-            .execute("UPDATE job SET eligible = ?2 WHERE id = ?1", [id, at])?;
+        self.conn.execute(
+            "UPDATE job SET eligible = ?2 WHERE eligible IS NULL AND state = 'queued' \
+                 AND spec_id = (SELECT spec_id FROM job WHERE id = ?1)",
+            [id, at],
+        )?;
         Ok(())
     }
 
@@ -441,6 +501,32 @@ impl Store {
     pub fn job(&self, id: u64) -> Result<Option<Job>> {
         let sql = format!("{SELECT} WHERE job.id = ?1");
         Ok(self.jobs(&sql, [id])?.pop())
+    }
+
+    pub fn add_key(&self, hash: &str, uid: u32) -> Result<i64> {
+        let sql = "INSERT INTO gate_key(hash, uid) VALUES (?1, ?2) RETURNING id";
+        Ok(self.conn.query_row(sql, params![hash, uid], |r| r.get(0))?)
+    }
+
+    /// `(id, uid, hash)` of a user's keys, or of all when `uid` is `None`.
+    pub fn keys(&self, uid: Option<u32>) -> Result<Vec<(i64, u32, String)>> {
+        let sql = "SELECT id, uid, hash FROM gate_key WHERE ?1 IS NULL OR uid = ?1 ORDER BY id";
+        let mut q = self.conn.prepare(sql)?;
+        let rows = q.query_map([uid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn hashes(&self) -> Result<std::collections::HashMap<String, u32>> {
+        Ok(self
+            .keys(None)?
+            .into_iter()
+            .map(|(_, u, h)| (h, u))
+            .collect())
+    }
+
+    pub fn revoke_key(&self, id: i64, uid: Option<u32>) -> Result<bool> {
+        let sql = "DELETE FROM gate_key WHERE id = ?1 AND (?2 IS NULL OR uid = ?2)";
+        Ok(self.conn.execute(sql, params![id, uid])? > 0)
     }
 
     /// Every unfinished job, oldest first: what to restore at start.
@@ -469,40 +555,56 @@ impl Store {
 
     fn jobs(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
         let mut stmt = self.conn.prepare_cached(sql)?;
-        let mut rows = stmt.query(args)?;
-        let mut out = Vec::new();
-        while let Some(row) = rows.next()? {
-            out.push(read_job(row)?);
-        }
-        Ok(out)
+        let rows = stmt.query_and_then(args, read_job)?;
+        rows.collect()
     }
 
     /// The jobs `id` waits for.
-    pub fn deps(&self, id: u64) -> Result<Vec<(u64, DepKind)>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT on_id, kind FROM dep WHERE job_id = ?1 ORDER BY on_id")?;
+    pub fn deps(&self, id: u64) -> Result<Vec<(After, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT on_id, kind FROM need WHERE spec_id = \
+                 (SELECT spec_id FROM job WHERE id = ?1) ORDER BY on_id",
+        )?;
         let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
         rows.map(|r| {
             let (on, kind) = r?;
-            Ok((on, parse(&kind)?))
+            Ok((parse(&kind)?, on))
         })
         .collect()
+    }
+
+    /// How the job, or array, that a dependency names stands.
+    pub fn outcome(&self, on: u64) -> Result<Option<Outcome>> {
+        let sql = "SELECT count(*), total(ended IS NULL) > 0, \
+                   total(ended IS NOT NULL AND state != 'done') > 0 \
+                   FROM job WHERE id = ?1 OR array_id = ?1";
+        let row = |r: &Row| Ok((r.get::<_, u64>(0)?, r.get(1)?, r.get(2)?));
+        let (jobs, open, failed) = self.conn.prepare_cached(sql)?.query_row([on], row)?;
+        Ok((jobs > 0).then_some(match (open, failed) {
+            (false, false) => Outcome::Ok,
+            (false, true) => Outcome::Failed,
+            (true, false) => Outcome::Unfinished,
+            (true, true) => Outcome::Failing,
+        }))
     }
 
     /// Reserved GPU and CPU seconds per user and UTC day, from the day holding
     /// `since` to the one holding `now`. Runs still open count up to `now`.
     pub fn usage(&self, since: u64, now: u64, uid: Option<u32>) -> Result<Vec<DayUsage>> {
         let mut stmt = self.conn.prepare_cached(
-            "WITH RECURSIVE days(d) AS (
-               SELECT ?1 UNION ALL SELECT d + ?4 FROM days WHERE d + ?4 <= ?2),
-             part AS (
-               SELECT d, job.uid, user, cards, cpus,
-                 max(0, min(ifnull(run.ended, ?2), d + ?4) - max(run.started, d)) AS secs
+            // One row per day of each run: the cost does not depend on `since`.
+            "WITH RECURSIVE part(d, uid, user, cards, cpus, s, e) AS (
+               SELECT max(run.started, ?1) / ?4 * ?4, job.uid, user, cards, cpus,
+                 max(run.started, ?1),
+                 min(ifnull(run.started + run.secs, ifnull(run.ended, ?2)), ?2)
                FROM run JOIN job ON job.id = run.job_id
-               JOIN days ON run.started < d + ?4 AND ifnull(run.ended, ?2) > d
-               WHERE (run.ended IS NULL OR run.ended > ?1) AND (?3 IS NULL OR job.uid = ?3))
-             SELECT date(d, 'unixepoch'), uid, max(user), sum(cards * secs), sum(cpus * secs)
+               WHERE (run.ended IS NULL OR run.ended > ?1) AND run.started <= ?2
+                 AND (?3 IS NULL OR job.uid = ?3)
+               UNION ALL
+               SELECT d + ?4, uid, user, cards, cpus, s, e FROM part WHERE d + ?4 < e)
+             SELECT date(d, 'unixepoch'), uid, max(user),
+               sum(cards * max(0, min(e, d + ?4) - max(s, d))),
+               sum(cpus * max(0, min(e, d + ?4) - max(s, d)))
              FROM part GROUP BY d, uid ORDER BY d, uid",
         )?;
         let first = since.min(now) / DAY * DAY;
@@ -514,6 +616,18 @@ impl Store {
                 gpu_s: r.get(3)?,
                 cpu_s: r.get(4)?,
             })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn runs(&self, since: u64) -> Result<Vec<RunRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT job.uid, run.started, ifnull(run.started + run.secs, run.ended), \
+             run.cards, run.cost_rate FROM run \
+             JOIN job ON job.id = run.job_id WHERE run.ended IS NULL OR run.ended > ?1",
+        )?;
+        let rows = stmt.query_map([since], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -551,21 +665,24 @@ impl Store {
     /// Delete jobs that ended before `ended_before`, their usage and their
     /// files in `logs`. Jobs that unfinished ones depend on stay. Works in
     /// batches: call again while it returns ids. Fsyncs, and unlinks files.
-    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<u64>> {
-        let old: Vec<(u64, i64)> = self
+    /// Returns (id, uid, whether it was submitted); only those have a log.
+    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<(u64, u32, bool)>> {
+        let old: Vec<(u64, i64, u32, bool)> = self
             .conn
             .prepare_cached(
-                "SELECT id, spec_id FROM job WHERE ended < ?1 AND id NOT IN \
-                 (SELECT on_id FROM dep JOIN job w ON w.id = dep.job_id WHERE w.ended IS NULL) \
+                "WITH wanted AS (SELECT on_id FROM need WHERE spec_id IN \
+                 (SELECT spec_id FROM job WHERE ended IS NULL)) \
+                 SELECT id, spec_id, uid, kind = 'submit' FROM job WHERE ended < ?1 \
+                 AND id NOT IN wanted AND ifnull(array_id, 0) NOT IN wanted \
                  ORDER BY ended LIMIT ?2",
             )?
             .query_map(params![ended_before, PRUNE_BATCH], |r| {
-                Ok((r.get(0)?, r.get(1)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
         // Files go first: after a crash the row is still there to retry from.
-        for (id, _) in &old {
-            for ext in ["log", "exit", "pid"] {
+        for (id, ..) in &old {
+            for ext in ["log", "exit", "pid", "new"] {
                 let file = logs.join(format!("{id}.{ext}"));
                 match std::fs::remove_file(&file) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -576,7 +693,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
-        for (id, spec) in &old {
+        for (id, spec, ..) in &old {
             tx.execute("DELETE FROM job WHERE id = ?1", [id])?;
             tx.execute(
                 "DELETE FROM spec WHERE id = ?1 AND NOT EXISTS \
@@ -585,7 +702,10 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(old.into_iter().map(|(id, _)| id).collect())
+        Ok(old
+            .into_iter()
+            .map(|(id, _, uid, s)| (id, uid, s))
+            .collect())
     }
 
     /// Write a consistent copy to `dest`, which must not exist. Fsyncs, and
@@ -648,24 +768,30 @@ fn create(path: &Path) -> Result<()> {
     }
     let tmp = suffixed(path, ".new");
     let file = private_new(&tmp)?;
-    let mut conn = Connection::open(&tmp)?;
-    migrate(&mut conn, 0)?;
+    let conn = Connection::open(&tmp)?;
+    conn.execute_batch(&format!(
+        "BEGIN; {SCHEMA} PRAGMA user_version = {VERSION}; COMMIT;"
+    ))?;
     conn.close().map_err(|(_, e)| e)?;
     publish(&file, &tmp, path)
 }
 
 fn check(path: &Path) -> Result<Connection> {
-    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    // Look before writing anything: a newer database must stay untouched.
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    // Look before writing anything: another version's database must stay untouched.
     let version: usize = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version > MIGRATIONS.len() {
-        bail!(
-            "schema version {version} is newer than this vramd understands ({})",
-            MIGRATIONS.len()
-        );
-    }
     if version == 0 {
         bail!("damaged or not a vramd database");
+    }
+    if version > VERSION {
+        bail!("schema version {version} is newer than this vramd understands: upgrade vramd");
+    }
+    if version < VERSION {
+        bail!(
+            "schema version {version} is older than this vramd reads: a development build of \
+             2.0 made it. End its jobs with that build, then remove the database (with its \
+             -wal and -shm files) and the job logs, which new ids would meet again"
+        );
     }
     let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if health != "ok" {
@@ -675,25 +801,16 @@ fn check(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
     )?;
-    migrate(&mut conn, version)?;
     Ok(conn)
 }
 
-fn migrate(conn: &mut Connection, from: usize) -> Result<()> {
-    for (i, sql) in MIGRATIONS.iter().enumerate().skip(from) {
-        let tx = conn.transaction()?;
-        tx.execute_batch(sql)?;
-        tx.pragma_update(None, "user_version", i + 1)?;
-        tx.commit()?;
-    }
-    Ok(())
-}
-
-/// Drop the environment (it may hold secrets) once no task needs it.
+/// Once no task needs it, drop the environment (it may hold secrets) and all but
+/// the head of the command, so that what has ended cannot fill the disk.
 fn forget_env(tx: &Transaction, spec: i64) -> Result<()> {
     tx.execute(
-        "UPDATE spec SET env = '[]' WHERE id = ?1 AND NOT EXISTS \
-         (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
+        "UPDATE spec SET env = '[]', cwd = substr(cwd, 1, 4096), cmd = CASE \
+         WHEN length(cmd) > 4096 THEN json_array(substr(cmd, 1, 4096), '(cut)') ELSE cmd END \
+         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
         [spec],
     )?;
     Ok(())
@@ -741,6 +858,9 @@ fn read_job(r: &Row) -> Result<Job> {
             request: wanted.request,
             preemptible: wanted.preemptible,
             requeue: wanted.requeue,
+            time_s: r.get("time_limit_s")?,
+            after: Vec::new(),
+            array: None,
             cmd: serde_json::from_str(&text("cmd")?)?,
             cwd: text("cwd")?,
             env: serde_json::from_str(&text("env")?)?,
@@ -759,10 +879,10 @@ fn read_job(r: &Row) -> Result<Job> {
         created: r.get("created")?,
         eligible: r.get("eligible")?,
         started: r.get("started")?,
+        started_mono: r.get("started_mono")?,
         stopping: r.get("stopping")?,
         ended: r.get("ended")?,
         exit: r.get("exit")?,
-        signal: r.get("signal")?,
         gpu_uuids: serde_json::from_str(&text("gpu_uuids")?)?,
         cost_rate: r.get("cost_rate")?,
     })
@@ -793,6 +913,9 @@ mod tests {
                 },
                 preemptible: true,
                 requeue: true,
+                time_s: Some(60),
+                after: Vec::new(),
+                array: None,
                 cmd: vec!["python".into(), "x.py".into()],
                 cwd: "/home/alice".into(),
                 env: vec![("TOKEN".into(), "secret".into())],
@@ -814,6 +937,7 @@ mod tests {
         Change {
             state,
             at,
+            mono: at,
             gpu_uuids: vec!["GPU-a".into(), "GPU-b".into()],
             limits: new_job("").limits,
             ..Change::default()
@@ -854,6 +978,20 @@ mod tests {
     }
 
     #[test]
+    fn an_ended_job_keeps_only_the_head_of_a_long_command() {
+        let (_dir, mut s) = fresh();
+        let mut new = new_job("a");
+        new.ask.cmd = vec!["x".repeat(900 << 10)];
+        let id = s.insert(&new).unwrap()[0];
+        s.transition(id, &to(State::Cancelled, 20)).unwrap();
+        let cmd = s.job(id).unwrap().unwrap().ask.cmd;
+        assert!(
+            cmd[0].starts_with("[\"xxx") && cmd[0].len() == 4096,
+            "{cmd:.40?}"
+        );
+    }
+
+    #[test]
     fn transitions_are_checked() {
         let (_dir, mut s) = fresh();
         let id = s.insert(&new_job("a")).unwrap()[0];
@@ -889,6 +1027,45 @@ mod tests {
     }
 
     #[test]
+    fn usage_since_the_epoch_costs_only_the_runs() {
+        let (_dir, mut s) = fresh();
+        let late = 20_000 * DAY;
+        for _ in 0..200 {
+            let id = s.insert(&new_job("a")).unwrap()[0];
+            s.transition(id, &to(State::Running, late)).unwrap();
+            s.transition(id, &to(State::Done, late + 60)).unwrap();
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(s.usage(0, late + 100, None).unwrap().len(), 1);
+        assert!(start.elapsed().as_millis() < 500, "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn an_array_after_an_array_stores_one_dependency() {
+        let (_dir, mut s) = fresh();
+        let mut array = new_job("a");
+        array.array = Some(((0..100).collect(), 100));
+        let first = s.insert(&array).unwrap()[0];
+        array.after = vec![(After::Ok, first)];
+        let task = s.insert(&array).unwrap()[99];
+        assert_eq!(s.deps(task).unwrap(), [(After::Ok, first)]);
+        s.transition(first, &to(State::Failed, 1)).unwrap();
+        assert_eq!(s.outcome(first).unwrap(), Some(Outcome::Failing));
+    }
+
+    #[test]
+    fn a_submission_that_cannot_be_read_back_is_not_stored() {
+        let (_dir, mut s) = fresh();
+        let spoil = "CREATE TRIGGER t AFTER INSERT ON job BEGIN \
+                     UPDATE job SET request = 'x' WHERE id = new.id; END";
+        s.conn.execute_batch(spoil).unwrap();
+        assert!(s.insert(&new_job("a")).is_err());
+        let count = "SELECT count(*) FROM job";
+        let jobs: u64 = s.conn.query_row(count, [], |r| r.get(0)).unwrap();
+        assert_eq!(jobs, 0);
+    }
+
+    #[test]
     fn arrays_dependencies_and_paging() {
         let (_dir, mut s) = fresh();
         let mut array = new_job("arr");
@@ -897,13 +1074,13 @@ mod tests {
         let task = s.job(ids[2]).unwrap().unwrap().array.unwrap();
         assert_eq!((task.id, task.index, task.limit), (ids[0], 5, 2));
         let mut next = new_job("next");
-        next.after = vec![(ids[0], DepKind::Ok)];
+        next.after = vec![(After::Ok, ids[0])];
         let next_id = s.insert(&next).unwrap()[0];
-        assert_eq!(s.deps(next_id).unwrap(), [(ids[0], DepKind::Ok)]);
+        assert_eq!(s.deps(next_id).unwrap(), [(After::Ok, ids[0])]);
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, None);
         s.set_eligible(next_id, 50).unwrap();
         assert_eq!(s.job(next_id).unwrap().unwrap().eligible, Some(50));
-        next.after = vec![(999, DepKind::Any)];
+        next.after = vec![(After::Any, 999)];
         assert!(s.insert(&next).is_err());
         assert_eq!(s.live().unwrap().len(), 4);
 
@@ -940,7 +1117,7 @@ mod tests {
         let id = s.insert(&new_job("a")).unwrap()[0];
         let needed = s.insert(&new_job("needed")).unwrap()[0];
         let mut waiting = new_job("waiting");
-        waiting.after = vec![(needed, DepKind::Ok)];
+        waiting.after = vec![(After::Ok, needed)];
         s.insert(&waiting).unwrap();
         for job in [id, needed] {
             s.transition(job, &to(State::Running, 20)).unwrap();
@@ -949,13 +1126,16 @@ mod tests {
         let log = dir.path().join(format!("{id}.log"));
         std::fs::write(&log, "x").unwrap();
         assert!(s.prune(30, dir.path()).unwrap().is_empty());
-        assert_eq!(s.prune(31, dir.path()).unwrap(), [id]);
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [(id, 1000, true)]);
         assert!(!log.exists() && s.job(id).unwrap().is_none());
         assert!(s.job(needed).unwrap().is_some());
 
-        let last = s.insert(&new_job("b")).unwrap()[0];
+        let mut hold = new_job("b");
+        hold.ask.kind = Kind::Hold;
+        let last = s.insert(&hold).unwrap()[0];
         s.transition(last, &to(State::Cancelled, 1)).unwrap();
-        s.prune(31, dir.path()).unwrap();
+        // Only a submitted job has a log to remove.
+        assert_eq!(s.prune(31, dir.path()).unwrap(), [(last, 1000, false)]);
         assert!(s.insert(&new_job("c")).unwrap()[0] > last);
         s.floor_id(1000).unwrap();
         s.floor_id(5).unwrap();
@@ -975,7 +1155,7 @@ mod tests {
         let mut d = Drain {
             gpu_uuid: "GPU-a".into(),
             reason: "fan".into(),
-            by_uid: 0,
+            by_uid: Some(0),
             since: 5,
         };
         s.drain(&d).unwrap();
@@ -1038,6 +1218,14 @@ mod tests {
         let newer = std::fs::read(&path).unwrap();
         assert!(refused(&path).contains("newer"));
         assert_eq!(std::fs::read(&path).unwrap(), newer);
+
+        std::fs::write(&path, &good).unwrap();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1").unwrap();
+        drop(conn);
+        let older = std::fs::read(&path).unwrap();
+        assert!(refused(&path).contains("development build"));
+        assert_eq!(std::fs::read(&path).unwrap(), older);
 
         let mut torn = good.clone();
         torn[4096..8192].fill(0xAB);

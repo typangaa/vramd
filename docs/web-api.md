@@ -1,7 +1,19 @@
 # vramd web API and UI brief (2.0, draft contract)
 
-Status: the backend for this API is **not written yet**. Build the UI against mock data that matches the shapes below.
-If a shape has to change, change this file in the same pull request and say why.
+Status: implemented by `src/web.rs`. If a shape has to change, change this file in the same pull request and say why.
+
+Where the daemon differs from the draft below:
+- Array tasks have plain numeric ids (`"12"`), not `"12_7"`; `GET /api/jobs/{id}` takes that number.
+- `estimated_start_at` is always `null`. A job's `user` is its owner's name.
+- A `GET .../log` without `offset` returns the last 64 KiB, starting on a character boundary. A job that has not started has `{"data": "", "next_offset": 0, "eof": false}`.
+- `share` and `fair_factor` come from the same scoring as `vramd why`, among the users with usage in the window.
+- Jobs that are not `submit` have no log (400). Unknown ids and other users' jobs are 404; a bad code is 401.
+  A request that cannot be parsed (say `state=bogus`) gets 400 or 415 with a plain-text body.
+- A job that was given whole cards has `vram_mib` 0.
+- Usage dates are UTC days.
+- No `Origin` check is needed: nothing is sent automatically (no cookies) and no CORS header is ever set, so another
+  site can neither read an answer nor send the token. Foreign `Host` names get 403.
+- The code is created by `POST /v1/web/code` on the unix socket (`vramd web`), valid 5 minutes.
 
 ## Deliverable
 
@@ -70,7 +82,7 @@ A job that belongs to someone else returns 404.
   ]
 }
 ```
-Service states: `stopped`, `starting`, `running`, `draining`, `stopping`.
+Service states: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`.
 
 ### `GET /api/jobs?state=&before=<id>&limit=50` (newest first)
 ```json
@@ -82,7 +94,7 @@ Service states: `stopped`, `starting`, `running`, `draining`, `stopping`.
  ],
  "next_before": null}
 ```
-- `id` is a string; array tasks look like `"12_7"`.
+- `id` is a string of digits.
 - `kind`: `run`, `submit`, `hold`. `class`: `interactive`, `batch`.
 - `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
 - `detail`: why it waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`).
@@ -106,5 +118,5 @@ Without `offset`, returns the last 64 KiB. Poll with `next_offset` until `eof`. 
 ```
 A non-admin gets only their own numbers.
 
-### `POST /api/gpus/{index}/drain` `{"reason": "fan", "now": false}` and `POST /api/gpus/{index}/resume`
-Admin only. Return `{}`. `now: true` also stops the jobs on that card.
+### `POST /api/gpus/{index}/drain` `{"reason": "fan"}` and `POST /api/gpus/{index}/resume`
+Admin only. Return `{}`. Running jobs are not stopped.

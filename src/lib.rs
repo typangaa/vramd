@@ -1,8 +1,18 @@
+/// The standard one panics when the log cannot be written (a full disk, a
+/// journal restarting), which would take a task of the daemon with it.
+macro_rules! eprintln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod api;
 pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod doctor;
+pub mod elastic;
 pub mod gate;
 pub mod helper;
 pub mod job_exec;

@@ -135,7 +135,7 @@ fn parse_processes(csv: &str) -> Vec<GpuProcess> {
         .collect()
 }
 
-fn cgroup_of(pid: u32) -> String {
+pub(crate) fn cgroup_of(pid: u32) -> String {
     std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
         .ok()
         .and_then(|t| {

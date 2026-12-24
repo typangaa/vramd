@@ -10,3 +10,6 @@ unit=vramd-job-$id.service
 id=$(submit --no-gpu -- sh -c 'exit 3')
 job_state "$id" failed
 eq detail "$(job "$id" detail)" "exit 3"
+# A bare hold has no unit, and ends at its time limit all the same.
+timeout 60 runuser -u alice -- env VRAMD_SOCKET=/run/user/$(id -u alice)/vramd.sock \
+    /home/alice/.local/bin/vramd hold --gpu 0 --time 2s >/dev/null 2>&1 || [ $? != 124 ] || fail "the hold outlived its limit"

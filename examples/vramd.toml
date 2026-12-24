@@ -1,9 +1,17 @@
-# ~/.config/vramd/config.toml
+# vramd configuration.
+# Single-user mode:  ~/.config/vramd/config.toml
+# Multi-user mode:   /etc/vramd/config.toml
+# A line starting "#key" is an optional setting. Check with `vramd check-config`
+# and restart the daemon after a change.
+
 [daemon]
-dashboard = "127.0.0.1:8787"   # read-only; "" disables
-grace_s = 30
-pin_cpus = false
+dashboard = "127.0.0.1:8787"   # web interface and /metrics; "" disables
+#public_url = "https://gpu.example.org"   # needed if dashboard is not on loopback
+grace_s = 30                   # between SIGTERM and SIGKILL
+pin_cpus = false               # give each job its own CPU cores
 history_days = 30              # ended jobs and logs older than this go; 0 keeps them
+max_log = "1G"                 # a job with a larger log is stopped; 0: no limit
+#admin_group = "vramd-admin"   # multi-user mode: admins besides root (must exist)
 
 [headroom]                     # never handed out
 vram = "512M"
@@ -15,21 +23,52 @@ idle = "2G"                    # a card using more than this is not "empty"
 ram = "8G"
 cpus = 4
 
+# Per-user limits. Nothing is limited unless set.
+[limits]
+#max_gpus = 1
+#max_cpus = 16
+#max_ram = "64G"
+#max_running = 4
+#max_queued = 100
+#max_time = "1d"
+#default_time = "4h"
+#max_hold = "8h"               # ceiling for `hold` and interactive jobs
+#gpu_hours = 100.0             # card-hours per window; 0: no limit
+#window_days = 14              # must be below history_days
+#interactive = true
+#share = 1                     # weight in fair share
+
+# Overrides for a group or a user, any of the keys above:
+#[limits.group.lab]
+#max_gpus = 2
+#[limits.user.alice]
+#share = 2
+
 # An LLM server that gives up its GPU for renders and training.
 # Run the server itself on `backend`; point clients at `listen`.
+# (In multi-user mode only `control = { systemd = .. }` works; see README.)
 [[service]]
 name = "llm"
 control = { systemd = "llama-server.service" }   # or { command = { start = [..], stop = [..] } }
 gpus = [0]
-vram = "20G"
+vram = "20G"                   # what it really uses
 ram = "32G"
 cpus = 8
 listen = "127.0.0.1:8090"
 backend = "127.0.0.1:8080"
 health_path = "/health"
-resident = true                # keep loaded while nothing else waits
+resident = true                # keep loaded while no job waits for its cards
 idle_yield_s = 60              # quiet for this long: batch jobs may take the card
 max_hold_s = 300               # held longer than this: 503 + Retry-After
-drain_timeout_s = 600
+drain_timeout_s = 600          # wait this long for in-flight requests
 start_timeout_s = 600
-# response_timeout_s = 600  # wait for response headers, then 504
+response_timeout_s = 600       # no response headers by then: 504
+#auth = "key"                  # "none" or "key"; default "none" in single-user mode
+#backend_key_file = "/etc/vramd/llm.key"   # sent to the server, which must require it
+# Elastic (all three or none; one card, systemd control): shrink the server
+# beside a job instead of stopping it. This is Strata with "vram_elastic": true.
+# {free_mib} is what it must leave free on the card, {target_mib} what it should use.
+#min_vram = "7G"
+#resize = { http = { path = "/v1/vram", body = '{"reserve_mib": {free_mib}}' } }
+#restore = { http = { path = "/v1/vram", body = '{"reserve_mib": null}' } }
+# A hook may also be a command: resize = { command = ["prog", "{target_mib}"] }
