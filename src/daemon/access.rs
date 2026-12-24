@@ -4,6 +4,7 @@
 
 use std::process::Command;
 
+use super::jobs::KEYS;
 use super::*;
 
 /// The process behind a request, as the kernel names it.
@@ -261,7 +262,16 @@ impl Daemon {
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
         let key = format!("vk_{}", crate::web::random(crate::web::URANDOM)?);
         let hash = crate::gate::hash_key(&key);
-        let id = self.lock().store.add_key(&hash, who.uid)?;
+        let mut inner = self.lock();
+        // Each is a write on disk, so they count like submits.
+        if !who.admin && !inner.may_submit(who.uid) {
+            bail!("making keys too fast: try again in a moment");
+        }
+        if inner.store.keys(Some(who.uid))?.len() >= KEYS {
+            bail!("at most {KEYS} keys: revoke one first");
+        }
+        let id = inner.store.add_key(&hash, who.uid)?;
+        drop(inner);
         self.keys.write().expect("lock").insert(hash, who.uid);
         Ok((id, key))
     }

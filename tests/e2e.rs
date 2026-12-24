@@ -2517,3 +2517,11 @@ fn a_job_without_rm_in_its_path_is_not_run_twice() {
     pause(2500);
     assert_eq!(std::fs::read_to_string(d.path("runs")).unwrap(), "x\n");
 }
+
+#[test]
+fn a_user_cannot_make_keys_without_end() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let new = || request(&d, ALICE, "POST", "/v1/keys", "").contains("200 OK");
+    assert_eq!((0..150).take_while(|_| new()).count(), 100);
+}

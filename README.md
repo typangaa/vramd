@@ -289,7 +289,7 @@ Without keys the gate refuses browser requests from pages of other sites (by
 `Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
 
 ```sh
-vramd key new         # prints the key once; only its hash is stored
+vramd key new         # prints the key once; only its hash is stored (100 per user)
 vramd key list        # your keys (an admin: everyone's)
 vramd key revoke 3    # stops working at once
 ```

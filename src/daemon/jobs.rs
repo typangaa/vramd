@@ -31,6 +31,8 @@ pub(super) const NO_SUCH_JOB: &str = "no such job";
 /// Submits one user may make at once, and how many come back each second.
 const BURST: f64 = 200.0;
 const PER_SECOND: f64 = 5.0;
+/// Most gate keys one user may have.
+pub(super) const KEYS: usize = 100;
 /// Most bytes of specs one user may have unfinished, each array task counted.
 const SPEC_BYTES: usize = 64 << 20;
 
@@ -159,7 +161,7 @@ impl Job {
 
 impl Inner {
     /// Take one submit out of the user's bucket, if there is one.
-    fn may_submit(&mut self, uid: u32) -> bool {
+    pub(super) fn may_submit(&mut self, uid: u32) -> bool {
         let at = Instant::now();
         let (left, then) = self.buckets.entry(uid).or_insert((BURST, at));
         *left = BURST.min(*left + at.duration_since(*then).as_secs_f64() * PER_SECOND);
