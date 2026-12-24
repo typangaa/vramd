@@ -24,7 +24,7 @@ eq "the daemon runs" "$(systemctl is-active vramd)" active
 status=$(sys alice status)
 grep -q '^ERROR: another program holds 127.0.0.1:' <<<"$status" || fail "status: $status"
 grep -q '^service llm  unavailable' <<<"$status" || fail "service: $status"
-journalctl -u vramd -b --no-pager | grep -q 'cannot listen on 127.0.0.1:8788' || fail "not logged"
+journalctl -u vramd -b --no-pager | grep 'cannot listen on 127.0.0.1:8788' >/dev/null || fail "not logged"
 out=$(sys root doctor) && fail "doctor is content: $out"
 grep -q 'another program holds' <<<"$out" || fail "doctor: $out"
 out=$(sys alice web 2>&1) && fail "a link to bob's server: $out"

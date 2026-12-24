@@ -19,6 +19,5 @@ mknod -m 666 $dev/nvidiactl c 195 255
 mknod -m 666 $dev/nvidia0 c 195 0
 mknod -m 666 $dev/nvidia1 c 195 1
 cp /root/test.conf.saved /etc/systemd/system/vramd-helper.service.d/test.conf
-systemctl daemon-reload && systemctl restart vramd-helper
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart
 eq "modes after turning it off" "$(stat -c %a $dev/* | sort -u)" 666
