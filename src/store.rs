@@ -798,11 +798,13 @@ fn check(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Drop the environment (it may hold secrets) once no task needs it.
+/// Once no task needs it, drop the environment (it may hold secrets) and all but
+/// the head of the command, so that what has ended cannot fill the disk.
 fn forget_env(tx: &Transaction, spec: i64) -> Result<()> {
     tx.execute(
-        "UPDATE spec SET env = '[]' WHERE id = ?1 AND NOT EXISTS \
-         (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
+        "UPDATE spec SET env = '[]', cwd = substr(cwd, 1, 4096), cmd = CASE \
+         WHEN length(cmd) > 4096 THEN json_array(substr(cmd, 1, 4096), '(cut)') ELSE cmd END \
+         WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM job WHERE spec_id = ?1 AND ended IS NULL)",
         [spec],
     )?;
     Ok(())
@@ -967,6 +969,20 @@ mod tests {
         assert!(job.ask.env.is_empty());
         assert_eq!(job.ask.cmd, ["python", "x.py"]);
         assert!(s.live().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_ended_job_keeps_only_the_head_of_a_long_command() {
+        let (_dir, mut s) = fresh();
+        let mut new = new_job("a");
+        new.ask.cmd = vec!["x".repeat(900 << 10)];
+        let id = s.insert(&new).unwrap()[0];
+        s.transition(id, &to(State::Cancelled, 20)).unwrap();
+        let cmd = s.job(id).unwrap().unwrap().ask.cmd;
+        assert!(
+            cmd[0].starts_with("[\"xxx") && cmd[0].len() == 4096,
+            "{cmd:.40?}"
+        );
     }
 
     #[test]
