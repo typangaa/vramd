@@ -69,7 +69,7 @@ if grep -q "$secret" <<<"$shown"; then fail "secret in ps"; fi
 pid=$(systemctl show -p MainPID --value $unit)
 as_bob cat "/proc/$pid/cmdline" >/dev/null || fail "bob cannot read cmdline at all: test is wrong"
 if as_bob cat "/proc/$pid/environ" 2>/dev/null; then fail "bob read her environment"; fi
-tr '\0' '\n' <"/proc/$pid/environ" | grep -q "SECRET=$secret" || fail "the job lost its environment"
+tr '\0' '\n' <"/proc/$pid/environ" | grep "SECRET=$secret" >/dev/null || fail "the job lost its environment"
 if as_bob cat "/var/log/vramd/101.$alice.log" 2>/dev/null; then fail "bob read her log"; fi
 if as_bob ls /run/vramd-helper 2>/dev/null; then fail "bob listed the helper directory"; fi
 
@@ -91,8 +91,8 @@ install -d -m 700 /srv/roots && echo private >/srv/roots/f
 ok "$(start_job 104 "$alice" /srv/roots '[]' '["cat","f"]')"
 wait_for "cwd refusal" unit_is 104 failed
 eq status "$(unit_field 104 status)" 126
-job_log 104 | grep -q 'Permission denied' || fail "no permission error: $(job_log 104)"
-if job_log 104 | grep -q '^private'; then fail "read as root"; fi
+job_log 104 | grep 'Permission denied' >/dev/null || fail "no permission error: $(job_log 104)"
+if job_log 104 | grep '^private' >/dev/null; then fail "read as root"; fi
 for i in 102 103 104; do ok "{\"verb\":\"reap\",\"id\":$i,\"kind\":\"job\"}"; done
 eq "units left" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 

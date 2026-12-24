@@ -11,7 +11,7 @@ eq "log owner and mode" "$(stat -c '%U:%G %a' "/var/log/vramd/501.$bob.log")" "b
 ok '{"verb":"reap","id":501,"kind":"job"}'
 ok "$(start_job 501 "$alice" / '[]' '["sh","-c","cat /proc/self/fd/1; echo mine"]')"
 wait_for job unit_is 501 exited
-if job_log 501 | grep -q BOB-PRIVATE; then fail "alice got bob's log"; fi
+if job_log 501 | grep BOB-PRIVATE >/dev/null; then fail "alice got bob's log"; fi
 eq "bob's log is untouched" "$(job_log 501 bob)" BOB-PRIVATE
 # The same job run again appends.
 ok '{"verb":"reap","id":501,"kind":"job"}'
@@ -70,7 +70,7 @@ mkdir -p /mnt/frozen && mount -o loop /root/frozen.img /mnt/frozen && chmod 777 
 fsfreeze -f /mnt/frozen
 trap 'fsfreeze -u /mnt/frozen 2>/dev/null || true' EXIT
 ok "$(start_job 505 "$alice" / '[]' '["touch","/mnt/frozen/f"]')"
-stuck() { ps -o stat= -C touch | grep -q '^D'; }
+stuck() { ps -o stat= -C touch | grep '^D' >/dev/null; }
 wait_for "job stuck in the kernel" stuck
 t=$(ms)
 helper '{"verb":"reap","id":505,"kind":"job"}' >/tmp/reap &
@@ -168,5 +168,5 @@ systemctl kill --kill-whom=main -s SIGKILL vramd-helper
 wait_for "the leftover spec to go" test ! -e /run/vramd-helper/spec/521
 [ -e /run/vramd-helper/spec/520.taint ] || fail "the mark was lost"
 rm /run/vramd-helper/spec/520.taint
-wait_for "helper socket" helper '{"verb":"show"}'
+helper_restart # also clears the start limit that the kill counted against
 eq "helper still up" "$(systemctl is-active vramd-helper)" active

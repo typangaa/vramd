@@ -16,14 +16,14 @@ restart() {
     as alice systemctl --user restart vramd
     wait_for "daemon socket" as alice vramd status
 }
-serving() { as alice vramd status | grep -q '^service web  running'; }
+serving() { as alice vramd status | grep '^service web  running' >/dev/null; }
 restart
 wait_for "server to start" serving
 server=$(cat /home/alice/server.pid)
 
 as alice vramd hold --gpu 1 >/dev/null 2>&1 &
 hold=$!
-held() { as alice vramd status | grep -q ' running  *hold '; }
+held() { as alice vramd status | grep ' running  *hold ' >/dev/null; }
 wait_for "hold" held
 restart
 id=$(submit --gpu 1 -- true)
