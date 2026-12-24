@@ -2475,3 +2475,18 @@ fn status_into_a_closed_pipe_does_not_panic() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{err}");
 }
+
+#[test]
+fn an_attached_job_ends_at_its_time_limit() {
+    let d = Daemon::start(PLAIN);
+    for (id, args) in [(1, &["hold"][..]), (2, &["run", "--", "sleep", "30"][..])] {
+        let mut args = args.to_vec();
+        args.splice(1..1, ["--gpu", "0", "--time", "2s"]);
+        let mut c = d.command();
+        c.args(args).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut client = c.spawn().unwrap();
+        d.job_state(id, "running");
+        d.job_state(id, "failed");
+        client.wait().unwrap();
+    }
+}
