@@ -2099,7 +2099,7 @@ fn a_big_queue_still_feeds_the_watchdog_in_time() {
         .spawn()
         .unwrap();
     d.until("held", |s| job(s, 1)["state"] == "running");
-    for uid in 1001..1011 {
+    for uid in 5001..5011 {
         let ask = serde_json::json!({
             "kind": "submit", "name": "q", "class": "batch", "priority": 0,
             "request": {"gpus": {"any": 1}, "vram_mib": 1000, "ram_mib": 100, "cpus": 1, "exclusive": false},
