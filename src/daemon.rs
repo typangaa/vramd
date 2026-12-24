@@ -226,7 +226,7 @@ impl Daemon {
             snapshot: Snapshot::default(),
             cards: BTreeMap::new(),
             cards_known: false,
-            error: None,
+            error: Some("starting: the machine has not been read yet".into()),
             reported: None,
             reaping: BTreeSet::new(),
             limits,

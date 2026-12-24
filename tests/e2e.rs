@@ -2095,6 +2095,17 @@ async fn a_hung_helper_does_not_hold_the_main_loop_for_long() {
     assert!(start.elapsed() < Duration::from_secs(30));
 }
 
+#[test]
+fn before_the_first_probe_status_says_so() {
+    let slow = "#!/bin/sh\nsleep 2\n";
+    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", slow)]);
+    let error = |s: &Value| s["error"].as_str().unwrap_or("").to_string();
+    d.until("starting", |s| error(s).starts_with("starting:"));
+    d.until("read", |s| {
+        s["ram_total_mib"] != 0 && !error(s).starts_with("starting:")
+    });
+}
+
 /// A daemon with a stand-in for systemd's notification socket.
 fn watched(tools: &[(&str, &str)]) -> (Daemon, std::os::unix::net::UnixDatagram) {
     let dir = tempfile::tempdir().unwrap();
