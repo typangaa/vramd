@@ -280,7 +280,7 @@ impl Store {
         }
         let conn = check(path).with_context(|| {
             format!(
-                "cannot use {0}; it is left as it is. Upgrade vramd, or move {0}, {0}-wal and \
+                "cannot use {0}; it is left as it is. If it is damaged, move {0}, {0}-wal and \
                  {0}-shm away and restore a backup",
                 path.display()
             )
@@ -783,9 +783,15 @@ fn check(path: &Path) -> Result<Connection> {
     if version == 0 {
         bail!("damaged or not a vramd database");
     }
-    if version != VERSION {
-        let age = if version > VERSION { "newer" } else { "older" };
-        bail!("schema version {version} is {age} than this vramd understands ({VERSION})");
+    if version > VERSION {
+        bail!("schema version {version} is newer than this vramd understands: upgrade vramd");
+    }
+    if version < VERSION {
+        bail!(
+            "schema version {version} is older than this vramd reads: a development build of \
+             2.0 made it. End its jobs with that build, then remove the database (with its \
+             -wal and -shm files) and the job logs, which new ids would meet again"
+        );
     }
     let health: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if health != "ok" {
@@ -1218,7 +1224,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 1").unwrap();
         drop(conn);
         let older = std::fs::read(&path).unwrap();
-        assert!(refused(&path).contains("older"));
+        assert!(refused(&path).contains("development build"));
         assert_eq!(std::fs::read(&path).unwrap(), older);
 
         let mut torn = good.clone();
