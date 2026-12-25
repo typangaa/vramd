@@ -123,6 +123,7 @@ vramd hold --gpu 1 -- UnrealEditor                  # this card is mine
 vramd status                                        # --json for scripts
 vramd why 12                                        # why it waits, or how it ended
 vramd logs 12 -f                                    # submitted jobs only
+vramd wait 12 --timeout 2h                          # silent until it ends; --array
 vramd cancel 12
 vramd history --state failed                        # --before ID: next page
 vramd usage --days 30                               # GPU-hours and CPU-hours
@@ -147,6 +148,15 @@ job takes the environment and directory of the shell that submitted it. `run`
 returns the command's exit code; 2 with a `vramd:` message means vramd refused
 or failed. A job is `done` only if its command exited 0. A request that can
 never fit on this machine or under your limits is refused at once.
+
+`wait` blocks until a job has ended, also over a daemon restart, and prints one
+line on stderr. It exits 0 if the job is done, else with the job's exit code (1
+if it has none), and 2 if vramd failed or `--timeout` passed. `--array` waits for
+every task of the job's array.
+
+`--vram` is not enforced. A running job that shares its cards and holds clearly
+more on one than it declared (over 10%, at least 512 MiB) says so in its detail:
+`using 14200 MiB of 8192 MiB declared`.
 
 `hold` takes the named cards without asking for them to be empty, is not limited
 in CPU or RAM unless it runs a command in multi-user mode, and lasts as long as
@@ -352,7 +362,8 @@ has users, cards and reasons, but no job names, commands or environments.
 ## Data, backup and restore
 
 The database `vramd.db` holds jobs, keys (hashed) and drains. Ended jobs and
-their logs are deleted after `history_days` (30; 0 keeps them). A job whose log
+their logs are deleted after `history_days` (30; 0 keeps them), an array's
+together once its last task is that old. A job whose log
 passes `max_log` (1G; 0 for no limit) is stopped. If the database cannot be
 written (full disk), nothing new is accepted or started and `status` says so. If
 vramd itself dies meanwhile, a job it had just stopped shows as `failed`, without

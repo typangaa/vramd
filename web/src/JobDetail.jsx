@@ -7,6 +7,11 @@ const LOG_LIMIT = 200_000
 
 const quote = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)
 
+function detailLabel(state) {
+  if (state === 'queued') return 'Waiting because'
+  return state === 'running' ? 'Warning' : 'Ended because'
+}
+
 export default function JobDetail({ id }) {
   const path = `jobs/${encodeURIComponent(id)}`
   const poll = usePoll(path, 2000, (job) => ENDED.includes(job.state))
@@ -23,7 +28,7 @@ export default function JobDetail({ id }) {
             <p className="wrap lead"><Badge state={job.state} /> {job.name}</p>
             {job.detail && (
               <p className="notice wrap">
-                <strong>{ENDED.includes(job.state) || job.state === 'stopping' ? 'Ended because' : 'Waiting because'}:</strong> {job.detail}
+                <strong>{detailLabel(job.state)}:</strong> {job.detail}
               </p>
             )}
             {canCancel(job) && <p><CancelButton job={job} action={action} /></p>}

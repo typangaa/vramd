@@ -48,6 +48,15 @@ pub struct Why {
     pub score: Option<Score>,
 }
 
+/// `GET /v1/jobs/{id}/wait`, once there is nothing left to wait for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ended {
+    /// What `vramd wait` exits with.
+    pub code: i32,
+    /// How it ended, in one line.
+    pub line: String,
+}
+
 /// One line of `GET /v1/history`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Past {

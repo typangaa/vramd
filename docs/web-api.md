@@ -100,7 +100,7 @@ service is shrunk and 0 when stopped.
 - `id` is a string of digits.
 - `kind`: `run`, `submit`, `hold`. `class`: `interactive`, `batch`.
 - `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
-- `detail`: why it waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`).
+- `detail`: why it waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`). A running job has none unless it holds clearly more VRAM than declared (`using 14200 MiB of 8192 MiB declared`).
 
 ### `GET /api/jobs/{id}`
 One job object, plus `"cmd": ["python", "x.py"]` and `"cwd": "/home/alice"`.

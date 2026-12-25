@@ -102,6 +102,8 @@ impl Job {
         self.stop_since = None;
         self.rec.state = state;
         self.rec.detail = detail;
+        // For whoever asks before it is on disk.
+        self.rec.exit = self.exit;
     }
 
     /// It has to leave, or could not stay, before its command ever ran.
@@ -403,6 +405,51 @@ impl Daemon {
         drop(inner);
         self.kick.notify_one();
         Ok(first)
+    }
+
+    /// How job `id` ended, or with `array` every task of its array; `None`
+    /// while there is something to wait for.
+    pub fn ended(&self, who: &Caller, id: u64, array: bool) -> Result<Option<status::Ended>> {
+        let mut inner = self.lock();
+        let rec = inner.record(who, id)?;
+        let array = rec.array.filter(|_| array).map(|a| a.id);
+        let tasks = match array {
+            None => vec![rec],
+            Some(of) => {
+                // Answered from memory, so that waiting on a big array is cheap.
+                let mut queue = inner.jobs.values();
+                if queue.any(|j| j.rec.array.is_some_and(|a| a.id == of) && !j.rec.state.ended()) {
+                    return Ok(None);
+                }
+                let rows = inner.store.array(of)?.into_iter();
+                rows.map(|r| inner.jobs.get(&r.id).map_or(r, |j| j.rec.clone()))
+                    .collect()
+            }
+        };
+        if tasks.iter().any(|r| !r.state.ended()) {
+            return Ok(None);
+        }
+        let bad: Vec<_> = tasks.iter().filter(|r| r.state != State::Done).collect();
+        let how = |r: &store::Job| {
+            let state = format!("{:?}", r.state).to_lowercase();
+            // The detail may quote a user's path: keep it to one line.
+            let detail = r.detail.replace(char::is_control, " ");
+            format!("job {}: {state} ({detail})", r.id)
+        };
+        let line = match (array, bad.first()) {
+            (None, _) => how(&tasks[0]),
+            (Some(of), None) => format!("array {of}: {} tasks done", tasks.len()),
+            (Some(of), Some(first)) => format!(
+                "array {of}: {} of {} tasks not done, first {}",
+                bad.len(),
+                tasks.len(),
+                how(first)
+            ),
+        };
+        let code = bad
+            .first()
+            .map_or(0, |r| r.exit.filter(|&c| c != 0).unwrap_or(1));
+        Ok(Some(status::Ended { code, line }))
     }
 
     /// An attached client says what its command returned, before it leaves.

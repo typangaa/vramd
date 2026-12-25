@@ -193,6 +193,139 @@ fn the_daemon_logs_what_became_of_a_job_but_not_what_it_was() {
     assert!(!log.contains("hush"), "{log}");
 }
 
+impl Daemon {
+    /// `vramd wait`, and what it said on stderr.
+    fn wait(&self, args: &[&str]) -> (i32, String) {
+        let out = self.command().arg("wait").args(args).output().unwrap();
+        assert!(out.stdout.is_empty(), "{out:?}");
+        let said = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code().unwrap_or(-1), said)
+    }
+}
+
+#[test]
+fn wait_blocks_until_the_job_ends_and_exits_as_it_did() {
+    let d = Daemon::start(PLAIN);
+    let failing = d.submit(&["--no-gpu"], "echo noise; sleep 1; exit 3");
+    let said = (3, format!("job {failing}: failed (exit 3)\n"));
+    assert_eq!(d.wait(&[&failing.to_string()]), said);
+    // And for one that ended before.
+    assert_eq!(d.wait(&[&failing.to_string()]), said);
+    let good = d.submit(&["--no-gpu"], "true");
+    assert_eq!(d.wait(&[&good.to_string()]).0, 0);
+
+    // Asked once more when the time is up, not only every 2 s.
+    // More than one try, as a busy machine may notice the end too late.
+    assert!((0..5).any(|_| {
+        let brief = d.submit(&["--no-gpu"], "sleep 0.3").to_string();
+        d.wait(&[&brief, "--timeout", "1s"]).0 == 0
+    }));
+
+    let endless = d.submit(&["--gpu", "0"], "sleep 30").to_string();
+    let (code, said) = d.wait(&[&endless, "--timeout", "1s"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("has not ended"), "{said}");
+    let queued = d.submit(&["--gpu", "0"], "true").to_string();
+    assert_eq!(d.output(&["cancel", &queued]).0, 0);
+    let (code, said) = d.wait(&[&queued]);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("cancelled"), "{said}");
+    assert_eq!(d.output(&["cancel", &endless]).0, 0);
+
+    let (code, said) = d.wait(&["999"]);
+    assert_eq!(code, 2, "{said}");
+    assert!(said.contains("no such job"), "{said}");
+    // Another user's job does not exist.
+    let path = format!("/v1/jobs/{good}/wait?array=false");
+    assert!(request(&d, BOB, "GET", &path, "").contains("no such job"));
+}
+
+#[test]
+fn wait_array_waits_for_every_task() {
+    let d = Daemon::start(PLAIN);
+    let script = "case $VRAMD_ARRAY_INDEX in 0) ;; 1) exit 4 ;; *) sleep 4 ;; esac";
+    let first = d.submit(&["--no-gpu", "--array", "0-2"], script);
+    // Without --array, only the task named.
+    assert_eq!(d.wait(&[&first.to_string()]).0, 0);
+    let member = (first + 1).to_string();
+    assert_eq!(d.wait(&[&member, "--array", "--timeout", "1s"]).0, 2);
+    let (code, said) = d.wait(&[&member, "--array"]);
+    assert_eq!(code, 4, "{said}");
+    let want =
+        format!("array {first}: 1 of 3 tasks not done, first job {member}: failed (exit 4)\n");
+    assert_eq!(said, want);
+    let first = d
+        .submit(&["--no-gpu", "--array", "0-1"], "true")
+        .to_string();
+    let (code, said) = d.wait(&[&first, "--array"]);
+    assert_eq!((code, said), (0, format!("array {first}: 2 tasks done\n")));
+}
+
+#[test]
+fn wait_rides_out_a_daemon_restart() {
+    let mut d = Daemon::start(PLAIN);
+    let id = d.submit(
+        &["--no-gpu"],
+        "while [ ! -e go ]; do sleep 0.1; done; exit 5",
+    );
+    d.job_state(id, "running");
+    let waiter = d
+        .command()
+        .args(["wait", &id.to_string()])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // By the time a later one has given up, it has asked too.
+    let id = id.to_string();
+    assert_eq!(d.wait(&[&id, "--timeout", "1s"]).0, 2);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    pause(3000);
+    d.child = spawn(d.dir.path());
+    std::fs::write(d.path("go"), "").unwrap();
+    let out = waiter.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
+}
+
+#[test]
+fn a_job_over_its_declared_vram_is_warned_about() {
+    let d = Daemon::start(PLAIN);
+    let shared = d.submit(&["--gpu", "0", "--vram", "1G"], "sleep 30");
+    let whole = d.submit(&["--gpu", "1"], "sleep 30");
+    d.job_state(shared, "running");
+    d.job_state(whole, "running");
+    let using = |mib: u64| {
+        let processes: Vec<String> = [(0, shared), (1, whole)]
+            .map(|(gpu, id)| {
+                format!(
+                    r#"{{"uuid":"GPU-{gpu}","pid":1,"used_mib":{mib},"cgroup":"/x/vramd-job-{id}.service"}}"#
+                )
+            })
+            .into();
+        let head = format!(r#"{{"processes":[{}],"#, processes.join(","));
+        let text = probe([20000, 20000]).replacen('{', &head, 1);
+        std::fs::write(d.path("probe.new"), text).unwrap();
+        std::fs::rename(d.path("probe.new"), d.path("probe.json")).unwrap();
+    };
+    using(5000);
+    let warning = "using 5000 MiB of 1024 MiB declared";
+    let s = d.until("warned", |s| job(s, shared)["detail"] == warning);
+    assert_eq!(job(&s, shared)["state"], "running", "{s}");
+    assert_eq!(job(&s, whole)["detail"], "", "{s}");
+    // Within the slack is no news.
+    using(1500);
+    d.until("over", |s| job(s, shared)["detail"] == "");
+    using(5000);
+    d.until("warned again", |s| job(s, shared)["detail"] == warning);
+    let log = std::fs::read_to_string(d.path("daemon.log")).unwrap();
+    assert!(!log.contains("declared"), "{log}");
+    assert_eq!(d.output(&["cancel", &shared.to_string()]).0, 0);
+    let s = d.job_state(shared, "failed");
+    let detail = job(&s, shared)["detail"].as_str().unwrap().to_string();
+    assert!(detail.starts_with("cancelled"), "{detail}");
+    d.output(&["cancel", &whole.to_string()]);
+}
+
 #[test]
 fn run_passes_the_exit_code_through() {
     let d = Daemon::start(PLAIN);
@@ -1128,6 +1261,25 @@ fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
     let past = history(&d, &["--state", "cancelled"]);
     assert_eq!(past.len(), 1);
     assert_eq!(past[0]["id"], running);
+}
+
+#[test]
+fn wait_knows_the_exit_code_that_a_full_disk_kept_from_being_recorded() {
+    let d = start_limitable();
+    let script = "while [ ! -e go ]; do sleep 0.1; done; exit $((3 + ${VRAMD_ARRAY_INDEX:-0}))";
+    let one = d.submit(&["--no-gpu"], script);
+    let array = d.submit(&["--no-gpu", "--array", "1-2"], script);
+    for id in [one, array, array + 1] {
+        d.job_state(id, "running");
+    }
+    file_limit(&d, 0);
+    // The jobs write to a disk that is not full: only the daemon is limited.
+    std::fs::write(d.path("go"), "").unwrap();
+    let said = (3, format!("job {one}: failed (exit 3)\n"));
+    assert_eq!(d.wait(&[&one.to_string()]), said);
+    assert_eq!(d.wait(&[&array.to_string(), "--array"]).0, 4);
+    let s = d.status().unwrap();
+    assert!(s["error"].is_string(), "{s}");
 }
 
 #[test]

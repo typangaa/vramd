@@ -59,6 +59,8 @@ const STOP_TRIES: u32 = 3;
 const NEVER_AFTER: Duration = Duration::from_secs(10);
 /// A card's total is `used + free`, which moves a little.
 const SLACK_MIB: u64 = 64;
+/// How a warning about a running job's VRAM begins.
+const OVERUSE: &str = "using ";
 
 struct Inner {
     jobs: BTreeMap<u64, Job>,
@@ -149,6 +151,20 @@ pub fn notify(state: &str) {
     if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
         let _ = UnixDatagram::unbound().and_then(|s| s.send_to(state.as_bytes(), socket));
     }
+}
+
+/// MiB held on each card by the processes of `unit`.
+fn vram_of(snap: &Snapshot, unit: &str, strict: bool) -> BTreeMap<u32, u64> {
+    let mut used = BTreeMap::new();
+    for p in &snap.processes {
+        if !system::in_group(&p.cgroup, unit, strict) {
+            continue;
+        }
+        if let Some(g) = snap.gpus.iter().find(|g| g.uuid == p.uuid) {
+            *used.entry(g.index).or_insert(0) += p.used_mib;
+        }
+    }
+    used
 }
 
 /// Seconds since boot without the time asleep, which no clock step moves.
@@ -454,6 +470,7 @@ impl Daemon {
         i.cards_known |= i.snapshot.error.is_none();
         self.reap(&mut inner, &usage, rebooting);
         self.refuse_impossible(&mut inner);
+        self.warn_overuse(&mut inner);
         self.drain(&mut inner);
         // A server resized since the probe is not as measured: the kick it sent
         // brings a tick that knows.
@@ -524,21 +541,30 @@ impl Daemon {
         }
     }
 
+    /// Say in its detail, never on disk, that a job sharing cards holds clearly
+    /// more VRAM than it declared. Nothing is done about it.
+    fn warn_overuse(&self, inner: &mut Inner) {
+        let snap = &inner.snapshot;
+        for job in inner.jobs.values_mut() {
+            let (req, detail) = (&job.rec.ask.request, &job.rec.detail);
+            // Any other detail matters more, and only a running job has none.
+            let free = detail.is_empty() || detail.starts_with(OVERUSE);
+            if job.rec.state != State::Running || req.exclusive || !free {
+                continue;
+            }
+            let used = vram_of(snap, &job.unit(), self.system);
+            let used = used.into_values().max().unwrap_or(0);
+            // CUDA's own few hundred MiB are easily forgotten.
+            let over = used > req.vram_mib + (req.vram_mib / 10).max(512);
+            job.rec.detail = match over {
+                true => format!("{OVERUSE}{used} MiB of {} MiB declared", req.vram_mib),
+                false => String::new(),
+            };
+        }
+    }
+
     fn holders(&self, inner: &Inner, usage: &HashMap<String, Usage>) -> Vec<Holder> {
         let snap = &inner.snapshot;
-        // Jobs are only ours in the helper's slice; services run anywhere.
-        let vram_of = |unit: &str, strict: bool| {
-            let mut used = BTreeMap::new();
-            for p in &snap.processes {
-                if !system::in_group(&p.cgroup, unit, strict) {
-                    continue;
-                }
-                if let Some(g) = snap.gpus.iter().find(|g| g.uuid == p.uuid) {
-                    *used.entry(g.index).or_insert(0) += p.used_mib;
-                }
-            }
-            used
-        };
         let mut holders = Vec::new();
         let grace = self.config.daemon.grace_s;
         let left =
@@ -555,7 +581,8 @@ impl Daemon {
                 class: job.rec.ask.class,
                 req: job.rec.ask.request.clone(),
                 gpus: job.rec.gpus.clone(),
-                vram_used: vram_of(&unit, self.system),
+                // Jobs are only ours in the helper's slice; services run anywhere.
+                vram_used: vram_of(snap, &unit, self.system),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
                 yields_to_higher: job.rec.ask.preemptible
                     && job.rec.ask.class != Class::Interactive,
@@ -573,7 +600,10 @@ impl Daemon {
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
             // A healthy server that cannot be attributed has what it asked for.
             let settled = state == Svc::Running && s.settled;
-            let mut vram_used = s.unit().map(|u| vram_of(u, false)).unwrap_or_default();
+            let mut vram_used = s
+                .unit()
+                .map(|u| vram_of(snap, u, false))
+                .unwrap_or_default();
             if settled && vram_used.is_empty() {
                 vram_used = s.cfg.gpus.iter().map(|g| (*g, req.vram_mib)).collect();
             }
@@ -962,6 +992,19 @@ mod tests {
             "cmd": ["true"], "cwd": "/",
         }));
         (daemon, who, ask.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_vram_warning_does_not_follow_a_job_into_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        let id = daemon.submit(&who, ask, None).unwrap();
+        let mut inner = daemon.lock();
+        let job = inner.jobs.get_mut(&id).unwrap();
+        job.rec.state = State::Running;
+        job.rec.detail = format!("{OVERUSE}2 MiB of 1 MiB declared");
+        daemon.abandon(job);
+        assert_eq!(job.rec.detail, "");
     }
 
     #[tokio::test]

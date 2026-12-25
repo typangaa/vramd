@@ -510,6 +510,12 @@ impl Store {
         Ok(self.jobs(&sql, [id])?.pop())
     }
 
+    /// The tasks of array `id`, in order.
+    pub fn array(&self, id: u64) -> Result<Vec<Job>> {
+        let sql = format!("{SELECT} WHERE array_id = ?1 ORDER BY job.id");
+        self.jobs(&sql, [id])
+    }
+
     pub fn add_key(&self, hash: &str, uid: u32) -> Result<i64> {
         let sql = "INSERT INTO gate_key(hash, uid) VALUES (?1, ?2) RETURNING id";
         Ok(self.conn.query_row(sql, params![hash, uid], |r| r.get(0))?)
@@ -670,11 +676,14 @@ impl Store {
     }
 
     /// Jobs that ended before `ended_before` and no unfinished one depends on,
-    /// a batch of the oldest.
+    /// a batch of the oldest. An array stays until its last task has expired:
+    /// how it went is asked of all of them.
     pub fn expired(&self, ended_before: u64) -> Result<Vec<Old>> {
         let sql = format!(
             "{WANTED} SELECT id, spec_id, uid, kind = 'submit' FROM job \
-             WHERE ended < ?1 AND {UNWANTED} ORDER BY ended LIMIT ?2"
+             WHERE ended < ?1 AND {UNWANTED} AND ifnull(array_id, 0) NOT IN \
+             (SELECT array_id FROM job WHERE array_id IS NOT NULL \
+              AND (ended IS NULL OR ended >= ?1)) ORDER BY ended LIMIT ?2"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(params![ended_before, PRUNE_BATCH], |r| {
@@ -1161,6 +1170,22 @@ mod tests {
         s.floor_id(1000).unwrap();
         s.floor_id(5).unwrap();
         assert_eq!(s.insert(&new_job("d")).unwrap(), [1001]);
+    }
+
+    #[test]
+    fn no_task_is_pruned_before_the_last_of_its_array_has_expired() {
+        let (dir, mut s) = fresh();
+        let mut array = new_job("arr");
+        array.array = Some((vec![0, 1], 2));
+        let ids = s.insert(&array).unwrap();
+        s.transition(ids[0], &to(State::Cancelled, 10)).unwrap();
+        assert!(s.expired(20).unwrap().is_empty());
+        s.transition(ids[1], &to(State::Cancelled, 30)).unwrap();
+        assert!(s.expired(20).unwrap().is_empty());
+        let old = s.expired(31).unwrap();
+        assert_eq!(old.len(), 2);
+        s.prune(&old, dir.path()).unwrap();
+        assert!(s.array(ids[0]).unwrap().is_empty());
     }
 
     #[test]

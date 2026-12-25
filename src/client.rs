@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use http_body_util::{BodyExt, Full};
@@ -16,9 +16,12 @@ use tokio::signal::unix::{signal, SignalKind};
 
 use crate::proto::{Ask, Event, Grant, Kind};
 use crate::runner::{self, Runner};
+use crate::status::Ended;
 
 /// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
+/// How often `wait` asks.
+const POLL: Duration = Duration::from_secs(2);
 
 /// One HTTP/1 request on a connection of its own. `key` is an `Authorization` header.
 pub async fn send(
@@ -122,6 +125,42 @@ pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Block until job `id`, or its array, has ended, and say how. Returns the
+/// exit code. Rides out a restart of the daemon.
+pub async fn wait(socket: &Path, id: u64, array: bool, timeout: Option<u64>) -> Result<i32> {
+    let path = format!("/v1/jobs/{id}/wait?array={array}");
+    let ask = || json::<Option<Ended>>(socket, "GET", &path, Vec::new());
+    let ended = async {
+        let mut answered: Option<Instant> = None;
+        loop {
+            match ask().await {
+                Ok(Some(end)) => return Ok(end),
+                Ok(None) => answered = Some(Instant::now()),
+                // An HTTP status, or a daemon that was never there or is gone.
+                Err(e)
+                    if e.to_string().starts_with('4')
+                        || answered.is_none_or(|t| t.elapsed() > RECONNECT) =>
+                {
+                    return Err(e)
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    let limit = timeout.map_or(Duration::MAX, Duration::from_secs);
+    let ended = match tokio::time::timeout(limit, ended).await {
+        Ok(ended) => ended?,
+        // It may have ended since it was last asked about.
+        Err(_) => match tokio::time::timeout(POLL, ask()).await {
+            Ok(Ok(Some(end))) => end,
+            _ => bail!("job {id} has not ended yet (--timeout)"),
+        },
+    };
+    eprintln!("{}", ended.line);
+    Ok(ended.code)
 }
 
 /// Take the lease up again, waiting for the daemon to come back. Fails when it

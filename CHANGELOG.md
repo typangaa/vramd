@@ -17,6 +17,9 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - Per-user limits and card-hour quotas (`[limits]`), time limits (`--time`,
   state `timeout`), fair share, `vramd why`, `vramd usage`.
 - `submit --after` and `--array`; `vramd drain` and `undrain`.
+- `vramd wait ID`: block until a job, or its `--array`, ends; exits as it did.
+- A job using clearly more VRAM than it declared says so in `status` and the web
+  interface (a warning only).
 - Elastic LLM servers (`min_vram`, `resize`, `restore`): shrunk for a job instead
   of stopped.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,
