@@ -51,7 +51,10 @@ function Gpu({ gpu, services }) {
           </li>
         ))}
         {here.map((s) => (
-          <li key={`service-${s.name}`}><span className="wrap">Service {s.name}</span><Badge state={s.state} /></li>
+          <li key={`service-${s.name}`}>
+            <span className="wrap">Service {s.name}</span>
+            <span>{size(s.current_mib || s.vram_mib)} <Badge state={s.state} /></span>
+          </li>
         ))}
         {!gpu.allocations.length && !here.length && (
           <li className="muted">{used > 1024 ? 'Processes outside vramd' : 'Nothing'}</li>
@@ -80,7 +83,9 @@ function Services({ services }) {
                   <th scope="row">{s.name}</th>
                   <td><Badge state={s.state} /></td>
                   <td>{s.gpus.join(', ') || '—'}</td>
-                  <td className="num">{size(s.vram_mib)}</td>
+                  <td className="num">
+                    {s.current_mib > 0 && s.current_mib < s.vram_mib && `${size(s.current_mib)} / `}{size(s.vram_mib)}
+                  </td>
                   <td className="num">{s.in_flight}</td>
                   <td className="num">{s.waiting}</td>
                   <td>{s.listen}</td>

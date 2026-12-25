@@ -68,7 +68,14 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
 
 const DAY: u64 = 86_400;
 /// Rows removed by one `prune` call.
-const PRUNE_BATCH: u32 = 20;
+pub(crate) const PRUNE_BATCH: u32 = 20;
+/// Jobs that unfinished ones depend on, and the condition that spares them.
+const WANTED: &str = "WITH wanted AS (SELECT on_id FROM need WHERE spec_id IN \
+    (SELECT spec_id FROM job WHERE ended IS NULL))";
+const UNWANTED: &str = "id NOT IN wanted AND ifnull(array_id, 0) NOT IN wanted";
+
+/// An expired job: id, spec, uid, and whether it was submitted and so has a log.
+pub type Old = (u64, i64, u32, bool);
 const SELECT: &str = "SELECT job.*, spec.cmd, spec.cwd, spec.env FROM job \
                       JOIN spec ON spec.id = job.spec_id";
 
@@ -662,26 +669,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Delete jobs that ended before `ended_before`, their usage and their
-    /// files in `logs`. Jobs that unfinished ones depend on stay. Works in
-    /// batches: call again while it returns ids. Fsyncs, and unlinks files.
-    /// Returns (id, uid, whether it was submitted); only those have a log.
-    pub fn prune(&mut self, ended_before: u64, logs: &Path) -> Result<Vec<(u64, u32, bool)>> {
-        let old: Vec<(u64, i64, u32, bool)> = self
-            .conn
-            .prepare_cached(
-                "WITH wanted AS (SELECT on_id FROM need WHERE spec_id IN \
-                 (SELECT spec_id FROM job WHERE ended IS NULL)) \
-                 SELECT id, spec_id, uid, kind = 'submit' FROM job WHERE ended < ?1 \
-                 AND id NOT IN wanted AND ifnull(array_id, 0) NOT IN wanted \
-                 ORDER BY ended LIMIT ?2",
-            )?
-            .query_map(params![ended_before, PRUNE_BATCH], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?;
+    /// Jobs that ended before `ended_before` and no unfinished one depends on,
+    /// a batch of the oldest.
+    pub fn expired(&self, ended_before: u64) -> Result<Vec<Old>> {
+        let sql = format!(
+            "{WANTED} SELECT id, spec_id, uid, kind = 'submit' FROM job \
+             WHERE ended < ?1 AND {UNWANTED} ORDER BY ended LIMIT ?2"
+        );
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params![ended_before, PRUNE_BATCH], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Delete these expired jobs, their usage and their files in `logs`,
+    /// sparing any that a new job has come to depend on. Fsyncs, and unlinks
+    /// files.
+    pub fn prune(&mut self, old: &[Old], logs: &Path) -> Result<()> {
         // Files go first: after a crash the row is still there to retry from.
-        for (id, ..) in &old {
+        for (id, ..) in old {
             for ext in ["log", "exit", "pid", "new"] {
                 let file = logs.join(format!("{id}.{ext}"));
                 match std::fs::remove_file(&file) {
@@ -692,9 +699,10 @@ impl Store {
                 }
             }
         }
+        let delete = format!("{WANTED} DELETE FROM job WHERE id = ?1 AND {UNWANTED}");
         let tx = self.conn.transaction()?;
-        for (id, spec, ..) in &old {
-            tx.execute("DELETE FROM job WHERE id = ?1", [id])?;
+        for (id, spec, ..) in old {
+            tx.execute(&delete, [id])?;
             tx.execute(
                 "DELETE FROM spec WHERE id = ?1 AND NOT EXISTS \
                  (SELECT 1 FROM job WHERE spec_id = ?1)",
@@ -702,10 +710,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(old
-            .into_iter()
-            .map(|(id, _, uid, s)| (id, uid, s))
-            .collect())
+        Ok(())
     }
 
     /// Write a consistent copy to `dest`, which must not exist. Fsyncs, and
@@ -1127,8 +1132,20 @@ mod tests {
         }
         let log = dir.path().join(format!("{id}.log"));
         std::fs::write(&log, "x").unwrap();
-        assert!(s.prune(30, dir.path()).unwrap().is_empty());
-        assert_eq!(s.prune(31, dir.path()).unwrap(), [(id, 1000, true)]);
+        assert!(s.expired(30).unwrap().is_empty());
+        let old = s.expired(31).unwrap();
+        assert_eq!(
+            (old.len(), old[0].0, old[0].2, old[0].3),
+            (1, id, 1000, true)
+        );
+        // A dependency added since they were listed spares the job.
+        let mut late = new_job("late");
+        late.after = vec![(After::Ok, id)];
+        let late = s.insert(&late).unwrap()[0];
+        s.prune(&old, dir.path()).unwrap();
+        assert!(s.job(id).unwrap().is_some());
+        s.transition(late, &to(State::Cancelled, 40)).unwrap();
+        s.prune(&old, dir.path()).unwrap();
         assert!(!log.exists() && s.job(id).unwrap().is_none());
         assert!(s.job(needed).unwrap().is_some());
 
@@ -1137,7 +1154,9 @@ mod tests {
         let last = s.insert(&hold).unwrap()[0];
         s.transition(last, &to(State::Cancelled, 1)).unwrap();
         // Only a submitted job has a log to remove.
-        assert_eq!(s.prune(31, dir.path()).unwrap(), [(last, 1000, false)]);
+        let old = s.expired(31).unwrap();
+        assert_eq!((old.len(), old[0].0, old[0].3), (1, last, false));
+        s.prune(&old, dir.path()).unwrap();
         assert!(s.insert(&new_job("c")).unwrap()[0] > last);
         s.floor_id(1000).unwrap();
         s.floor_id(5).unwrap();

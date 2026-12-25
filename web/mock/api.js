@@ -152,7 +152,7 @@ function status(me, jobs, drained, error) {
         const own = me.admin || j.user === me.user
         return { job_id: own ? j.id : null, user: own ? j.user : null, label: own ? j.name : null, vram_mib: j.vram_mib }
       })
-    const service = index === 0 ? 0 : 1024
+    const service = index === 0 ? 0 : 7168
     const used = 320 + service + allocations.reduce((n, a) => n + a.vram_mib, 0)
     return {
       index, name: 'NVIDIA GeForce RTX 4090', total_mib, free_mib: Math.max(total_mib - used, 0),
@@ -160,12 +160,12 @@ function status(me, jobs, drained, error) {
     }
   })
   const service = (name, state, gpuList, vram_mib, port, extra) => ({
-    name, state, gpus: gpuList, vram_mib, in_flight: 0, waiting: 0, listen: `127.0.0.1:${port}`, detail: '', ...extra,
+    name, state, gpus: gpuList, vram_mib, current_mib: state === 'stopped' ? 0 : vram_mib, in_flight: 0, waiting: 0, listen: `127.0.0.1:${port}`, detail: '', ...extra,
   })
   return {
     version: '2.0.0', error, cpus: 48, cpus_reserved: 6, ram_total_mib: 257559, ram_available_mib: 187520, gpus,
     services: [
-      service('llm', 'running', [1], 1024, 8090, { in_flight: 1, waiting: 2 }),
+      service('llm', 'running', [1], 20480, 8090, { current_mib: 7168, in_flight: 1, waiting: 2 }),
       service('embed', 'starting', [1], 2048, 8091),
       service('rerank', 'draining', [0], 4096, 8092, { detail: 'evicting for job 140' }),
       service('vision', 'stopping', [0], 6144, 8093),

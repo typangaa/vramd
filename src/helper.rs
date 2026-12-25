@@ -40,6 +40,7 @@ use crate::config::{Config, Control, Service};
 use crate::job_exec::{Spec, MAX_SPEC};
 use crate::model::{Class, MAX_CARDS, MAX_CPUS, MAX_MIB};
 use crate::runner::{self, Limits};
+use crate::store::PRUNE_BATCH;
 
 pub const RUN_DIR: &str = "/run/vramd-helper";
 pub const LOG_DIR: &str = "/var/log/vramd";
@@ -120,14 +121,12 @@ pub enum Request {
         kind: UnitKind,
         force: bool,
     },
-    /// Kill what is left and forget the unit. `drop_log` names the job's owner
-    /// to delete the log too. An error means "not gone yet": ask again.
-    Reap {
-        id: u64,
-        kind: UnitKind,
-        #[serde(default)]
-        drop_log: Option<u32>,
-    },
+    /// Kill what is left and forget the unit. An error means "not gone yet":
+    /// ask again.
+    Reap { id: u64, kind: UnitKind },
+    /// Delete the logs of jobs, each (id, uid); a missing one is fine. An
+    /// error means at least one is still there.
+    Unlog { logs: Vec<(u64, u32)> },
     /// Who may open which card (by UUID): the complete state, so repeating it
     /// repairs anything. Unnamed cards close; ignored unless enforcing.
     Devices { cards: BTreeMap<String, Vec<u32>> },
@@ -198,6 +197,8 @@ pub struct Settings {
     pub gpu_proc: PathBuf,
     /// `/dev`
     pub dev: PathBuf,
+    /// The cgroup of `vramd.slice`, where running jobs are.
+    pub slice: PathBuf,
     /// The daemon's configuration, for the units it may have started and stopped.
     pub config: PathBuf,
     /// Enforce device access, always admitting these users.
@@ -444,10 +445,11 @@ impl Helper {
                 }
                 systemctl(&["kill", "--kill-whom=all", "-s", signal, &unit]).await?;
             }
-            Request::Reap { id, kind, drop_log } => {
+            Request::Reap { id, kind } => {
                 check_id(id)?;
-                self.reap(id, kind, drop_log).await?;
+                self.reap(id, kind).await?;
             }
+            Request::Unlog { logs } => self.unlog(&logs)?,
             Request::Devices { cards } => {
                 let uids = cards.values().flatten();
                 if cards.len() > MAX_CARDS as usize || uids.clone().count() > 1024 {
@@ -619,7 +621,7 @@ impl Helper {
 
     /// Never waits for systemd to finish: a process stuck in the kernel (a hung
     /// GPU) can keep a unit stopping for a long time.
-    async fn reap(&self, id: u64, kind: UnitKind, drop_log: Option<u32>) -> Result<()> {
+    async fn reap(&self, id: u64, kind: UnitKind) -> Result<()> {
         let unit = kind.unit(id);
         // Each fails harmlessly on a unit that is already gone; the loop checks.
         // A tainted scope is never killed; it goes away when its processes end.
@@ -641,13 +643,31 @@ impl Helper {
         }
         let _ = std::fs::remove_file(self.spec(id));
         let _ = std::fs::remove_file(self.taint(id));
-        if let (Some(uid), UnitKind::Job) = (drop_log, kind) {
-            match std::fs::remove_file(self.log(id, uid)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e).context("remove log"),
-                _ => {}
+        Ok(())
+    }
+
+    /// Only unlinks: a link in a log's place goes, not what it points at. A job
+    /// that is starting or still has processes keeps its log.
+    fn unlog(&self, logs: &[(u64, u32)]) -> Result<()> {
+        if logs.len() > PRUNE_BATCH as usize {
+            bail!("too many logs");
+        }
+        let mut failed = None;
+        for &(id, uid) in logs {
+            let unit = UnitKind::Job.unit(id);
+            let done = if self.spec(id).exists() || self.set.slice.join(&unit).exists() {
+                Err(anyhow::anyhow!("{unit} is still running"))
+            } else {
+                match std::fs::remove_file(self.log(id, uid)) {
+                    Err(e) if e.kind() != ErrorKind::NotFound => Err(e).context("remove log"),
+                    _ => Ok(()),
+                }
+            };
+            if let Err(e) = done {
+                failed.get_or_insert(e);
             }
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 
     /// Run `adoption` with the scope tainted, so that a helper that dies on the
@@ -1140,6 +1160,8 @@ mod tests {
             r#"{"verb":"signal","id":-1,"kind":"job","force":true}"#,
             r#"{"verb":"signal","id":1,"kind":"ssh.service","force":true}"#,
             r#"{"verb":"reap","id":1,"kind":"job","unit":"ssh.service"}"#,
+            r#"{"verb":"unlog","logs":["/etc/shadow"]}"#,
+            r#"{"verb":"unlog","logs":[[1,1000]],"dir":"/etc"}"#,
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
@@ -1198,6 +1220,7 @@ mod tests {
                     log_dir: dir.path().into(),
                     gpu_proc: dir.path().into(),
                     dev: dir.path().into(),
+                    slice: dir.path().into(),
                     enforce: None,
                 },
                 exe: PathBuf::new(),
@@ -1227,6 +1250,7 @@ mod tests {
                 log_dir: dir.path().into(),
                 gpu_proc: dir.path().into(),
                 dev: dir.path().into(),
+                slice: dir.path().into(),
                 enforce: None,
             },
             exe: PathBuf::new(),
@@ -1251,6 +1275,7 @@ mod tests {
                 log_dir: dir.path().into(),
                 gpu_proc: dir.path().into(),
                 dev: dir.path().into(),
+                slice: dir.path().into(),
                 enforce: None,
                 config: "/nonexistent".into(),
             },
@@ -1278,5 +1303,47 @@ mod tests {
         child.wait().unwrap();
         assert!(helper.marked(8, &gone, async { Ok(()) }).await.is_err());
         assert!(helper.is_tainted(8, UnitKind::Run));
+    }
+
+    #[tokio::test]
+    async fn unlog_removes_logs_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        std::fs::create_dir(at("spec")).unwrap();
+        let helper = Helper {
+            set: Settings {
+                config: "/nonexistent".into(),
+                run_dir: dir.path().into(),
+                log_dir: dir.path().into(),
+                gpu_proc: dir.path().into(),
+                dev: dir.path().into(),
+                slice: dir.path().into(),
+                enforce: None,
+            },
+            exe: PathBuf::new(),
+            allowed_uid: 0,
+            refused_gids: Vec::new(),
+            keep: None,
+            nodes: Default::default(),
+        };
+        let unlog = |logs| helper.handle(Request::Unlog { logs });
+        for name in ["1.1000.log", "2.1000.log", "3.1000.log", "victim"] {
+            std::fs::write(at(name), "x").unwrap();
+        }
+        std::os::unix::fs::symlink(at("victim"), at("4.1000.log")).unwrap();
+        // Job 2 has processes and job 3 is being started: the rest still goes.
+        std::fs::create_dir(at("vramd-job-2.service")).unwrap();
+        std::fs::write(at("spec/3"), "").unwrap();
+        let logs = vec![(2, 1000), (3, 1000), (1, 1000), (4, 1000), (5, 1000)];
+        let error = unlog(logs).await.unwrap_err().to_string();
+        assert!(error.contains("still running"), "{error}");
+        assert!(at("2.1000.log").exists() && at("3.1000.log").exists());
+        assert!(!at("1.1000.log").exists() && at("4.1000.log").symlink_metadata().is_err());
+        assert!(at("victim").exists());
+        // A missing log is fine; a batch has a bound.
+        unlog(vec![(1, 1000), (5, 1000)]).await.unwrap();
+        assert!(unlog(vec![(9, 1000); PRUNE_BATCH as usize + 1])
+            .await
+            .is_err());
     }
 }

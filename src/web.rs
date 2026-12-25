@@ -284,20 +284,21 @@ async fn log(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -
 async fn usage(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
     let since = now().saturating_sub(q.days.unwrap_or(30).clamp(1, 365) * 86_400);
     let rows = d.usage(&who.0.caller, since)?;
-    let mut sums = [BTreeMap::<&str, (u64, u64)>::new(), BTreeMap::new()];
+    let mut dates = BTreeMap::<&str, (u64, u64)>::new();
+    let mut owners = BTreeMap::<u32, (&str, u64, u64)>::new();
     for r in &rows {
-        for (map, key) in sums.iter_mut().zip([&r.date, &r.user]) {
-            let sum = map.entry(key).or_default();
-            *sum = (sum.0 + r.gpu_s, sum.1 + r.cpu_s);
-        }
+        let day = dates.entry(&r.date).or_default();
+        *day = (day.0 + r.gpu_s, day.1 + r.cpu_s);
+        let sum = owners.entry(r.uid).or_default();
+        *sum = (&r.user, sum.1 + r.gpu_s, sum.2 + r.cpu_s);
     }
+    let shares = d.shares(&who.0.caller, owners.keys().copied().collect());
     let h = |s: u64| s as f64 / 3600.0;
-    let total = sums[1].values().map(|u| u.0 as f64).sum();
     let day = |(date, s): (&&str, &(u64, u64))| json!({ "date": date, "gpu_hours": h(s.0), "cpu_hours": h(s.1) });
-    let days: Vec<_> = sums[0].iter().map(day).collect();
-    let users: Vec<_> = sums[1].iter().map(|(user, s)| {
-        let score = crate::policy::score(1, sums[1].len() as u64, s.0 as f64, total, 0);
-        json!({ "user": user, "gpu_hours": h(s.0), "cpu_hours": h(s.1), "share": score.share, "fair_factor": score.fair })
+    let days: Vec<_> = dates.iter().map(day).collect();
+    let users: Vec<_> = owners.iter().map(|(uid, (user, gpu_s, cpu_s))| {
+        let (share, fair) = shares[uid];
+        json!({ "user": user, "gpu_hours": h(*gpu_s), "cpu_hours": h(*cpu_s), "share": share, "fair_factor": fair })
     }).collect();
     Ok(Json(json!({ "days": days, "users": users })))
 }

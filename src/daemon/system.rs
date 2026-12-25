@@ -165,15 +165,15 @@ impl Daemon {
             };
             // An absent unit is only listed for a job that was asked about.
             if over && inner.reaping.insert(id) {
-                self.spawn_reap(id, kind, None);
+                self.spawn_reap(id, kind);
             }
         }
     }
 
-    pub(super) fn spawn_reap(self: &Arc<Self>, id: u64, kind: UnitKind, drop_log: Option<u32>) {
+    fn spawn_reap(self: &Arc<Self>, id: u64, kind: UnitKind) {
         let daemon = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = daemon.runner.reap(id, kind, drop_log).await {
+            if let Err(e) = daemon.runner.reap(id, kind).await {
                 eprintln!("vramd: cannot reap job {id} yet: {e:#}");
                 // Each try costs the helper seconds: a stuck unit is not retried at once.
                 tokio::time::sleep(REAP_RETRY).await;
@@ -269,6 +269,66 @@ mod tests {
         inner.servers[0].handle.set_state(Svc::Running);
         let holders = daemon.holders(&inner, &HashMap::new());
         assert_eq!(holders[0].vram_used[&0], 15000);
+    }
+
+    #[tokio::test]
+    async fn an_old_job_is_forgotten_only_once_the_helper_has_its_log() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("sock");
+        let helper = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut daemon = system_daemon(dir.path());
+        Arc::get_mut(&mut daemon).unwrap().runner = Runner::Helper(socket);
+        let ask = serde_json::from_str(
+            r#"{"kind":"submit","name":"j","class":"batch",
+                "request":{"gpus":"none","vram_mib":0,"ram_mib":1,"cpus":1,"exclusive":false}}"#,
+        );
+        let new = store::NewJob {
+            uid: 1000,
+            gid: 1000,
+            user: "u".into(),
+            ask: ask.unwrap(),
+            limits: Default::default(),
+            client: None,
+            time_limit_s: None,
+            array: None,
+            after: Vec::new(),
+            created: 0,
+        };
+        let id = daemon.lock().store.insert(&new).unwrap()[0];
+        let ended = store::Change {
+            state: State::Cancelled,
+            at: 1,
+            ..Default::default()
+        };
+        daemon.lock().store.transition(id, &ended).unwrap();
+        let kept = || daemon.lock().store.job(id).unwrap().is_some();
+        for (reply, kept_after) in [(r#"{"ok":false}"#, true), (r#"{"ok":true}"#, false)] {
+            daemon.lock().prune_at = Instant::now();
+            daemon.prune(&mut daemon.lock());
+            let mut stream = tokio::io::BufReader::new(helper.accept().await.unwrap().0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(
+                line.trim(),
+                format!(r#"{{"verb":"unlog","logs":[[{id},1000]]}}"#)
+            );
+            assert!(kept(), "forgotten before its log was gone");
+            // Not asked again while this is under way.
+            assert!(daemon.lock().prune_at > Instant::now());
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            drop(stream);
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                if kept() == kept_after {
+                    break;
+                }
+            }
+            assert_eq!(kept(), kept_after);
+        }
     }
 
     #[test]

@@ -488,28 +488,40 @@ impl Daemon {
         inner.boot.is_none()
     }
 
-    /// Forget jobs past retention, one batch per tick.
+    /// Forget jobs past retention, one batch per tick. In system mode the
+    /// helper removes their logs first, and until it has, their rows stay.
     fn prune(self: &Arc<Self>, inner: &mut Inner) {
         let days = self.config.daemon.history_days;
         if days == 0 || Instant::now() < inner.prune_at {
             return;
         }
+        // Also when to try again, should anything below fail or hang.
+        inner.prune_at = Instant::now() + PRUNE_EVERY;
         let before = now().saturating_sub(days.saturating_mul(86_400));
-        match inner.store.prune(before, &self.dir.join("jobs")) {
-            Ok(gone) if !gone.is_empty() => {
-                if self.system {
-                    for (id, uid, _) in gone.into_iter().filter(|j| j.2) {
-                        if inner.reaping.insert(id) {
-                            self.spawn_reap(id, helper::UnitKind::Job, Some(uid));
-                        }
-                    }
-                }
-                return;
+        let old = match inner.store.expired(before) {
+            Ok(old) if old.is_empty() => return,
+            Ok(old) => old,
+            Err(e) => return eprintln!("vramd: cannot prune old jobs: {e:#}"),
+        };
+        if !self.system {
+            return self.forget(inner, &old);
+        }
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            let logs = old.iter().filter(|j| j.3).map(|j| (j.0, j.2)).collect();
+            match daemon.runner.unlog(logs).await {
+                Ok(()) => daemon.forget(&mut daemon.lock(), &old),
+                Err(e) => eprintln!("vramd: cannot remove old logs yet: {e:#}"),
             }
-            Ok(_) => {}
+        });
+    }
+
+    fn forget(&self, inner: &mut Inner, old: &[store::Old]) {
+        match inner.store.prune(old, &self.dir.join("jobs")) {
+            // There may be more.
+            Ok(()) => inner.prune_at = Instant::now(),
             Err(e) => eprintln!("vramd: cannot prune old jobs: {e:#}"),
         }
-        inner.prune_at = Instant::now() + PRUNE_EVERY;
     }
 
     fn holders(&self, inner: &Inner, usage: &HashMap<String, Usage>) -> Vec<Holder> {

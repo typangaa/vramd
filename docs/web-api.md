@@ -6,7 +6,8 @@ Where the daemon differs from the draft below:
 - Array tasks have plain numeric ids (`"12"`), not `"12_7"`; `GET /api/jobs/{id}` takes that number.
 - `estimated_start_at` is always `null`. A job's `user` is its owner's name.
 - A `GET .../log` without `offset` returns the last 64 KiB, starting on a character boundary. A job that has not started has `{"data": "", "next_offset": 0, "eof": false}`.
-- `share` and `fair_factor` come from the same scoring as `vramd why`, among the users with usage in the window.
+- Users are those with usage in the window. `share` is the configured weight; `fair_factor` is the one `vramd why`
+  uses (usage decayed with a 7-day half-life, whatever `days` says).
 - Jobs that are not `submit` have no log (400). Unknown ids and other users' jobs are 404; a bad code is 401.
   A request that cannot be parsed (say `state=bogus`) gets 400 or 415 with a plain-text body.
 - A job that was given whole cards has `vram_mib` 0.
@@ -77,12 +78,14 @@ A job that belongs to someone else returns 404.
      "drained": {"reason": "fan", "by": "root", "at": 1796990000}, "allocations": []}
   ],
   "services": [
-    {"name": "llm", "state": "running", "gpus": [0], "vram_mib": 20480, "in_flight": 1, "waiting": 0,
+    {"name": "llm", "state": "running", "gpus": [0], "vram_mib": 20480, "current_mib": 7168, "in_flight": 1, "waiting": 0,
      "listen": "127.0.0.1:8090", "detail": ""}
   ]
 }
 ```
 Service states: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`.
+`vram_mib` is what the service is configured to use per card; `current_mib` is what it holds now, lower while an elastic
+service is shrunk and 0 when stopped.
 
 ### `GET /api/jobs?state=&before=<id>&limit=50` (newest first)
 ```json
