@@ -35,19 +35,18 @@ for `web/`. For the implemented HTTP API contract, see
 
 ## Screens
 
-1. **Overview**: each GPU (used and total VRAM, utilisation, temperature and
-   power draw, what holds it, drained state and reason), RAM, CPUs, LLM
-   services.
-2. **Jobs**: list with state filter and paging; cancel (with confirm; one job
-   or, from its detail, its whole array); detail with resources, times and the
-   reason it waits or ended; live log tail.
-3. **Usage**: GPU-hours and CPU-hours per day; for admins, per user with share
-   and fair-share factor.
-4. **Admin** (only when `admin` is true): drain (optionally stopping what may
-   be stopped) and resume a GPU.
+1. **Overview**: machine summary; each GPU (VRAM bar by kind of holder, utilisation, temperature, power, drained
+   state and reason), RAM, CPUs, LLM services, running jobs and the oldest waiting ones.
+2. **Jobs**: list with state filter and paging in the URL, and a text filter over the loaded page; cancel (with
+   confirm; one job or, from its detail, its whole array); detail with timeline, resources and the reason it waits
+   or ended; log viewer with follow, search, copy and download.
+3. **Usage**: GPU-hours and CPU-hours per day for 7, 30 or 90 days; for admins, per user with share and fair-share
+   factor.
+4. **Admin** (only when `admin` is true): drain (optionally stopping what may be stopped) and resume a GPU.
 5. **Docs** (also without a session): built at build time by `web/build/docs.js`
    from `site/src/content/docs/*.md`, `SECURITY.md`, `CHANGELOG.md` and
    `examples/vramd.toml`, grouped by `site/sidebar.js`, plus the interactive
    "How it works" view (`web/src/scenarios.js`).
 
-Must work in light and dark (`prefers-color-scheme`) and on a phone-width screen.
+Must work in light and dark (the system's choice or the user's) and from 360 px wide. `npm test` checks the built
+files in a browser against the mock, with the daemon's CSP.
