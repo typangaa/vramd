@@ -30,7 +30,8 @@ The `*-helper*` scripts cover system mode: they install the units from
 `packaging/system/`, talk to `vramd helper` as the `vramd` user, and use stand-in
 device nodes under `/dev/vramd-fake`. The `*-system*` scripts then run the daemon
 in system mode, with `carol` as admin through the group `vramd-admin`: jobs and
-restarts, per-user limits and what each user is told (85), gate keys (86), the
+restarts, per-user limits and what each user is told (85), a config reload and
+`drain --preempt` (85-system-reload), gate keys (86), the
 web interface (87), device enforcement driven by the daemon (88), LLM servers as
 system and user units (89) and ports held by another user (90).
 

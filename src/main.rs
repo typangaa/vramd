@@ -110,12 +110,15 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Give a card no new work (nothing running is stopped); without CARD, list them.
+    /// Give a card no new work; without a card, list the drained ones.
     Drain {
         /// Index or UUID.
         gpu: Option<String>,
         #[arg(long, default_value = "")]
         reason: String,
+        /// Also stop the LLM servers and preemptible jobs on it; names the jobs that stay.
+        #[arg(long, requires = "gpu")]
+        preempt: bool,
     },
     /// Let a drained card take work again.
     Undrain { gpu: String },
@@ -126,7 +129,7 @@ enum Cmd {
         #[arg(long, default_value_t = 30)]
         days: u64,
     },
-    /// Manage the daemon's database.
+    /// Manage the daemon.
     #[command(subcommand)]
     Admin(Admin),
     /// Print the output of a submitted job.
@@ -194,6 +197,8 @@ enum KeyCmd {
 enum Admin {
     /// Write a copy of the database; FILE must not exist.
     Backup { file: PathBuf },
+    /// Have the daemon read its configuration file again (as SIGHUP does).
+    Reload,
 }
 
 #[derive(Args)]
@@ -441,9 +446,14 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Drain {
             gpu: Some(gpu),
             reason,
+            preempt,
         } => {
-            let body = serde_json::to_vec(&[gpu, reason])?;
-            client::call(&socket, "POST", "/v1/drains", body).await?;
+            let body = serde_json::to_vec(&(gpu, reason, preempt))?;
+            let left: Vec<(u64, String, String)> =
+                client::json(&socket, "POST", "/v1/drains", body).await?;
+            for (id, user, name) in left {
+                println!("job {id} of {user} ({name}) is left to finish");
+            }
         }
         Cmd::Undrain { gpu } => {
             client::call(&socket, "DELETE", &format!("/v1/drains/{gpu}"), Vec::new()).await?;
@@ -492,6 +502,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let path = std::env::current_dir()?.join(file);
             let body = serde_json::to_vec(&serde_json::json!({ "path": path }))?;
             client::call(&socket, "POST", "/v1/admin/backup", body).await?;
+        }
+        Cmd::Admin(Admin::Reload) => {
+            client::call(&socket, "POST", "/v1/admin/reload", vec![]).await?;
         }
         Cmd::Web => {
             let v: serde_json::Value =

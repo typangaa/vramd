@@ -1,7 +1,8 @@
 //! TOML configuration.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use hyper::header::HeaderValue;
@@ -11,6 +12,7 @@ use serde::Deserialize;
 use crate::model::{GpuSelect, Request, MAX_CPUS, MAX_MIB};
 use crate::policy::{self, Limits, Quota};
 use crate::sched::Headroom;
+use crate::service::Timeouts;
 
 /// Parse `512M`, `8G`, `1.5G` or a bare MiB number into MiB.
 pub fn parse_mib(s: &str) -> Result<u64> {
@@ -52,7 +54,7 @@ fn some_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
 /// How to tell a running server to change its VRAM. `{target_mib}` is what it
 /// should use on each of its cards; `{free_mib}` what it must leave free on
 /// each (Strata), see `elastic::resize`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Hook {
     /// Sent to `backend`; any status but 2xx is a refusal.
@@ -284,6 +286,9 @@ pub struct Config {
     pub defaults: Defaults,
     #[serde(rename = "service")]
     pub services: Vec<Service>,
+    /// The file it was read from.
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -304,6 +309,9 @@ pub struct Daemon {
     pub max_log: u64,
     /// System mode: members of this group are admins, as root is.
     pub admin_group: String,
+    /// Its id, set by the daemon.
+    #[serde(skip)]
+    pub admin_gid: Option<u32>,
 }
 
 impl Default for Daemon {
@@ -316,6 +324,7 @@ impl Default for Daemon {
             history_days: 30,
             max_log: 1024,
             admin_group: String::new(),
+            admin_gid: None,
         }
     }
 }
@@ -371,7 +380,7 @@ impl Default for Defaults {
 }
 
 /// `{ systemd = "x.service", user = "alice" }` or `{ command = { start, stop } }`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Control {
     Systemd {
@@ -383,7 +392,7 @@ pub enum Control {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Cmds {
     pub start: Vec<String>,
     pub stop: Vec<String>,
@@ -438,7 +447,7 @@ pub struct Service {
     pub resize: Option<Hook>,
     pub restore: Option<Hook>,
     pub auth: Option<Auth>,
-    pub backend_key_file: Option<std::path::PathBuf>,
+    pub backend_key_file: Option<PathBuf>,
     /// The `Authorization` header made from that file, see [`Service::load_key`].
     #[serde(skip)]
     pub backend_key: Option<HeaderValue>,
@@ -508,6 +517,34 @@ impl Service {
         };
         bail!("service {:?}: {bad}", self.name)
     }
+
+    pub fn timeouts(&self) -> Timeouts {
+        Timeouts {
+            max_hold: Duration::from_secs(self.max_hold_s),
+            response: Duration::from_secs(self.response_timeout_s),
+        }
+    }
+
+    /// The settings in which `new` differs and that cannot change live.
+    fn fixed(&self, new: &Service) -> Vec<&'static str> {
+        macro_rules! differ {
+            ($($field:ident)*) => {{
+                // Names every setting, so that a new one has to be put somewhere.
+                let Service {
+                    $($field,)*
+                    idle_yield_s: _,
+                    max_hold_s: _,
+                    drain_timeout_s: _,
+                    start_timeout_s: _,
+                    response_timeout_s: _,
+                } = self;
+                [$((stringify!($field), *$field != new.$field)),*]
+            }};
+        }
+        let all = differ!(name control gpus vram ram cpus listen backend health_path resident
+            min_vram resize restore auth backend_key_file backend_key);
+        all.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect()
+    }
 }
 
 impl Config {
@@ -566,11 +603,56 @@ impl Config {
 
     /// A missing file is an empty config: jobs only, no services.
     pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => Self::parse(&text).with_context(|| path.display().to_string()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| path.display().to_string()),
+        let missing = std::io::ErrorKind::NotFound;
+        match Self::read(path) {
+            Err(e) if (e.downcast_ref::<std::io::Error>()).is_some_and(|e| e.kind() == missing) => {
+                Ok(Self {
+                    path: path.into(),
+                    ..Self::default()
+                })
+            }
+            read => read,
         }
+    }
+
+    /// Here a missing file is an error.
+    pub fn read(path: &Path) -> Result<Self> {
+        let at = || path.display().to_string();
+        let text = std::fs::read_to_string(path).with_context(at)?;
+        let config = Self::parse(&text).with_context(at)?;
+        Ok(Self {
+            path: path.into(),
+            ..config
+        })
+    }
+
+    /// What `new` changes that a running daemon cannot.
+    pub fn needs_restart(&self, new: &Config) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.daemon.dashboard != new.daemon.dashboard {
+            out.push("[daemon] dashboard".into());
+        }
+        // 0 is no limit, so the highest.
+        let limit = |c: &Config| c.daemon.max_log.wrapping_sub(1);
+        if limit(new) < limit(self) {
+            out.push("[daemon] max_log to a lower one (it would stop running jobs)".into());
+        }
+        let find = |c: &Config, name: &str| c.services.iter().position(|s| s.name == name);
+        for s in &self.services {
+            match find(new, &s.name) {
+                None => out.push(format!("service {:?} (removed)", s.name)),
+                Some(i) => {
+                    let fixed = s.fixed(&new.services[i]).into_iter();
+                    out.extend(fixed.map(|f| format!("service {:?} {f}", s.name)));
+                }
+            }
+        }
+        let added = new
+            .services
+            .iter()
+            .filter(|s| find(self, &s.name).is_none());
+        out.extend(added.map(|s| format!("service {:?} (added)", s.name)));
+        out
     }
 }
 
@@ -735,6 +817,56 @@ mod tests {
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn what_only_a_restart_changes_is_named() {
+        let base =
+            "[daemon]\ndashboard='127.0.0.1:1'\nmax_log='1G'\n[[service]]\nname='a'\ngpus=[0]\n\
+                    vram='8G'\nlisten='1:1'\nbackend='1:2'\ncontrol={systemd='x'}\n";
+        let old = Config::parse(base).unwrap();
+        let named = |from: &str, to: &str| {
+            assert!(base.contains(from), "{from}");
+            old.needs_restart(&Config::parse(&base.replace(from, to)).unwrap())
+        };
+        for (from, to, name) in [
+            ("127.0.0.1:1", "127.0.0.1:2", "[daemon] dashboard"),
+            ("gpus=[0]", "gpus=[1]", "service \"a\" gpus"),
+            ("8G", "9G", "service \"a\" vram"),
+            ("1:1'\nb", "1:3'\nb", "service \"a\" listen"),
+            ("1:2", "1:3", "service \"a\" backend"),
+            ("'x'", "'y'", "service \"a\" control"),
+            ("gpus", "auth='key'\ngpus", "service \"a\" auth"),
+        ] {
+            assert_eq!(named(from, to), [name]);
+        }
+        // Under another name it is another service.
+        assert_eq!(
+            named("name='a'", "name='b'"),
+            ["service \"a\" (removed)", "service \"b\" (added)"]
+        );
+        // A lower log limit would stop jobs that run.
+        assert!(named("1G", "1M")[0].starts_with("[daemon] max_log"));
+        let live = "idle_yield_s=1\nmax_hold_s=1\ndrain_timeout_s=1\nstart_timeout_s=1\n\
+                    response_timeout_s=1\ngpus";
+        let other = "grace_s=1\npin_cpus=true\nhistory_days=9\nmax_log";
+        for (from, to) in [
+            ("1G", "2G"),
+            ("1G", "0"),
+            ("gpus", live),
+            ("max_log", other),
+        ] {
+            assert!(named(from, to).is_empty(), "{to}");
+        }
+        let unlimited = Config::parse(&base.replace("1G", "0")).unwrap();
+        assert_eq!(unlimited.needs_restart(&old).len(), 1);
+    }
+
+    #[test]
+    fn a_missing_file_is_empty_at_startup_but_an_error_later() {
+        let path = Path::new("/nonexistent/vramd.toml");
+        assert_eq!(Config::load(path).unwrap().path, path);
+        assert!(Config::read(path).is_err());
     }
 
     #[test]

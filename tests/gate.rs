@@ -66,6 +66,10 @@ async fn gate_with(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     let handle = Handle::new("t", state);
+    handle.set_timeouts(vramd::service::Timeouts {
+        max_hold,
+        response: Duration::from_secs(1),
+    });
     let h = handle.clone();
     tokio::spawn(vramd::gate::serve(
         listener,
@@ -73,8 +77,6 @@ async fn gate_with(
         h,
         "/health".into(),
         vec!["/v1/vram".into()],
-        max_hold,
-        Duration::from_secs(1),
         access,
     ));
     (addr, handle)

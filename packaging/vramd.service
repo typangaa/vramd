@@ -7,6 +7,9 @@ Type=notify
 # nvidia-smi and systemctl are each given up after 10 s.
 WatchdogSec=120
 ExecStart=%h/.local/bin/vramd daemon
+ExecReload=%h/.local/bin/vramd admin reload
+# Named, so that a reload never goes to a system daemon.
+Environment=VRAMD_SOCKET=%t/vramd.sock
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
 

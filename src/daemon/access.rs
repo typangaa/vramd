@@ -46,10 +46,19 @@ pub fn user_name(uid: u32) -> String {
     name
 }
 
-pub(super) fn groups(user: &str) -> Vec<String> {
-    let out = Command::new("id").args(["-Gn", "--", user]).output();
+fn id(what: &str, user: &str) -> Vec<String> {
+    let out = Command::new("id").args([what, "--", user]).output();
     let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
     text.split_whitespace().map(str::to_string).collect()
+}
+
+pub(super) fn groups(user: &str) -> Vec<String> {
+    id("-Gn", user)
+}
+
+/// By number, for `admin_group` may be one.
+pub(super) fn member(user: &str, gid: u32) -> bool {
+    id("-G", user).contains(&gid.to_string())
 }
 
 /// An unknown group is an error: a typo must not go unnoticed.
@@ -103,7 +112,7 @@ impl Daemon {
             uid,
             gid,
             pid,
-            admin: uid == 0 || self.admin_group.is_some_and(in_group),
+            admin: uid == 0 || self.config().daemon.admin_gid.is_some_and(in_group),
         }
     }
 

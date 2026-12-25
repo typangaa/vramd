@@ -92,7 +92,7 @@ admin_group = "vramd-admin"    # the group must exist
 
 ```sh
 sudo groupadd vramd-admin && sudo usermod -aG vramd-admin alice
-sudo systemctl restart vramd   # alice logs in again to get the group
+sudo systemctl reload vramd    # alice logs in again to get the group
 sudo vramd doctor              # check the installation
 sudo vramd check-config        # /etc/vramd/config.toml, with multi-user rules
 ```
@@ -104,8 +104,8 @@ How it behaves:
   acting on their id answers `no such job`. The web interface applies the same
   rules.
 - Admins are root and the members of `admin_group` (none by default). They see
-  everything, cancel any job, use `--priority` above 0, drain cards and back up
-  the database. Root and system accounts cannot submit jobs.
+  everything, cancel any job, use `--priority` above 0, drain cards, reload the
+  configuration and back up the database. Root and system accounts cannot submit jobs.
 - A job runs with your uid, the primary group you submitted with, your other
   groups from the user database, and your working directory and environment,
   with only its granted cards, in `vramd-job-N.service`. `run` and `hold` move
@@ -211,7 +211,18 @@ vramd drain                          # list drained cards
 vramd undrain 1
 ```
 
-Nothing running is stopped. A card stays drained over restarts.
+Nothing running is stopped. A card stays drained over restarts. To empty it
+sooner:
+
+```sh
+vramd drain 1 --preempt --reason "new fan"
+```
+
+This also stops the LLM servers on the card, once their requests are done (at
+most `drain_timeout_s`), and preempts `--preemptible` jobs; those with
+`--requeue` keep their place in the queue. Other jobs run to their end, and the
+command names them. A server comes back only after `undrain`. If the daemon
+restarts before a server has stopped, give the command again.
 
 ## Limits, quotas and fair share
 
@@ -253,8 +264,8 @@ share of the machine (cards, CPUs or RAM, whichever is largest) is remembered
 with a 7-day half-life and weighed against `share`; long waits count a little.
 `vramd why ID` shows the score.
 
-A user's groups are read at each submit. Restart the daemon after changing the
-config; jobs survive the restart.
+A user's groups are read at each submit. After changing the config,
+[reload it](#changing-the-configuration).
 
 Time the machine spends suspended counts neither against a time limit nor as
 usage.
@@ -330,7 +341,7 @@ The health path needs no key.
 The backend port is still open to anyone on the machine. To close that, start
 the server with an API key of its own and give vramd the same key in
 `backend_key_file`. vramd sends it with forwarded requests, health checks and
-HTTP resize hooks, and reads the file only when it starts.
+HTTP resize hooks. A new key needs a restart of the daemon.
 
 ### LLM servers in multi-user mode
 
@@ -362,6 +373,30 @@ Cards also show temperature and power draw where the driver reports them
 `/metrics` has machine totals without names and answers only to a loopback
 `Host`. From another machine use `ssh -L 8787:127.0.0.1:8787`; a non-loopback
 address needs `public_url = "https://..."`, a TLS proxy in front.
+
+## Changing the configuration
+
+```sh
+sudo systemctl reload vramd     # single-user: systemctl --user reload vramd
+vramd admin reload              # the same, for admins; SIGHUP also works
+```
+
+The file must exist. It is checked as at startup, and applied as a whole or not
+at all; the command says what was wrong (after a SIGHUP, the journal does).
+Jobs, leases, LLM requests and web sessions go on.
+
+- **Applied at once:** `[limits]`, `[defaults]`, `[headroom]`, everything in
+  `[daemon]` but `dashboard`, and the `*_s` times of each `[[service]]`. Lower
+  limits hold for what starts from now on and never stop a running job; a
+  waiting job that is now above them fails, and one without a time limit gets
+  `max_time` when it starts.
+- **Needs `systemctl restart vramd`:** `dashboard`, a lower `max_log`, adding or
+  removing a `[[service]]`, or any other setting of one. A file that changes one
+  of these is refused, with its name.
+
+After a refusal, correct the file soon: the daemon goes on with the old settings,
+but `vramd-helper` (multi-user mode) reads the file each time an LLM server is
+started or stopped.
 
 ## Restarts and reboots
 
@@ -447,8 +482,6 @@ nothing.
 ## Not implemented yet
 
 - Array tasks have plain numeric ids.
-- Draining never stops running jobs (there is no `drain --now`).
-- No config reload: restart the daemon.
 
 ## Compared with Slurm
 

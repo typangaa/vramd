@@ -135,6 +135,19 @@ new=$(ask 8800) || fail "the system unit did not come back: $(sys carol status)"
 new=$(ask 8810) || fail "alice's unit did not come back: $(sys carol status)"
 [ "$new" != "$my_pid" ] || fail "it never stopped"
 
+# Drained with --preempt, both units are stopped by the helper until undrained.
+sys carol drain 0 --preempt
+sys carol drain 1 --preempt
+wait_for "sys to leave its card" is_service sys stopped
+wait_for "mine to leave its card" is_service mine stopped
+eq "system unit off its card" "$(systemctl is-active fake-llm || true)" inactive
+curl -s -o /dev/null --max-time 4 -X POST -H "Authorization: Bearer $key" http://127.0.0.1:8800/v1/x || true
+eq "not started on a drained card" "$(systemctl is-active fake-llm || true)" inactive
+sys carol undrain 0
+sys carol undrain 1
+ask 8800 >/dev/null || fail "the system unit did not come back: $(sys carol status)"
+ask 8810 >/dev/null || fail "alice's unit did not come back: $(sys carol status)"
+
 # Still loading when the daemon restarts: both keep their cards, and are neither
 # started again nor taken for stopped.
 touch $dir/slow

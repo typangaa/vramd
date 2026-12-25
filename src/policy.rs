@@ -105,7 +105,7 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
 }
 
 /// Why the quota rules `req` out even for someone who holds nothing.
-pub fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
+fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
     quota_block(quota, Tally::default(), req).map(|w| w.replace("waiting: at", "never fits: above"))
 }
 
@@ -132,11 +132,25 @@ pub fn admit(
     time_s: Option<u64>,
     queued: u32,
 ) -> Result<Option<u64>, String> {
-    if class == Class::Interactive && !limits.interactive {
-        return Err("you may not submit interactive jobs".into());
-    }
     if let Some(n) = limits.max_queued.filter(|&n| queued >= n) {
         return Err(format!("you already have {n} jobs queued"));
+    }
+    let cap = allow(limits, class, hold, req, time_s)?;
+    let default = [limits.default_time_s, cap].into_iter().flatten().min();
+    Ok(time_s.or(default))
+}
+
+/// The longest such a job may run, or why it never may: also asked while it
+/// waits, for the limits may have changed.
+pub fn allow(
+    limits: &Limits,
+    class: Class,
+    hold: bool,
+    req: &Request,
+    time_s: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if class == Class::Interactive && !limits.interactive {
+        return Err("you may not submit interactive jobs".into());
     }
     if let Some(why) = above_quota(&limits.quota, req) {
         return Err(why);
@@ -146,13 +160,9 @@ pub fn admit(
         .into_iter()
         .flatten()
         .min();
-    match (time_s, cap) {
-        (Some(t), Some(c)) if t > c => Err(format!("time limit above your maximum of {c} s")),
-        (Some(t), _) => Ok(Some(t)),
-        (None, _) => Ok(match (limits.default_time_s, cap) {
-            (Some(d), Some(c)) => Some(d.min(c)),
-            (d, c) => d.or(c),
-        }),
+    match cap.filter(|&c| time_s.is_some_and(|t| t > c)) {
+        Some(c) => Err(format!("time limit above your maximum of {c} s")),
+        None => Ok(cap),
     }
 }
 

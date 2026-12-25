@@ -22,6 +22,8 @@ Parts and trust:
   start jobs as any ordinary user**. `--refuse-group` (see the unit file) keeps
   it from starting jobs for members of groups such as `sudo` or `docker`; those
   users then cannot use vramd.
+- `systemctl reload vramd` runs `vramd admin reload` as root: a client of the
+  daemon's socket that sends one fixed request and only prints the answer.
 - For LLM servers the daemon can only have the helper start, stop or report the
   state of a service named in `/etc/vramd/config.toml`. The helper takes the unit
   and its user from that file, and refuses if anyone but root can write it.

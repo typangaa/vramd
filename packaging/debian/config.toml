@@ -1,6 +1,6 @@
 # /etc/vramd/config.toml: configuration of the system-wide daemon.
 # Everything here is optional; the defaults apply to what is commented out.
-# After a change: systemctl restart vramd
+# After a change: systemctl reload vramd (it says when a restart is needed)
 # See /usr/share/doc/vramd/examples/vramd.toml for every setting.
 
 [daemon]

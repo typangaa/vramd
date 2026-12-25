@@ -47,9 +47,6 @@ struct Gate {
     health_path: String,
     /// Control routes of the server, which only the daemon may call.
     reserved: Vec<String>,
-    max_hold: Duration,
-    /// Longest wait for the server to begin its answer.
-    response_timeout: Duration,
     client: Client<HttpConnector, Body>,
     /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
@@ -79,15 +76,12 @@ impl Gate {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     listener: TcpListener,
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
     reserved: Vec<String>,
-    max_hold: Duration,
-    response_timeout: Duration,
     access: Access,
 ) -> std::io::Result<()> {
     let mut connector = HttpConnector::new();
@@ -105,8 +99,6 @@ pub async fn serve(
         reserved: (reserved.into_iter())
             .map(|r| canonical(&r).unwrap_or(r))
             .collect(),
-        max_hold,
-        response_timeout,
         client,
         access,
         counts: Mutex::default(),
@@ -197,7 +189,7 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             Ok(slot) => slot,
             Err(r) => return r,
         };
-        match gate.handle.enter(gate.max_hold).await {
+        match gate.handle.enter(gate.handle.timeouts().max_hold).await {
             Some(guard) => Some((guard, slot)),
             None => {
                 let mut r = error(
@@ -233,7 +225,8 @@ async fn forward(gate: &Gate, mut request: Request, guard: Option<(InFlight, Slo
         request.headers_mut().insert(header::HOST, host);
     }
     // Only up to the response headers: a stream may last as long as it likes.
-    let answer = tokio::time::timeout(gate.response_timeout, gate.client.request(request)).await;
+    let limit = gate.handle.timeouts().response;
+    let answer = tokio::time::timeout(limit, gate.client.request(request)).await;
     let Ok(answer) = answer else {
         return error(StatusCode::GATEWAY_TIMEOUT, "server did not answer in time");
     };

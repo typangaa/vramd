@@ -13,6 +13,8 @@ pub(super) struct Server {
     /// A start or stop command is running.
     pub busy: bool,
     pub drain_since: Option<Instant>,
+    /// Cards that `drain --preempt` wants it off.
+    pub evict: BTreeSet<u32>,
     pub retry_at: Option<Instant>,
     pub detail: String,
     /// Who it last made room for. It must not jump back ahead of a job.
@@ -90,7 +92,8 @@ impl Server {
 }
 
 impl Daemon {
-    /// Stop draining servers once their requests have finished.
+    /// Stop draining servers once their requests have finished, and begin with
+    /// those that have to leave a drained card.
     pub(super) fn drain(self: &Arc<Self>, inner: &mut Inner) {
         let wanted: BTreeSet<u64> = inner
             .jobs
@@ -107,10 +110,18 @@ impl Daemon {
             )
             .collect();
         for (i, s) in inner.servers.iter_mut().enumerate() {
+            let evict = !s.evict.is_empty();
+            if evict && s.active && !s.busy && s.handle.state() == Svc::Running {
+                // Not at once again after a stop that failed.
+                if s.keep_until.is_none_or(|t| t <= Instant::now()) {
+                    s.drain_since = Some(Instant::now());
+                    s.handle.set_state(Svc::Draining);
+                }
+            }
             if !s.active || s.busy || s.handle.state() != Svc::Draining {
                 continue;
             }
-            if s.yielded_to.is_some_and(|w| !wanted.contains(&w)) {
+            if !evict && !s.yielded_to.is_some_and(|w| wanted.contains(&w)) {
                 // Whoever it was making room for has given up.
                 s.yielded_to = None;
                 s.handle.set_state(Svc::Running);
@@ -169,6 +180,7 @@ impl Daemon {
         let _ = std::fs::remove_file(self.dir.join(marker(&s.cfg.name)));
         self.forget_shrink(s);
         s.active = false;
+        s.evict.clear();
         s.stopped_by_us = true;
         s.handle.set_state(Svc::Stopped);
     }
@@ -340,7 +352,7 @@ impl Daemon {
             return units.clone();
         }
         let at = Instant::now();
-        let units = self.runner.services(&self.config.services).await;
+        let units = self.runner.services(&self.config().services).await;
         *last = Some((at, units.clone()));
         units
     }
@@ -642,6 +654,56 @@ mod tests {
             m.until((true, Svc::Running)).await;
             assert_eq!(m.count(&m.controlled), 0, "{state:?}");
         }
+    }
+
+    /// Card 0 of the machine, read, and an admin to drain it.
+    fn drainable(m: &Machine) -> Caller {
+        m.daemon.lock().snapshot = serde_json::from_str(
+            r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":4000}],
+                "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
+        )
+        .unwrap();
+        m.daemon.caller(0, 0, None, &[], None)
+    }
+
+    #[tokio::test]
+    async fn a_server_loading_as_its_card_is_drained_leaves_once_it_is_up() {
+        let m = machine("activating").await;
+        m.daemon.check_servers(true).await;
+        let root = drainable(&m);
+        let drain = |why: Option<&str>, preempt| {
+            let why = why.map(str::to_string);
+            m.daemon.set_drain(&root, "0", why, preempt).unwrap();
+            m.daemon.drain(&mut m.daemon.lock());
+        };
+        drain(Some("fan"), true);
+        assert_eq!(m.state(), (true, Svc::Starting));
+        m.healthy.store(true, Ordering::SeqCst);
+        m.until((true, Svc::Running)).await;
+        // It has a request to finish.
+        let handle = m.daemon.lock().servers[0].handle.clone();
+        let stream = handle.enter(Duration::from_secs(1)).await.unwrap();
+        m.daemon.drain(&mut m.daemon.lock());
+        assert_eq!(m.state(), (true, Svc::Draining));
+        // Taken back in time, it goes on, even if the card cannot be read now.
+        m.daemon.lock().snapshot.gpus.clear();
+        assert!(m.daemon.set_drain(&root, "a", None, true).is_err());
+        m.daemon.set_drain(&root, "a", None, false).unwrap();
+        m.daemon.drain(&mut m.daemon.lock());
+        assert_eq!(m.state(), (true, Svc::Running));
+        drainable(&m);
+        // Without `preempt` it is left alone.
+        drain(Some("fan"), false);
+        assert_eq!(m.state(), (true, Svc::Running));
+        drain(Some(""), true);
+        assert_eq!(m.state(), (true, Svc::Draining));
+        assert_eq!(m.daemon.drains(&root).unwrap()[0].reason, "fan");
+        assert_eq!(m.count(&m.controlled), 0);
+        drop(stream);
+        m.daemon.drain(&mut m.daemon.lock());
+        m.healthy.store(false, Ordering::SeqCst);
+        m.until((false, Svc::Stopped)).await;
+        assert_eq!(m.count(&m.controlled), 1);
     }
 
     #[tokio::test]

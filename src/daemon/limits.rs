@@ -34,6 +34,14 @@ pub(super) fn hours_block(inner: &Inner, rec: &store::Job) -> Option<String> {
     policy::hours_block(&inner.limits[&rec.uid], used, &rec.ask.request)
 }
 
+/// The time limit job `rec` would start with now, or why it never may.
+pub(super) fn allow(inner: &Inner, rec: &store::Job) -> Result<Option<u64>, String> {
+    let (limits, ask) = (&inner.limits[&rec.uid], &rec.ask);
+    let hold = ask.kind == Kind::Hold;
+    let cap = policy::allow(limits, ask.class, hold, &ask.request, rec.time_limit_s)?;
+    Ok(rec.time_limit_s.or(cap))
+}
+
 impl Daemon {
     /// What users have used, worked out again now and then.
     pub(super) fn charge(&self, inner: &mut Inner) {
@@ -42,7 +50,7 @@ impl Daemon {
         }
         inner.charged_at = Some(Instant::now());
         let now = now();
-        let days = self.config.limits.longest_window().max(60);
+        let days = self.config().limits.longest_window().max(60);
         let since = now.saturating_sub(u64::from(days) * 86_400);
         // A failed write is noticed, and reported, by the next one that matters.
         let _ = inner.store.checkpoint(mono());
@@ -58,10 +66,10 @@ impl Daemon {
         inner.charged = charged;
     }
 
-    fn limits_of<'a>(&self, inner: &'a mut Inner, uid: u32) -> &'a policy::Limits {
+    pub(super) fn limits_of<'a>(&self, inner: &'a mut Inner, uid: u32) -> &'a policy::Limits {
         inner.limits.entry(uid).or_insert_with(|| {
             let user = access::user_name(uid);
-            self.config.limits.resolve(&user, &access::groups(&user))
+            self.config().limits.resolve(&user, &access::groups(&user))
         })
     }
 
@@ -129,7 +137,15 @@ impl Daemon {
     }
 
     /// Drain card `gpu` (index or UUID) with a reason; without, undrain it.
-    pub fn set_drain(&self, who: &Caller, gpu: &str, reason: Option<String>) -> Result<()> {
+    /// With `preempt`, what may be stopped has to leave the card, and the jobs
+    /// that stay are returned: id, user and name.
+    pub fn set_drain(
+        &self,
+        who: &Caller,
+        gpu: &str,
+        reason: Option<String>,
+        preempt: bool,
+    ) -> Result<Vec<(u64, String, String)>> {
         if !who.admin {
             bail!("only an admin may do that");
         }
@@ -138,6 +154,10 @@ impl Daemon {
         let found = cards
             .iter()
             .find(|g| g.uuid == gpu || g.index.to_string() == gpu);
+        let index = found.map(|g| g.index);
+        if preempt && index.is_none() {
+            bail!("no card {gpu} that can be read");
+        }
         let uuid = found.map(|g| g.uuid.clone());
         let uuid = uuid.or_else(|| inner.drained.contains(gpu).then(|| gpu.to_string()));
         let uuid = uuid.with_context(|| format!("no card {gpu}"))?;
@@ -147,7 +167,10 @@ impl Daemon {
             "undrained"
         };
         eprintln!("vramd: {uuid} {what} by uid {}", who.uid);
+        let mut left = Vec::new();
         match reason {
+            // The reason given before stays.
+            Some(reason) if reason.is_empty() && inner.drained.contains(&uuid) => {}
             Some(reason) => {
                 let since = now();
                 inner.store.drain(&store::Drain {
@@ -156,14 +179,38 @@ impl Daemon {
                     by_uid: Some(who.uid),
                     since,
                 })?;
-                inner.drained.insert(uuid);
+                inner.drained.insert(uuid.clone());
             }
             None => {
                 inner.store.resume(&uuid)?;
                 inner.drained.remove(&uuid);
+                for s in &mut inner.servers {
+                    // An index that is not known now could be any.
+                    s.evict.retain(|g| index.is_some_and(|i| i != *g));
+                }
             }
         }
-        Ok(())
+        if let Some(index) = index.filter(|_| preempt) {
+            let on_it = |s: &&mut Server| s.active && s.cfg.gpus.contains(&index);
+            for s in inner.servers.iter_mut().filter(on_it) {
+                s.evict.insert(index);
+            }
+            let running = |j: &&mut Job| j.rec.state == State::Running;
+            for job in inner.jobs.values_mut().filter(running) {
+                if !job.rec.gpu_uuids.contains(&uuid) {
+                    continue;
+                }
+                if job.yields() {
+                    job.evict = true;
+                } else {
+                    let r = &job.rec;
+                    left.push((r.id, r.user.clone(), r.ask.name.clone()));
+                }
+            }
+        }
+        drop(inner);
+        self.kick.notify_one();
+        Ok(left)
     }
 
     pub fn drains(&self, who: &Caller) -> Result<Vec<store::Drain>> {
