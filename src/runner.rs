@@ -233,14 +233,21 @@ impl Runner {
         ask(socket, &Request::Devices { cards }).await.map(drop)
     }
 
-    /// Kill what is left of a unit and forget it, with its log if `drop_log`
-    /// names the owner. Only the helper keeps finished units.
-    pub async fn reap(&self, id: u64, kind: UnitKind, drop_log: Option<u32>) -> Result<()> {
+    /// Kill what is left of a unit and forget it. Only the helper keeps
+    /// finished units.
+    pub async fn reap(&self, id: u64, kind: UnitKind) -> Result<()> {
         let Runner::Helper(socket) = self else {
             return Ok(());
         };
-        let reap = Request::Reap { id, kind, drop_log };
-        ask(socket, &reap).await.map(drop)
+        ask(socket, &Request::Reap { id, kind }).await.map(drop)
+    }
+
+    /// Delete the logs of jobs, each (id, uid), that are being forgotten.
+    pub async fn unlog(&self, logs: Vec<(u64, u32)>) -> Result<()> {
+        let Runner::Helper(socket) = self else {
+            return Ok(());
+        };
+        ask(socket, &Request::Unlog { logs }).await.map(drop)
     }
 
     /// A piece of a log, and where it starts (system mode).

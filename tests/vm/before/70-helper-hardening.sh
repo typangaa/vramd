@@ -19,7 +19,7 @@ ok "$(start_job 501 "$alice" / '[]' '["echo","again"]')"
 wait_for job unit_is 501 exited
 [[ $(job_log 501) == *mine*again ]] || fail "a requeued job should append: $(job_log 501)"
 drop 501
-ok "{\"verb\":\"reap\",\"id\":501,\"kind\":\"job\",\"drop_log\":$bob}"
+drop 501 bob
 
 # No stop timeout of "for ever", and no job without limits.
 job=$(start_job 502 "$alice" / '[]' '["true"]')
@@ -118,7 +118,7 @@ helper_restart
 refused "$(start_job 509 "$alice" / '[]' '["true"]')"
 ok "$(start_job 510 "$bob" / '[]' '["true"]')"
 wait_for job unit_is 510 exited
-ok "{\"verb\":\"reap\",\"id\":510,\"kind\":\"job\",\"drop_log\":$bob}"
+drop 510 bob
 sed -i 's/--refuse-group grp-a/--refuse-group no-such-group/' "$conf"
 systemctl daemon-reload && systemctl restart vramd-helper
 failed() { journalctl -u vramd-helper | grep 'no group no-such-group' >/dev/null; }

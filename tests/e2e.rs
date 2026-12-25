@@ -1885,9 +1885,14 @@ struct Site {
 
 impl Site {
     fn start() -> Self {
+        Self::with("")
+    }
+
+    fn with(config: &str) -> Self {
         let host = free_port();
         let port = host.rsplit(':').next().unwrap().parse().unwrap();
-        let d = Daemon::start(&format!("[daemon]\ndashboard = '{host}'\ngrace_s = 2\n"));
+        let base = format!("[daemon]\ndashboard = '{host}'\ngrace_s = 2\n");
+        let d = Daemon::start(&(base + config));
         probed(&d);
         Self { d, port, host }
     }
@@ -2005,6 +2010,39 @@ fn web_login_is_one_use_and_every_answer_is_hardened() {
     for r in [&page, &alien, &site.get("", "/api/status")] {
         assert!(!r.0.to_lowercase().contains("set-cookie"), "{}", r.0);
     }
+}
+
+#[test]
+fn web_usage_shows_the_shares_and_factors_that_why_uses() {
+    let mut site = Site::with(&format!("[limits.user.{BOB}]\nshare = 2\n"));
+    submit_as(&site.d, BOB, "brief", "true");
+    site.d.job_state(1, "done");
+    submit_as(&site.d, ALICE, "long", "sleep 60");
+    site.d.job_state(2, "running");
+    // Usage counts whole seconds, and is worked out again at a start.
+    pause(2100);
+    site.d.restart("-KILL");
+    submit_as(&site.d, ALICE, "waits", "true");
+    submit_as(&site.d, BOB, "waits", "true");
+    let why = |uid, id| {
+        let reply = request(&site.d, uid, "GET", &format!("/v1/jobs/{id}/why"), "");
+        let body = &reply[reply.find('{').unwrap()..];
+        serde_json::from_str::<Value>(body).unwrap()["score"]["fair"].clone()
+    };
+    let usage = site.get(&site.login(0), "/api/usage?days=7").1;
+    let usage: Value = serde_json::from_str(&usage).unwrap();
+    for (uid, id, share) in [(ALICE, 3, 1), (BOB, 4, 2)] {
+        let users = usage["users"].as_array().unwrap();
+        let name = uid.to_string();
+        let row = users.iter().find(|u| u["user"] == name.as_str());
+        let row = row.unwrap_or_else(|| panic!("{usage}"));
+        assert_eq!(row["share"].as_u64(), Some(share), "{usage}");
+        assert_eq!(row["fair_factor"], why(uid, id), "{usage}");
+    }
+    assert!(why(ALICE, 3).as_f64().unwrap() < 0.5, "{usage}");
+    // Others' rows are not theirs to see.
+    let own = site.get(&site.login(BOB), "/api/usage?days=7").1;
+    assert!(!own.contains(&ALICE.to_string()), "{own}");
 }
 
 #[test]

@@ -492,6 +492,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 log_dir: helper::LOG_DIR.into(),
                 gpu_proc,
                 dev,
+                slice: "/sys/fs/cgroup/vramd.slice".into(),
                 config,
                 enforce: enforce_devices.then_some(always),
             };

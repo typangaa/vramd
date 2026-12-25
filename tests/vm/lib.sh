@@ -74,8 +74,11 @@ unit_is() { [ "$(unit_field "$1" sub)" = "$2" ]; }
 job_log() {
     helper "{\"verb\":\"log\",\"id\":$1,\"uid\":$(id -u "${2:-alice}"),\"max\":65536}" | tail -n +2
 }
-# drop ID: reap a job of alice's and delete its log.
-drop() { ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\",\"drop_log\":$(id -u alice)}"; }
+# drop ID [USER]: reap a job, alice's by default, and delete its log.
+drop() {
+    ok "{\"verb\":\"reap\",\"id\":$1,\"kind\":\"job\"}"
+    ok "{\"verb\":\"unlog\",\"logs\":[[$1,$(id -u "${2:-alice}")]]}"
+}
 
 # System mode, through the daemon. sys USER ARGS...: vramd as USER, in their home.
 sys() {

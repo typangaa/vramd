@@ -73,6 +73,10 @@ tr '\0' '\n' <"/proc/$pid/environ" | grep "SECRET=$secret" >/dev/null || fail "t
 if as_bob cat "/var/log/vramd/101.$alice.log" 2>/dev/null; then fail "bob read her log"; fi
 if as_bob ls /run/vramd-helper 2>/dev/null; then fail "bob listed the helper directory"; fi
 
+# A job that is still running keeps its log.
+refused "{\"verb\":\"unlog\",\"logs\":[[101,$alice]]}"
+[ -f "/var/log/vramd/101.$alice.log" ] || fail "a running job lost its log"
+
 ok '{"verb":"reap","id":101,"kind":"job"}'
 [ -f "/var/log/vramd/101.$alice.log" ] || fail "reap removed the log without being asked"
 drop 101

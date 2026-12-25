@@ -5,17 +5,27 @@ use super::*;
 const CHARGE_EVERY: Duration = Duration::from_secs(60);
 
 pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '_ {
+    let score = by_user(inner);
+    // One time for all, or FIFO order breaks when the second turns mid-pass.
+    let at = now();
+    move |rec| {
+        score(
+            rec.uid,
+            at.saturating_sub(rec.eligible.unwrap_or(rec.created)),
+        )
+    }
+}
+
+/// The score of a job of user `uid` that has waited `wait_s`.
+fn by_user(inner: &Inner) -> impl Fn(u32, u64) -> policy::Score + '_ {
     let mut users: BTreeSet<u32> = inner.charged.keys().copied().collect();
     users.extend(inner.jobs.values().map(|j| j.rec.uid));
     let share = |u: &u32| inner.limits.get(u).map_or(1, |l| l.share);
     let shares = users.iter().map(|u| u64::from(share(u))).sum();
     let total = inner.charged.values().map(|c| c.0).sum();
-    // One time for all, or FIFO order breaks when the second turns mid-pass.
-    let at = now();
-    move |rec| {
-        let used = inner.charged.get(&rec.uid).map_or(0.0, |c| c.0);
-        let wait_s = at.saturating_sub(rec.eligible.unwrap_or(rec.created));
-        policy::score(share(&rec.uid), shares, used, total, wait_s)
+    move |uid, wait_s| {
+        let used = inner.charged.get(&uid).map_or(0.0, |c| c.0);
+        policy::score(share(&uid), shares, used, total, wait_s)
     }
 }
 
@@ -39,16 +49,37 @@ impl Daemon {
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
         for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
             // Also of users with nothing queued: their share and window count.
-            let limits = inner.limits.entry(uid).or_insert_with(|| {
-                let user = access::user_name(uid);
-                self.config.limits.resolve(&user, &access::groups(&user))
-            });
+            let limits = self.limits_of(inner, uid);
             let window = limits.window_days;
             let sum = charged.entry(uid).or_default();
             sum.0 += policy::decayed_usage(rate, start, end, now);
             sum.1 += policy::card_hours(f64::from(cards), start, end, now, window);
         }
         inner.charged = charged;
+    }
+
+    fn limits_of<'a>(&self, inner: &'a mut Inner, uid: u32) -> &'a policy::Limits {
+        inner.limits.entry(uid).or_insert_with(|| {
+            let user = access::user_name(uid);
+            self.config.limits.resolve(&user, &access::groups(&user))
+        })
+    }
+
+    /// Configured share and fair factor, as `why` scores them, of those of
+    /// `uids` that `who` may see.
+    pub fn shares(&self, who: &Caller, mut uids: BTreeSet<u32>) -> BTreeMap<u32, (u32, f64)> {
+        uids.retain(|uid| who.admin || *uid == who.uid);
+        let mut inner = self.lock();
+        self.charge(&mut inner);
+        let shares: Vec<(u32, u32)> = uids
+            .into_iter()
+            .map(|uid| (uid, self.limits_of(&mut inner, uid).share))
+            .collect();
+        let score = by_user(&inner);
+        shares
+            .into_iter()
+            .map(|(uid, share)| (uid, (share, score(uid, 0).fair)))
+            .collect()
     }
 
     pub(super) fn release_ready(&self, inner: &mut Inner) {
