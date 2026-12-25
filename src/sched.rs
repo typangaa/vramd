@@ -103,7 +103,7 @@ pub struct Waiter {
 pub struct Elastic {
     pub min_mib: u64,
     pub full_mib: u64,
-    /// Size of a resize that is under way.
+    /// Size of a resize that is under way. All sizes are per card.
     pub pending: Option<u64>,
 }
 
@@ -940,6 +940,56 @@ mod tests {
         // Someone else is in the way.
         h.gpus[0].free_mib = 10_000;
         assert!(run(&h, &[]).resize.is_empty());
+    }
+
+    #[test]
+    fn an_elastic_server_on_two_cards_is_planned_on_both() {
+        let two = |mib| {
+            let mut h = llm(true);
+            (h.gpus, h.req.gpus) = (vec![0, 1], GpuSelect::Pinned(vec![0, 1]));
+            h.req.vram_mib = mib;
+            h.vram_used = BTreeMap::from([(0, mib), (1, mib)]);
+            h
+        };
+        let on = |free: [u64; 2]| {
+            let mut h = host();
+            (h.gpus[0].free_mib, h.gpus[1].free_mib) = (free[0], free[1]);
+            h
+        };
+        let run = |h: &Host, held: &[Holder], w: &[Waiter]| {
+            schedule_elastic(h, &Headroom::default(), held, w, &elastic(None))
+        };
+        let want = |card, vram| {
+            let r = req(GpuSelect::Pinned(vec![card]), vram);
+            [waiter(1, Class::Batch, r)]
+        };
+        // A job on either card; the fuller card decides how far for one on both.
+        let full = on([1_000, 500]);
+        let ask = |mib| vec![(100, mib - RESIZE_MARGIN_MIB, Some(1))];
+        assert_eq!(
+            resizes(&run(&full, &[two(23_000)], &want(0, 8_000))),
+            ask(16_000)
+        );
+        assert_eq!(
+            resizes(&run(&full, &[two(23_000)], &want(1, 8_000))),
+            ask(15_500)
+        );
+        let both = [waiter(1, Class::Batch, req(GpuSelect::Any(2), 8_000))];
+        assert_eq!(resizes(&run(&full, &[two(23_000)], &both)), ask(15_500));
+        // Back to full size only with room on both, and with both to be had.
+        let small = [two(6_000)];
+        assert_eq!(
+            resizes(&run(&on([18_000, 17_000]), &small, &[])),
+            vec![(100, 23_000, None)]
+        );
+        for free in [[18_000, 16_000], [16_000, 18_000]] {
+            assert!(run(&on(free), &small, &[]).resize.is_empty(), "{free:?}");
+        }
+        for card in 0..2 {
+            let mut h = on([18_000, 18_000]);
+            h.gpus[card].drained = true;
+            assert!(run(&h, &small, &[]).resize.is_empty());
+        }
     }
 
     #[test]

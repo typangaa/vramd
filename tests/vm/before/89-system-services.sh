@@ -167,6 +167,18 @@ eq "same server of alice's after loading" "$(ask 8810)" "$my_pid"
 alice_unit stop
 sys_restart
 wait_for "mine known to be down" is_service mine stopped
+# Started by someone else soon after, as late in boot: seen while it still loads.
+touch $dir/slow
+alice_unit start
+wait_for "mine seen to load" is_service mine starting
+b=$(ssubmit alice --gpu 1 -- true)
+sleep 4
+eq "job for card 1 waits" "$(sjob "$b" state)" queued
+sys alice cancel "$b"
+rm $dir/slow
+wait_for "mine to be up" is_service mine running
+alice_unit stop
+wait_for "mine down again" is_service mine stopped
 ask 8810 >/dev/null || fail "alice's unit did not come back: $(sys carol status)"
 
 # The helper tells the state of the configured services and of nothing else.

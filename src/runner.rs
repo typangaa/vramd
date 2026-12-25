@@ -324,7 +324,9 @@ impl Runner {
         if let Runner::Helper(socket) = self {
             let states = ask(socket, &Request::Services {}).await;
             let states = states.map(|r| r.0.services).unwrap_or_default();
-            return states.into_iter().map(|(n, s)| (n, up(&s))).collect();
+            return (states.into_iter())
+                .filter_map(|(name, state)| Some((name, up(&state)?)))
+                .collect();
         }
         let unit = |s: &Service| match &s.control {
             Control::Systemd { systemd, .. } => Some((s.name.clone(), systemd.clone())),
@@ -444,9 +446,16 @@ fn signal_group(pid: i32, signal: i32) -> bool {
 }
 
 /// Whether a unit in this `ActiveState` may have processes: also one that is
-/// still starting or stopping, or waits to be restarted (`activating`).
-fn up(state: &str) -> bool {
-    !matches!(state, "inactive" | "failed")
+/// still starting or stopping, or waits to be restarted (`activating`). `None`
+/// for anything that systemd does not say.
+fn up(state: &str) -> Option<bool> {
+    match state {
+        "active" | "reloading" | "refreshing" | "activating" | "deactivating" | "maintenance" => {
+            Some(true)
+        }
+        "inactive" | "failed" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_show(text: &str) -> HashMap<String, Usage> {
@@ -455,7 +464,7 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
             let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key));
             let state = get("ActiveState=")?;
             let usage = Usage {
-                alive: up(state),
+                alive: up(state)?,
                 ram_mib: get("ControlGroup=").map_or(0, cgroup_mib),
                 ..Usage::default()
             };
@@ -537,8 +546,11 @@ mod tests {
     #[test]
     fn parses_systemctl_show() {
         let m = parse_show(
-            "Id=a.service\nActiveState=active\nControlGroup=\n\nId=b.service\nActiveState=inactive\n",
+            "Id=a.service\nActiveState=active\nControlGroup=\n\nId=b.service\nActiveState=inactive\n\n\
+             Id=c.service\nActiveState=huh\n",
         );
+        // Neither up nor down.
+        assert!(!m.contains_key("c.service"));
         assert!(m["a.service"].alive);
         assert_eq!(
             resident_mib("anon 2097152\nfile 9999999999\nshmem 1048576\n"),

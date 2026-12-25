@@ -86,8 +86,8 @@ A job that belongs to someone else returns 404.
 ```
 `temp_c` (degrees Celsius) and `power_w` (watts) are `null` when the card or its driver does not report them.
 Service states: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`.
-`vram_mib` is what the service is configured to use per card; `current_mib` is what it holds now, lower while an elastic
-service is shrunk and 0 when stopped.
+`vram_mib` is what the service is configured to use per card; `current_mib` is what it holds now on the card
+where that is most, lower while an elastic service is shrunk and 0 when stopped.
 
 ### `GET /api/jobs?state=&before=<id>&limit=50` (newest first)
 ```json

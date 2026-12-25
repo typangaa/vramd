@@ -23,10 +23,14 @@ pub(super) struct Server {
     /// We stopped it. A health check that still answers (a slow shutdown) is
     /// then no reason to think it is back.
     pub stopped_by_us: bool,
-    /// Its unit was seen to be down since we last had reason to doubt it.
+    /// Its unit was seen to be down since we last had reason to doubt it
+    /// (see also `Inner::settling`).
     pub known: bool,
-    /// The size it was last told to have; also on disk.
+    /// The size it was last told to have on each card; also on disk.
     pub shrunk: Option<u64>,
+    /// Not measured since we started. It may have restarted meanwhile, at full
+    /// size, and still be loading.
+    pub unsure: bool,
     /// The size a resize under way is heading for; `vram` restores.
     pub resizing: Option<u64>,
     /// When the last resize ended: an older snapshot no longer holds.
@@ -46,7 +50,12 @@ impl Server {
     }
 
     pub fn measure(&self, snap: &Snapshot) -> Option<Measured> {
-        elastic::measure(snap, self.unit()?, *self.cfg.gpus.first()?)
+        elastic::measure(snap, self.unit()?, &self.cfg.gpus)
+    }
+
+    /// Its size is known once it was up for a whole probe that found it.
+    pub fn look(&mut self, snap: &Snapshot) {
+        self.unsure &= !self.settled || self.measure(snap).is_none();
     }
 
     /// Drain it for job `waiter`; `drain` stops it once its requests are done.
@@ -55,11 +64,11 @@ impl Server {
         self.handle.set_state(Svc::Draining);
     }
 
-    /// What it is charged on its card: the measured size once shrunk.
+    /// What it is charged on each card: once shrunk, the most measured on any.
     pub fn size(&self, snap: &Snapshot) -> u64 {
         let full = self.cfg.vram;
         match self.shrunk {
-            Some(target) if self.resizing != Some(full) => self
+            Some(target) if self.resizing != Some(full) && !self.unsure => self
                 .measure(snap)
                 .map_or(target, |m| m.server_mib.min(full)),
             _ => full,
@@ -204,7 +213,8 @@ impl Daemon {
     ) {
         // Growing back is not worth holding up a request.
         let streaming = waiter.is_none() && s.handle.in_flight() > 0;
-        if s.busy || s.handle.state() != Svc::Running || streaming {
+        let unread = s.unsure && !s.settled;
+        if s.busy || s.handle.state() != Svc::Running || streaming || unread {
             return;
         }
         if target < s.cfg.vram {
@@ -294,9 +304,11 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    /// A restarted server has lost its setting: shrink it again if a job is
-    /// still beside it.
+    /// A restarted server has lost its setting: shrink it again if a job or
+    /// another server is still beside it, on any of its cards.
     pub(super) fn reapply(self: &Arc<Self>, inner: &mut Inner) {
+        let active = inner.servers.iter().enumerate().filter(|(_, s)| s.active);
+        let active: Vec<_> = active.map(|(i, s)| (i, s.cfg.gpus.clone())).collect();
         for (i, s) in inner.servers.iter_mut().enumerate() {
             let ready = s.elastic().is_some() && !s.rigid && !s.busy;
             let Some(target) = s.shrunk.filter(|_| ready) else {
@@ -305,10 +317,12 @@ impl Daemon {
             let over = s
                 .measure(&inner.snapshot)
                 .is_some_and(|m| elastic::over(m.server_mib, target));
-            let mut jobs = inner.jobs.values().filter(|j| j.rec.state.holds());
+            let jobs = inner.jobs.values().filter(|j| j.rec.state.holds());
+            let others = active.iter().filter(|(other, _)| *other != i);
+            let mut taken = (jobs.flat_map(|j| &j.rec.gpus)).chain(others.flat_map(|o| &o.1));
             if !over {
                 continue;
-            } else if jobs.any(|j| j.rec.gpus.iter().any(|g| s.cfg.gpus.contains(g))) {
+            } else if taken.any(|g| s.cfg.gpus.contains(g)) {
                 let limit = target + RESIZE_MARGIN_MIB;
                 self.begin_resize(i, s, target, limit, None);
             } else {
@@ -316,6 +330,19 @@ impl Daemon {
                 self.forget_shrink(s);
             }
         }
+    }
+
+    /// Whether each unit is up, by service. Servers that load at the same time
+    /// share an answer no older than `age`: each costs a look at every unit.
+    async fn units(&self, age: Duration) -> HashMap<String, bool> {
+        let mut last = self.units.lock().await;
+        if let Some((_, units)) = last.as_ref().filter(|(at, _)| at.elapsed() < age) {
+            return units.clone();
+        }
+        let at = Instant::now();
+        let units = self.runner.services(&self.config.services).await;
+        *last = Some((at, units.clone()));
+        units
     }
 
     /// Notice servers that died, and ones that are up without us: still loading
@@ -345,11 +372,13 @@ impl Daemon {
             // Through the helper this opens a login session for a user's unit:
             // only when the answer matters.
             let doubt = !self.system || {
-                let s = &self.lock().servers[i];
-                ok != s.active || !(s.active || s.known)
+                let inner = self.lock();
+                let s = &inner.servers[i];
+                let settled = Instant::now() > inner.settling;
+                ok != s.active || !(s.active || s.known && settled)
             };
             if doubt && units.is_none() {
-                units = Some(self.runner.services(&self.config.services).await);
+                units = Some(self.units(Duration::ZERO).await);
             }
             let known = units.as_ref().filter(|_| doubt);
             let alive = known.and_then(|u| u.get(&cfg.name).copied());
@@ -408,11 +437,8 @@ impl Daemon {
                 if Instant::now() > deadline {
                     bail!("not healthy after {}s", cfg.start_timeout_s);
                 }
-                if !launch {
-                    let units = self.runner.services(std::slice::from_ref(&cfg)).await;
-                    if units.get(&cfg.name) == Some(&false) {
-                        return Ok(false);
-                    }
+                if !launch && self.units(WATCH).await.get(&cfg.name) == Some(&false) {
+                    return Ok(false);
                 }
                 tokio::time::sleep(if launch { TICK } else { WATCH }).await;
             }
@@ -489,11 +515,11 @@ mod tests {
 
     use super::*;
 
-    /// A daemon in system mode with one service, on a machine of its own.
+    /// A daemon in system mode, on a machine of its own.
     struct Machine {
         _dir: tempfile::TempDir,
         daemon: Arc<Daemon>,
-        /// What the helper says of the unit; empty when it cannot tell.
+        /// What the helper says of every unit; empty when it cannot tell.
         unit: Arc<Mutex<&'static str>>,
         /// Whether the server answers its health check, to those with the key.
         healthy: Arc<AtomicBool>,
@@ -503,17 +529,26 @@ mod tests {
     }
 
     async fn machine(state: &'static str) -> Machine {
+        machine_with(state, 1).await
+    }
+
+    /// `n` services with a card each, `llm0` on card 0.
+    async fn machine_with(state: &'static str, n: usize) -> Machine {
         let dir = tempfile::tempdir().unwrap();
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let key = dir.path().join("key");
         std::fs::write(&key, "llm-key\n").unwrap();
-        let config = format!(
-            "[daemon]\ndashboard = ''\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '20000M'\n\
-             listen = '127.0.0.1:1'\nbackend = '{}'\nbackend_key_file = '{}'\n\
-             control = {{ systemd = 'unit.service', user = 'alice' }}\n",
-            backend.local_addr().unwrap(),
-            key.display()
-        );
+        let mut config = "[daemon]\ndashboard = ''\n".to_string();
+        for i in 0..n {
+            config += &format!(
+                "[[service]]\nname = 'llm{i}'\ngpus = [{i}]\nvram = '20000M'\n\
+                 listen = '127.0.0.1:{}'\nbackend = '{}'\nbackend_key_file = '{}'\n\
+                 control = {{ systemd = 'unit{i}.service', user = 'alice' }}\n",
+                i + 1,
+                backend.local_addr().unwrap(),
+                key.display()
+            );
+        }
         let sock = dir.path().join("helper");
         let helper = tokio::net::UnixListener::bind(&sock).unwrap();
         let mut daemon =
@@ -541,7 +576,11 @@ mod tests {
                     asked.fetch_add(1, Ordering::SeqCst);
                     match state {
                         "" => r#"{"ok":true}"#.into(),
-                        _ => format!(r#"{{"ok":true,"services":{{"llm":"{state}"}}}}"#),
+                        _ => {
+                            let all: Vec<_> =
+                                (0..n).map(|i| format!(r#""llm{i}":"{state}""#)).collect();
+                            format!(r#"{{"ok":true,"services":{{{}}}}}"#, all.join(","))
+                        }
                     }
                 };
                 s.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
@@ -611,7 +650,8 @@ mod tests {
             let m = machine(state).await;
             m.daemon.check_servers(true).await;
             assert_eq!(m.state(), (false, Svc::Stopped), "{state}");
-            // Nothing to learn from asking again.
+            // Nothing to learn from asking again, once the machine has settled.
+            m.daemon.lock().settling = Instant::now();
             m.daemon.check_servers(false).await;
             assert_eq!(m.count(&m.asked), 1);
             // One that ends while we wait for it does not hold them either.
@@ -621,6 +661,104 @@ mod tests {
             m.until((false, Svc::Stopped)).await;
             assert_eq!(m.count(&m.controlled), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_unit_that_starts_after_us_during_boot_is_seen_while_it_loads() {
+        let m = machine("inactive").await;
+        m.daemon.check_servers(true).await;
+        // Not a state that systemd knows: no reason to think that it is up.
+        m.set("quantum");
+        m.daemon.check_servers(false).await;
+        assert_eq!(m.state(), (false, Svc::Stopped));
+        m.set("activating");
+        m.daemon.check_servers(false).await;
+        assert_eq!(m.state(), (true, Svc::Starting));
+        assert_eq!(m.count(&m.controlled), 0);
+    }
+
+    #[tokio::test]
+    async fn servers_that_load_together_share_one_question() {
+        let m = machine_with("activating", 4).await;
+        m.daemon.check_servers(true).await;
+        tokio::time::sleep(WATCH * 2 + WATCH / 2).await;
+        assert!(m.daemon.lock().servers.iter().all(|s| s.busy));
+        // One at the start and one every `WATCH`, not four.
+        let asked = m.count(&m.asked);
+        assert!((2..=3).contains(&asked), "{asked}");
+        m.set("failed");
+        m.until((false, Svc::Stopped)).await;
+    }
+
+    /// Two servers in user mode, `big` elastic on cards 0 and 1 and `small` on
+    /// card 1. `big` was shrunk and has come back at full size on card 1 only.
+    fn regrown() -> (tempfile::TempDir, Arc<Daemon>) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = "[daemon]\ndashboard = ''\n\
+             [[service]]\nname = 'big'\ngpus = [0, 1]\nvram = '20000M'\nmin_vram = '6000M'\n\
+             listen = '127.0.0.1:1'\nbackend = '127.0.0.1:9'\ncontrol = { systemd = 'big.service' }\n\
+             resize = { command = ['true', '{target_mib}'] }\nrestore = { command = ['true'] }\n\
+             [[service]]\nname = 'small'\ngpus = [1]\nvram = '4000M'\n\
+             listen = '127.0.0.1:2'\nbackend = '127.0.0.1:9'\ncontrol = { systemd = 'small.service' }\n";
+        let config = Config::parse(config).unwrap();
+        std::fs::write(dir.path().join(shrunk_marker("big")), "10000").unwrap();
+        let daemon = Daemon::new(config, dir.path().into(), false).unwrap();
+        {
+            let mut inner = daemon.lock();
+            inner.snapshot = serde_json::from_str(
+                r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":14000},
+                            {"index":1,"uuid":"b","total_mib":24000,"free_mib":4000}],
+                    "processes":[{"uuid":"a","pid":1,"used_mib":10000,"cgroup":"/x/big.service"},
+                                 {"uuid":"b","pid":1,"used_mib":20000,"cgroup":"/x/big.service"}],
+                    "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
+            )
+            .unwrap();
+            let big = &mut inner.servers[0];
+            (big.active, big.settled, big.unsure) = (true, true, false);
+            big.handle.set_state(Svc::Running);
+        }
+        (dir, daemon)
+    }
+
+    #[tokio::test]
+    async fn a_server_back_at_full_size_on_one_card_shrinks_again_beside_another() {
+        let (_dir, daemon) = regrown();
+        {
+            let mut inner = daemon.lock();
+            // Charged on both cards what it uses on the fuller one.
+            assert_eq!(inner.servers[0].size(&inner.snapshot), 20_000);
+            inner.servers[1].active = true;
+            daemon.reapply(&mut inner);
+            assert_eq!(inner.servers[0].resizing, Some(10_000));
+        }
+        // Not before a probe has seen it as it is now.
+        let (_dir, daemon) = regrown();
+        {
+            let mut inner = daemon.lock();
+            inner.servers[1].active = true;
+            (inner.servers[0].unsure, inner.servers[0].settled) = (true, false);
+            daemon.reapply(&mut inner);
+            assert_eq!(inner.servers[0].resizing, None);
+        }
+        // Up, but not found so far, then found.
+        let (_dir, daemon) = regrown();
+        {
+            let mut inner = daemon.lock();
+            let mut snap = std::mem::take(&mut inner.snapshot);
+            snap.processes[1].used_mib = 10_000;
+            let big = &mut inner.servers[0];
+            big.unsure = true;
+            big.look(&Snapshot::default());
+            assert_eq!(big.size(&snap), 20_000);
+            big.look(&snap);
+            assert_eq!(big.size(&snap), 10_000);
+        }
+        // Alone, it may keep its full size.
+        let (_dir, daemon) = regrown();
+        let mut inner = daemon.lock();
+        daemon.reapply(&mut inner);
+        let big = &inner.servers[0];
+        assert_eq!((big.resizing, big.shrunk), (None, None));
     }
 
     #[tokio::test]

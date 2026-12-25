@@ -1,4 +1,4 @@
-//! Resize a real Strata server: `elastic_check <host:port> <unit> <gpu> <MiB|restore>`.
+//! Resize a real Strata server: `elastic_check <host:port> <unit> <gpu,...> <MiB|restore>`.
 //! Drain the server yourself first; see `vramd::elastic`.
 
 use std::time::Duration;
@@ -11,12 +11,12 @@ use vramd::{elastic, probe};
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [backend, unit, gpu, target] = &args[..] else {
-        anyhow::bail!("usage: elastic_check <host:port> <unit> <gpu> <MiB|restore>");
+        anyhow::bail!("usage: elastic_check <host:port> <unit> <gpu,...> <MiB|restore>");
     };
-    let gpu: u32 = gpu.parse()?;
+    let gpus: Vec<u32> = gpu.split(',').map(str::parse).collect::<Result<_, _>>()?;
     let measure = || async {
         let snap = probe::snapshot().await?;
-        elastic::measure(&snap, unit, gpu).context("cannot measure the server")
+        elastic::measure(&snap, unit, &gpus).context("cannot measure the server")
     };
     let hook = |body: &str| Hook::Http {
         path: "/v1/vram".into(),

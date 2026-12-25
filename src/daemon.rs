@@ -42,6 +42,8 @@ const TICK: Duration = Duration::from_millis(500);
 const IDLE_TICK: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(30);
 const WATCH: Duration = Duration::from_secs(2);
+/// How long after our start units may still be starting by themselves.
+const SETTLING: Duration = Duration::from_secs(300);
 /// Longest a resize and its check may take.
 const RESIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_POLL: Duration = Duration::from_millis(50);
@@ -71,6 +73,9 @@ struct Inner {
     /// This boot, until it has been noted on disk.
     boot: Option<String>,
     prune_at: Instant,
+    /// Until then a unit seen to be down is asked about again: during boot it
+    /// may start after us. Not for ever: that opens login sessions.
+    settling: Instant,
     snapshot: Snapshot,
     /// Total VRAM of every card ever read, so that one that stops answering is
     /// not mistaken for one that does not exist.
@@ -131,6 +136,10 @@ pub struct Daemon {
     pub keys: crate::gate::Keys,
     /// Addresses of ours that another program holds.
     pub unbound: Mutex<BTreeSet<String>>,
+    /// What was last said of the units of the services, and when it was asked;
+    /// held while asking.
+    #[allow(clippy::type_complexity)]
+    units: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
     /// Card access last sent to the helper, and when; held while sending.
     #[allow(clippy::type_complexity)]
     devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
@@ -240,6 +249,7 @@ impl Daemon {
                     shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
                         .ok()
                         .and_then(|t| t.parse().ok()),
+                    unsure: true,
                     resizing: None,
                     resized_at: None,
                     rigid: false,
@@ -262,6 +272,7 @@ impl Daemon {
             fault: None,
             boot: (noted.as_ref() != Some(&boot)).then_some(boot),
             prune_at: Instant::now(),
+            settling: Instant::now() + SETTLING,
             snapshot: Snapshot::default(),
             cards: BTreeMap::new(),
             cards_known: false,
@@ -289,6 +300,7 @@ impl Daemon {
             admin_group,
             fake_users,
             inner: Mutex::new(inner),
+            units: tokio::sync::Mutex::new(None),
             devices: tokio::sync::Mutex::new(None),
             kick: Notify::new(),
             closing: AtomicBool::new(false),
@@ -468,6 +480,9 @@ impl Daemon {
             *total = g.total_mib.max(*total);
         }
         i.cards_known |= i.snapshot.error.is_none();
+        for s in &mut i.servers {
+            s.look(&i.snapshot);
+        }
         self.reap(&mut inner, &usage, rebooting);
         self.refuse_impossible(&mut inner);
         self.warn_overuse(&mut inner);
