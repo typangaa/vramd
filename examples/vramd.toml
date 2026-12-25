@@ -49,7 +49,7 @@ cpus = 4
 
 # An LLM server that gives up its GPU for renders and training.
 # Run the server itself on `backend`; point clients at `listen`.
-# (In multi-user mode only `control = { systemd = .. }` works; see README.)
+# (In multi-user mode only `control = { systemd = .. }` works; see https://typangaa.github.io/vramd/llm-servers-multi-user/.)
 [[service]]
 name = "llm"
 control = { systemd = "llama-server.service" }   # or { command = { start = [..], stop = [..] } }

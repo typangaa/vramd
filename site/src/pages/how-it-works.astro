@@ -1,0 +1,18 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import HowItWorks from '../components/HowItWorks.astro'
+import { BASE } from '../../sidebar.js'
+---
+<StarlightPage
+  frontmatter={{
+    title: 'How it works',
+    description: 'Interactive step-by-step scenarios showing how vramd shares GPUs, drains LLM servers, and orders queued jobs.',
+    tableOfContents: false,
+    editUrl: false,
+    lastUpdated: false,
+    prev: false,
+    next: { label: 'Overview', link: `${BASE}/overview/` },
+  }}
+>
+  <HowItWorks />
+</StarlightPage>

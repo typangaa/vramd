@@ -71,7 +71,7 @@ export default function HowItWorks() {
           {at + 1 < steps.length ? 'Next step' : 'Start again'}
         </button>
       </p>
-      <p>Next: <a href="#/docs/using-it">using it</a>, or <a href="#/docs/using-it/who-gets-a-card">who gets a card</a>.</p>
+      <p>Next: <a href="#/docs/using-it">using it</a>, or <a href="#/docs/scheduling">who gets a card</a>.</p>
     </>
   )
 }

@@ -1,0 +1,112 @@
+---
+import { FULL, SCENARIOS } from '../../../web/src/scenarios.js'
+import { BASE } from '../../sidebar.js'
+
+const entries = Object.entries(SCENARIOS)
+const gb = (n) => `${Math.round(n * 10) / 10} GB`
+const summary = (jobs) => {
+  const free = FULL - jobs.reduce((sum, [, size]) => sum + size, 0)
+  const parts = jobs.map(([name, size, , note]) => `${name}: ${note === 'whole card' ? note : gb(size) + (note ? `, ${note}` : '')}`)
+  if (free > 0) parts.push(`${gb(free)} free`)
+  return parts.join(' · ')
+}
+const rects = (jobs) => {
+  let x = 0
+  return jobs.map(([, size, kind]) => {
+    const r = { x, w: (size / FULL) * 100, cls: kind || 'batch' }
+    x += r.w
+    return r
+  })
+}
+---
+<div class="hiw" data-hiw>
+  <p>You say how much GPU memory, CPU and RAM a job needs. vramd starts it when there is room, and asks the LLM server to shrink or step aside when there is not.</p>
+  <ol>
+    <li><strong>Ask</strong> with <code>vramd submit</code>, <code>run</code> or <code>hold</code>.</li>
+    <li><strong>Check:</strong> a request that can never fit the machine or your limits is refused at once, with the reason.</li>
+    <li><strong>Wait:</strong> the rest is queued on disk. <code>vramd why</code> says what a job waits for.</li>
+    <li><strong>Run:</strong> each job is its own systemd unit with CPU and RAM limits, so it outlives a restart of vramd.</li>
+    <li><strong>Give back:</strong> the next job starts, or the LLM server grows back.</li>
+  </ol>
+
+  <h2>Step through a scenario</h2>
+  <label class="hiw-pick hiw-js" for="hiw-scenario">
+    <span>Scenario</span>
+    <select id="hiw-scenario" data-hiw-select>
+      {entries.map(([name], si) => <option value={si}>{name}</option>)}
+    </select>
+  </label>
+
+  {entries.map(([, steps], si) =>
+    steps.map(([title, text, command, gpu0, gpu1, waiting], i) => (
+      <section class="hiw-step not-content" data-hiw-step data-s={si} data-i={i} hidden={si > 0 || i > 0}>
+        <div class="hiw-card" aria-label="Simulated GPUs and waiting queue">
+          {[gpu0, gpu1].map((jobs, g) => (
+            <>
+              <h3>GPU {g}</h3>
+              <svg class="hiw-lane" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">
+                <rect class="free" x="0" y="0" width="100" height="10" />
+                {rects(jobs).map((r) => <rect class={r.cls} x={r.x} y="0" width={r.w} height="10" />)}
+                {rects(jobs).slice(1).map((r) => <line class="sep" x1={r.x} y1="0" x2={r.x} y2="10" vector-effect="non-scaling-stroke" />)}
+              </svg>
+              <p class="hiw-step-words">{summary(jobs)}</p>
+            </>
+          ))}
+          <h3>Waiting</h3>
+          {waiting.length
+            ? <ul class="hiw-wait-list">{waiting.map(([who, why]) => <li><strong>{who}</strong>: {why}</li>)}</ul>
+            : <p class="hiw-step-words">Nothing</p>}
+          <p class="hiw-key">
+            <span class="llm">LLM server</span>
+            <span class="batch">batch job</span>
+            <span class="person">person</span>
+            <span class="free">free</span>
+          </p>
+        </div>
+        <h3 class="hiw-step-title" data-hiw-title>Step {i + 1} of {steps.length}: {title}</h3>
+        <p class="hiw-step-desc" data-hiw-desc>{text}</p>
+        <pre class="hiw-cmd"><code>{command}</code></pre>
+      </section>
+    ))
+  )}
+
+  <div class="hiw-actions hiw-js not-content">
+    <button type="button" data-hiw-back disabled>Back</button>
+    <button type="button" data-hiw-next>{entries[0][1].length > 1 ? 'Next step' : 'Start again'}</button>
+  </div>
+  <div class="sr-only" aria-live="polite" aria-atomic="true" data-hiw-live>
+    Step 1 of {entries[0][1].length}: {entries[0][1][0][0]}
+  </div>
+  <noscript><style>.hiw-js{display:none!important}.hiw-step[data-s="0"]{display:block!important}</style></noscript>
+  <p>Next: <a href={`${BASE}/using-it/`}>using it</a>, or <a href={`${BASE}/scheduling/`}>who gets a card</a>.</p>
+</div>
+
+<script>
+  const root = document.querySelector('[data-hiw]')
+  if (root) {
+    const select = root.querySelector('[data-hiw-select]')
+    const back = root.querySelector('[data-hiw-back]')
+    const next = root.querySelector('[data-hiw-next]')
+    const live = root.querySelector('[data-hiw-live]')
+    const groups = []
+    for (const el of root.querySelectorAll('[data-hiw-step]')) (groups[Number(el.dataset.s)] ??= []).push(el)
+    let s = 0, i = 0
+    const show = (ns, ni) => {
+      groups[s][i].hidden = true
+      s = ns; i = ni
+      const el = groups[s][i]
+      el.hidden = false
+      back.disabled = i === 0
+      next.textContent = i + 1 < groups[s].length ? 'Next step' : 'Start again'
+      live.textContent = `${el.querySelector('[data-hiw-title]').textContent}. ${el.querySelector('[data-hiw-desc]').textContent}`
+    }
+    select.addEventListener('change', () => show(Number(select.value), 0))
+    back.addEventListener('click', () => { if (i > 0) show(s, i - 1) })
+    next.addEventListener('click', () => show(s, (i + 1) % groups[s].length))
+    root.addEventListener('keydown', (e) => {
+      if (e.target === select || e.altKey || e.ctrlKey || e.metaKey) return
+      if (e.key === 'ArrowRight') show(s, (i + 1) % groups[s].length)
+      else if (e.key === 'ArrowLeft' && i > 0) show(s, i - 1)
+    })
+  }
+</script>

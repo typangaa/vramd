@@ -39,3 +39,18 @@ jobs:
         working-directory: web
       - name: web/dist is up to date (else run `npm run build` in web/ and commit it)
         run: git diff --exit-code --stat web/dist
+  site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: site
+      - run: npx playwright install --with-deps chromium
+        working-directory: site
+      - run: npm test
+        working-directory: site

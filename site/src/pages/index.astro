@@ -1,0 +1,53 @@
+---
+import StarlightPage from '@astrojs/starlight/components/StarlightPage.astro'
+import { BASE } from '../../sidebar.js'
+---
+<StarlightPage
+  frontmatter={{
+    title: 'vramd',
+    description: 'A GPU, CPU and RAM scheduler for one Linux machine with NVIDIA cards that makes local LLM servers yield to renders and training.',
+    template: 'splash',
+    editUrl: false,
+    lastUpdated: false,
+    prev: false,
+    next: false,
+    hero: {
+      title: 'vramd',
+      tagline: 'A GPU, CPU and RAM scheduler for one Linux machine with NVIDIA cards. Local LLM servers shrink or step aside for renders and training, hold client requests, and return afterwards.',
+      actions: [
+        { text: 'Install', link: `${BASE}/overview/`, variant: 'primary' },
+        { text: 'How it works', link: `${BASE}/how-it-works/`, variant: 'secondary' },
+      ],
+    },
+  }}
+>
+  <div class="vramd-home not-content">
+    <div class="vramd-split">
+      <section class="vramd-panel" aria-labelledby="what-heading">
+        <h2 id="what-heading">What it does</h2>
+        <ul class="vramd-list">
+          <li>Single binary with SQLite inside, written in Rust and licensed under MIT.</li>
+          <li>Schedules by VRAM, CPU threads and RAM; enforces CPU and RAM limits with cgroup v2.</li>
+          <li>Puts an HTTP gate in front of each LLM server so in-flight requests finish and new ones wait.</li>
+          <li>Supports single-user and multi-user modes with limits, quotas, fair share, arrays and dependencies.</li>
+          <li>Ships a web interface with one-time login links and Prometheus metrics at <code>/metrics</code>.</li>
+        </ul>
+      </section>
+
+      <section class="vramd-panel" aria-labelledby="not-heading">
+        <h2 id="not-heading">What it is not</h2>
+        <ul class="vramd-list">
+          <li>Not a cluster scheduler: it manages one machine with no multi-node jobs, MPI, or partitions. See <a href={`${BASE}/compared-with-slurm/`}>compared with Slurm</a>.</li>
+          <li>Not a hard VRAM limit: VRAM is reserved and watched, so a job that allocates more than declared can starve others. See <a href={`${BASE}/security-model/`}>security model and limits</a>.</li>
+        </ul>
+      </section>
+    </div>
+
+    <div class="vramd-panel vramd-home-links">
+      <span class="vramd-muted">2.0 is a release candidate; the latest release is 1.0.0.</span>
+      <a href={`${BASE}/overview/`}>Documentation</a>
+      <a href={`${BASE}/web-api/`}>Web API</a>
+      <a href="https://github.com/typangaa/vramd">GitHub</a>
+    </div>
+  </div>
+</StarlightPage>

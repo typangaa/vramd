@@ -3,3 +3,11 @@
 *.orig
 
 /web/node_modules
+/site/node_modules
+/site/dist
+/site/.astro
+/site/test-results
+/site/playwright-report
+/site/src/content/docs/settings.md
+/site/src/content/docs/security.md
+/site/src/content/docs/changelog.md
