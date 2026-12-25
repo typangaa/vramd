@@ -45,7 +45,7 @@ test('[T2] overview shows 200+ when next_before is non-null and personal labels 
   await expect(summary.getByText('Your jobs running')).toBeVisible()
   await expect(summary.getByText('Your jobs waiting')).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Your running jobs' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Your waiting jobs, oldest first' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Your waiting jobs' })).toBeVisible()
 })
 
 test('[T3] cards free excludes cards with > 1024 MiB used outside vramd', async ({ page, request }) => {

@@ -1,6 +1,6 @@
 import { defineConfig } from '@playwright/test'
 
-// Another port lets shards run side by side, each with its own mock.
+// Another port, when this one is taken. Vite allows one preview per checkout.
 const PORT = process.env.TEST_PORT ?? '6347'
 
 export default defineConfig({
