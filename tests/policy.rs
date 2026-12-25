@@ -253,18 +253,21 @@ fn preemption_and_random_holders_never_overbook() {
 
 #[test]
 fn shrinking_and_growing_never_overbook() {
-    let (mut shrinks, mut grows) = (0, 0);
+    // By the number of cards of the server.
+    let (mut shrinks, mut grows) = ([0; 3], [0; 3]);
     for seed in 0..4_000 {
         let mut rng = Rng::new(seed);
         let host = host(2);
         let mut elastic = BTreeMap::new();
         let mut running: Vec<Holder> = Vec::new();
-        for card in 0..2u32 {
+        // A server on each card, or one on both.
+        let servers = [vec![vec![0], vec![1]], vec![vec![0, 1]]];
+        for cards in &servers[rng.below(2) as usize] {
             let vram = 12_000 + rng.below(3) * 6_000;
-            let gpus = GpuSelect::Pinned(vec![card]);
-            let mut w = waiter(1_000 + u64::from(card), gpus, vram, None);
+            let gpus = GpuSelect::Pinned(cards.clone());
+            let mut w = waiter(1_000 + u64::from(cards[0]), gpus, vram, None);
             w.class = Class::Service;
-            let mut h = holder(&w, vec![card], None);
+            let mut h = holder(&w, cards.clone(), None);
             h.yields_to_higher = rng.below(4) != 0;
             h.yields_to_lower = rng.below(2) == 0;
             let e = Elastic {
@@ -276,7 +279,7 @@ fn shrinking_and_growing_never_overbook() {
             running.push(h);
         }
         let mut queue: Vec<Waiter> = (0..6).map(|id| random_waiter(&mut rng, id, 2)).collect();
-        for _ in 0..8 {
+        for _ in 0..16 {
             let d = schedule_elastic(&host, &Headroom::default(), &running, &queue, &elastic);
             for (id, gpus) in d.grants {
                 let i = queue.iter().position(|w| w.id == id).unwrap();
@@ -293,10 +296,10 @@ fn shrinking_and_growing_never_overbook() {
                 if r.waiter.is_some() {
                     assert!(r.vram_mib < h.req.vram_mib, "seed {seed}: {r:?}");
                     assert!(h.yields_to_higher || h.yields_to_lower);
-                    shrinks += 1;
+                    shrinks[h.gpus.len()] += 1;
                 } else {
                     assert_eq!(r.vram_mib, e.full_mib);
-                    grows += 1;
+                    grows[h.gpus.len()] += 1;
                 }
                 h.req.vram_mib = r.vram_mib;
             }
@@ -318,7 +321,9 @@ fn shrinking_and_growing_never_overbook() {
             }
         }
     }
-    assert!(shrinks > 100 && grows > 50, "{shrinks} {grows}");
+    for n in 1..=2 {
+        assert!(shrinks[n] > 100 && grows[n] > 20, "{shrinks:?} {grows:?}");
+    }
 }
 
 #[test]

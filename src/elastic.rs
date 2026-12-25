@@ -23,23 +23,27 @@ use crate::sched::RESIZE_MARGIN_MIB;
 const SETTLE_TRIES: u32 = 8;
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// What the server and its card really hold.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the server really holds, and could: per card, on whichever of its
+/// cards that is most.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Measured {
     pub server_mib: u64,
-    pub free_mib: u64,
+    /// Its own memory and what is free beside it.
+    pub room_mib: u64,
 }
 
-/// The processes of `unit` on card `gpu`. `None` when the card cannot be read
+/// The processes of `unit` on `cards`. `None` when one of them cannot be read
 /// or nothing there is the unit's.
-pub fn measure(snap: &Snapshot, unit: &str, gpu: u32) -> Option<Measured> {
-    let card = snap.gpus.iter().find(|g| g.index == gpu)?;
-    let ours = |p: &&GpuProcess| p.uuid == card.uuid && p.cgroup.split('/').any(|c| c == unit);
-    let server_mib: u64 = snap.processes.iter().filter(ours).map(|p| p.used_mib).sum();
-    (server_mib > 0).then_some(Measured {
-        server_mib,
-        free_mib: card.free_mib,
-    })
+pub fn measure(snap: &Snapshot, unit: &str, cards: &[u32]) -> Option<Measured> {
+    let mut most = Measured::default();
+    for index in cards {
+        let card = snap.gpus.iter().find(|g| g.index == *index)?;
+        let ours = |p: &&GpuProcess| p.uuid == card.uuid && p.cgroup.split('/').any(|c| c == unit);
+        let own: u64 = snap.processes.iter().filter(ours).map(|p| p.used_mib).sum();
+        most.server_mib = most.server_mib.max(own);
+        most.room_mib = most.room_mib.max(own.saturating_add(card.free_mib));
+    }
+    (most.server_mib > 0).then_some(most)
 }
 
 /// Grown well past what it was asked to be, as after a restart. A server that
@@ -48,8 +52,8 @@ pub fn over(server_mib: u64, target_mib: u64) -> bool {
     server_mib > target_mib.saturating_add(2 * RESIZE_MARGIN_MIB)
 }
 
-/// Make the server use `target`, or with `None` run a `restore` hook. Returns
-/// its real size, which is an error if above `limit`: a server may say yes
+/// Make the server use `target` on each of its cards, or with `None` run a
+/// `restore` hook. Returns its real size, which is an error if above `limit`: a server may say yes
 /// without getting there.
 pub async fn resize<F, Fut>(
     (backend, key): (&str, Option<&HeaderValue>),
@@ -64,10 +68,11 @@ where
     Fut: Future<Output = Result<Measured>>,
 {
     let work = async {
-        let before = probe().await?;
+        // Counted on the card with the most room: leaving that much free, the
+        // server is above `target` on none.
+        let room = probe().await?.room_mib;
         let asked = target.unwrap_or(0);
-        let free = before.free_mib.saturating_add(before.server_mib);
-        call((backend, key), hook, asked, free.saturating_sub(asked)).await?;
+        call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
         let mut size = probe().await?.server_mib;
         let Some(target) = target else {
             return Ok(size);
@@ -212,7 +217,7 @@ mod tests {
                 let server_mib = size.load(SeqCst);
                 Ok(Measured {
                     server_mib,
-                    free_mib: CARD - server_mib,
+                    room_mib: CARD,
                 })
             },
         )
@@ -239,7 +244,7 @@ mod tests {
             let server_mib = size.load(SeqCst);
             Ok(Measured {
                 server_mib,
-                free_mib: CARD - server_mib,
+                room_mib: CARD,
             })
         });
         assert_eq!(back.await.unwrap(), FULL);
@@ -263,7 +268,7 @@ mod tests {
                     let server_mib = size.load(SeqCst);
                     Ok(Measured {
                         server_mib,
-                        free_mib: CARD - server_mib,
+                        room_mib: CARD,
                     })
                 },
             );
@@ -299,17 +304,24 @@ mod tests {
     }
 
     #[test]
-    fn measures_only_the_unit_on_its_card() {
+    fn measures_the_unit_on_all_its_cards() {
         let snap: Snapshot = serde_json::from_str(
-            r#"{"gpus":[{"index":1,"uuid":"b","total_mib":100,"free_mib":40,"util_pct":0}],
+            r#"{"gpus":[{"index":1,"uuid":"b","total_mib":100,"free_mib":40},
+                        {"index":2,"uuid":"c","total_mib":100,"free_mib":70}],
                 "processes":[{"uuid":"b","pid":1,"used_mib":50,"cgroup":"/x/llm.service"},
-                             {"uuid":"b","pid":2,"used_mib":10,"cgroup":"/x/other.service"}],
+                             {"uuid":"b","pid":2,"used_mib":10,"cgroup":"/x/other.service"},
+                             {"uuid":"c","pid":1,"used_mib":30,"cgroup":"/x/llm.service"}],
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
-        let got = measure(&snap, "llm.service", 1).unwrap();
-        assert_eq!((got.server_mib, got.free_mib), (50, 40));
-        assert_eq!(measure(&snap, "llm.service", 0), None);
-        assert_eq!(measure(&snap, "gone.service", 1), None);
+        let on =
+            |unit, cards: &[u32]| measure(&snap, unit, cards).map(|m| (m.server_mib, m.room_mib));
+        assert_eq!(on("llm.service", &[1]), Some((50, 90)));
+        // The most of each, though on different cards.
+        assert_eq!(on("llm.service", &[1, 2]), Some((50, 100)));
+        assert_eq!(on("llm.service", &[2, 1]), Some((50, 100)));
+        // Card 0 cannot be read: what is there is not known.
+        assert_eq!(on("llm.service", &[1, 0]), None);
+        assert_eq!(on("gone.service", &[1, 2]), None);
     }
 }

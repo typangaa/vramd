@@ -104,6 +104,8 @@ struct Live {
 
 struct Shared {
     dir: PathBuf,
+    /// The server is on the first one or both; the same size on each.
+    llm_cards: usize,
     tag: String,
     unit: String,
     systemd: bool,
@@ -258,7 +260,7 @@ fn monitor(shared: Arc<Shared>) {
         for card in 0..2 {
             let on: Vec<&Live> = jobs.iter().filter(|j| j.cards.contains(&card)).collect();
             let sum: u64 = on.iter().map(|j| j.vram).sum();
-            let server = if card == 0 { llm_size } else { 0 };
+            let server = if card < shared.llm_cards { llm_size } else { 0 };
             let whole = on.iter().any(|j| j.vram == 0);
             check(
                 format!("x{card}"),
@@ -322,11 +324,13 @@ fn monitor(shared: Arc<Shared>) {
         let mut free = [CARD - ext[0], CARD - ext[1]];
         let mut processes = Vec::new();
         if llm {
-            free[0] = free[0].saturating_sub(llm_size);
-            processes.push(format!(
-                r#"{{"uuid":"GPU-0","pid":1,"used_mib":{llm_size},"cgroup":"/x/{}"}}"#,
-                shared.unit
-            ));
+            for (card, free) in free.iter_mut().enumerate().take(shared.llm_cards) {
+                *free = free.saturating_sub(llm_size);
+                processes.push(format!(
+                    r#"{{"uuid":"GPU-{card}","pid":1,"used_mib":{llm_size},"cgroup":"/x/{}"}}"#,
+                    shared.unit
+                ));
+            }
         }
         for j in &jobs {
             let kind = if j.job % 2 == 0 { "service" } else { "scope" };
@@ -727,16 +731,19 @@ impl Episode {
             std::fs::Permissions::from_mode(0o755),
         )
         .unwrap();
+        let llm_cards = 1 + (seed % 2) as usize;
+        let gpus = ["0", "0, 1"][llm_cards - 1];
         let config = format!(
             "[daemon]\ndashboard = ''\ngrace_s = {GRACE}\n\
              [headroom]\nvram = {ROOM_VRAM}\nram = {ROOM_RAM}\ncpus = {ROOM_CPUS}\nidle = 2048\n\
-             [[service]]\nname = 'llm'\ngpus = [0]\nvram = '{LLM_FULL}M'\nlisten = '{listen}'\n\
+             [[service]]\nname = 'llm'\ngpus = [{gpus}]\nvram = '{LLM_FULL}M'\nlisten = '{listen}'\n\
              backend = '{backend_addr}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 8\n\
              drain_timeout_s = 4\nstart_timeout_s = 5\nresponse_timeout_s = 5\n{control}"
         );
         std::fs::write(dir.join("config.toml"), config).unwrap();
         let shared = Arc::new(Shared {
             dir: dir.clone(),
+            llm_cards,
             tag,
             unit,
             systemd,

@@ -1546,7 +1546,7 @@ enum Mood {
     Lies,
 }
 
-/// A fake elastic server on card 0 of the fake machine.
+/// A fake elastic server on card 0 of the fake machine, or on both.
 #[derive(Clone)]
 struct Llm {
     /// Where the fake probe is, once known.
@@ -1554,19 +1554,31 @@ struct Llm {
     resizes: Arc<AtomicUsize>,
     /// Non-zero: refuses to resize, whatever its mood.
     refusing: Arc<AtomicUsize>,
+    /// What it can use of each of its cards: something else has the rest.
+    room: &'static [u64],
 }
 
-fn holding(size: u64) -> String {
-    let process = format!(
-        r#""processes":[{{"uuid":"GPU-0","pid":1,"used_mib":{size},"cgroup":"/x/llm.service"}}],"#
-    );
-    probe([24000 - size, 24000]).replacen('{', &format!("{{{process}"), 1)
+/// The probe while the server has these sizes on its cards.
+fn holding(room: &[u64], sizes: &[u64]) -> String {
+    let (mut free, mut processes) = ([24000, 24000], Vec::new());
+    for (i, size) in sizes.iter().enumerate() {
+        free[i] = room[i] - size;
+        processes.push(format!(
+            r#"{{"uuid":"GPU-{i}","pid":1,"used_mib":{size},"cgroup":"/x/llm.service"}}"#
+        ));
+    }
+    let processes = format!(r#"{{"processes":[{}],"#, processes.join(","));
+    probe(free).replacen('{', &processes, 1)
 }
 
 impl Llm {
     fn report(&self, size: u64) {
+        self.report_each(&vec![size; self.room.len()]);
+    }
+
+    fn report_each(&self, sizes: &[u64]) {
         let dir = self.dir.lock().unwrap().clone();
-        std::fs::write(dir.join("probe.new"), holding(size)).unwrap();
+        std::fs::write(dir.join("probe.new"), holding(self.room, sizes)).unwrap();
         std::fs::rename(dir.join("probe.new"), dir.join("probe.json")).unwrap();
     }
 
@@ -1587,7 +1599,8 @@ impl Llm {
                     let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
                     let body: Value = serde_json::from_str(body).unwrap();
                     let free = body["reserve_mib"].as_u64();
-                    self.report(free.map_or(FULL, |f| (24000 - f).min(FULL)));
+                    let size = |room: &u64| free.map_or(FULL, |f| (room - f).min(FULL));
+                    self.report_each(&self.room.iter().map(size).collect::<Vec<_>>());
                 }
             }
         }
@@ -1602,11 +1615,16 @@ impl Llm {
 }
 
 fn elastic(mood: Mood) -> (Daemon, Llm, String) {
+    elastic_on(&[24000], mood)
+}
+
+fn elastic_on(room: &'static [u64], mood: Mood) -> (Daemon, Llm, String) {
     use std::io::{Read, Write};
     let llm = Llm {
         dir: Arc::default(),
         resizes: Arc::default(),
         refusing: Arc::default(),
+        room,
     };
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (backend, listen) = (listener.local_addr().unwrap().to_string(), free_port());
@@ -1627,8 +1645,9 @@ fn elastic(mood: Mood) -> (Daemon, Llm, String) {
             });
         }
     });
+    let cards: Vec<usize> = (0..room.len()).collect();
     let config = format!(
-        "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '{FULL}M'\nlisten = '{listen}'\n\
+        "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = {cards:?}\nvram = '{FULL}M'\nlisten = '{listen}'\n\
          backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
          control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
          backend_key_file = 'llm.key'\n\
@@ -1640,7 +1659,8 @@ fn elastic(mood: Mood) -> (Daemon, Llm, String) {
     std::fs::write(dir.path().join("llm.key"), "llm-key\n").unwrap();
     let d = Daemon::start_in(dir, &config, &tools);
     *llm.dir.lock().unwrap() = d.dir.path().to_path_buf();
-    std::fs::write(d.path("up.json"), holding(FULL)).unwrap();
+    let full = holding(room, &vec![FULL; room.len()]);
+    std::fs::write(d.path("up.json"), full).unwrap();
     std::fs::write(d.path("down.json"), probe([24000, 24000])).unwrap();
     llm.report(FULL);
     d.until("llm running", |s| s["services"][0]["state"] == "running");
@@ -1657,7 +1677,11 @@ fn control_log(d: &Daemon) -> String {
 
 /// An 8 GiB job that will not wait for the server to be idle.
 fn job_beside(d: &Daemon, seconds: u32) -> u64 {
-    let flags = ["--gpu", "0", "--vram", "8G", "--class", "interactive"];
+    job_on(d, "0", "8G", seconds)
+}
+
+fn job_on(d: &Daemon, card: &str, vram: &str, seconds: u32) -> u64 {
+    let flags = ["--gpu", card, "--vram", vram, "--class", "interactive"];
     d.submit(&flags, &format!("sleep {seconds}"))
 }
 
@@ -1778,6 +1802,66 @@ fn a_server_started_again_after_a_daemon_restart_counts_at_full_size() {
     llm.report(FULL);
     std::fs::remove_file(d.path("sick")).unwrap();
     d.job_state(id, "done");
+}
+
+#[test]
+fn a_shrunk_server_that_restarted_unseen_counts_at_full_size_while_it_loads() {
+    let (mut d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 1);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    pause(1500);
+    // systemd restarted it: its unit is up, and little is on the card so far.
+    std::fs::write(d.path("sick"), "").unwrap();
+    llm.report(1000);
+    d.child = spawn(d.dir.path());
+    let starting = |s: &Value| s["services"][0]["state"] == "starting";
+    d.until("starting", starting);
+    let id = job_beside(&d, 1);
+    pause(1500);
+    let s = d.status().unwrap();
+    assert!(starting(&s) && size(&s) == FULL, "{s}");
+    assert_eq!(job(&s, id)["state"], "queued", "{s}");
+    llm.report(FULL);
+    std::fs::remove_file(d.path("sick")).unwrap();
+    d.job_state(id, "done");
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn an_elastic_server_on_two_cards_makes_room_on_either() {
+    // Something else has 2000 MiB of card 0, so the server gets there less than
+    // it asks for, never more on card 1.
+    let (d, llm, _listen) = elastic_on(&[22000, 24000], Mood::Works);
+    let long = job_on(&d, "1", "8G", 9);
+    let s = d.job_state(long, "running");
+    let small = size(&s);
+    assert!(small <= 24000 - 8192 - 512, "{s}");
+    // There is room on card 0 as well now.
+    let short = job_on(&d, "0", "4G", 1);
+    d.job_state(short, "running");
+    d.job_state(short, "done");
+    assert_eq!(llm.resizes.load(SeqCst), 1);
+    // Back at full size, on the card with the job only: shrunk again.
+    llm.report_each(&[small, FULL]);
+    d.until("shrunk again", |s| {
+        llm.resizes.load(SeqCst) == 2 && size(s) == small
+    });
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, long)["state"], "running", "{s}");
+    d.job_state(long, "done");
+    // It gets both cards back.
+    let start = Instant::now();
+    while size(&d.status().unwrap()) != FULL {
+        assert!(start.elapsed() < Duration::from_secs(60), "not restored");
+        pause(500);
+    }
+    let real = std::fs::read_to_string(d.path("probe.json")).unwrap();
+    assert_eq!(real.matches(&format!("\"used_mib\":{FULL},")).count(), 2);
+    assert_eq!(control_log(&d), "");
 }
 
 #[test]

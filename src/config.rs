@@ -50,7 +50,8 @@ fn some_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
 }
 
 /// How to tell a running server to change its VRAM. `{target_mib}` is what it
-/// should use; `{free_mib}` what it must leave free on its card (Strata).
+/// should use on each of its cards; `{free_mib}` what it must leave free on
+/// each (Strata), see `elastic::resize`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Hook {
@@ -430,7 +431,7 @@ pub struct Service {
     /// Longest to wait for the server's response headers before a 504.
     #[serde(default = "secs::<600>")]
     pub response_timeout_s: u64,
-    /// Smallest VRAM it can be shrunk to while it keeps running. With
+    /// Smallest VRAM, per card, it can be shrunk to while it keeps running. With
     /// `resize` and `restore`, makes the server elastic.
     #[serde(default, deserialize_with = "some_size")]
     pub min_vram: Option<u64>,
@@ -468,8 +469,8 @@ impl Service {
                 if let Control::Command { .. } = self.control {
                     bail!("min_vram needs systemd control: the size of a command-controlled server cannot be measured");
                 }
-                if min == 0 || min >= self.vram || self.gpus.len() != 1 {
-                    bail!("elastic needs one card and min_vram between 0 and vram");
+                if min == 0 || min >= self.vram {
+                    bail!("min_vram must be between 0 and vram");
                 }
                 resize.check(true).context("resize")?;
                 restore.check(false).context("restore")
@@ -718,6 +719,7 @@ mod tests {
         let restore = "restore={command=['reset']}\n";
         let ok = format!("{base}min_vram='7G'\n{resize}{restore}");
         assert_eq!(Config::parse(&ok).unwrap().services[0].min_vram, Some(7168));
+        assert!(Config::parse(&ok.replace("gpus=[0]", "gpus=[0,1]")).is_ok());
         assert!(Config::parse(base).unwrap().services[0].resize.is_none());
         for bad in [
             format!("{base}min_vram='7G'\n{resize}"),
@@ -729,7 +731,6 @@ mod tests {
             format!("{base}min_vram='7G'\n{resize}restore={{command=['{{free_mib}}']}}\n"),
             ok.replace("/v1/vram", "v1/vram"),
             ok.replace("{free_mib}}", "{free_mib}"),
-            ok.replace("gpus=[0]", "gpus=[0,1]"),
             ok.replace("systemd='x.service'", "command={start=['a'],stop=['b']}"),
         ] {
             assert!(Config::parse(&bad).is_err(), "{bad}");
