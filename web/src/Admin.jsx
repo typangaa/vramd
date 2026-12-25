@@ -66,7 +66,7 @@ function GpuControl({ gpu, services, refresh }) {
         <Badge state={gpu.drained ? 'drained' : 'accepts-jobs'} label={gpu.drained ? 'drained' : 'accepts jobs'} />
       </div>
       <p className="muted gpu-name">
-        {gpu.name} · {holderCount ? `${holderCount} active holder${holderCount === 1 ? '' : 's'}` : 'idle'}
+        {gpu.name} · {holderCount ? `${holderCount} active holder${holderCount === 1 ? '' : 's'}` : 'no active holders'}
       </p>
       <Alert>{action.error}</Alert>
 
