@@ -45,7 +45,7 @@ trap 'exit 130' INT TERM
 # Two packages for deb/*.sh: the current version and a newer one to upgrade to.
 mkdir "$run/deb"
 VRAMD_DEB_OUT=$run/deb "$repo/scripts/build-deb.sh" "$bin" >/dev/null
-version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
+version=$(dpkg-deb -f "$run"/deb/vramd_*.deb Version)
 VRAMD_DEB_VERSION=$version+vmtest2 VRAMD_DEB_OUT=$run/deb "$repo/scripts/build-deb.sh" "$bin" >/dev/null
 
 free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }

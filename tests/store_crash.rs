@@ -32,6 +32,7 @@ fn new_job(name: &str, tasks: u32) -> NewJob {
                 cpus: 1,
                 exclusive: false,
             },
+            use_defaults: false,
             preemptible: false,
             requeue: false,
             time_s: None,

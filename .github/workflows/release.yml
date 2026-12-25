@@ -9,9 +9,13 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: The tag must match Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version" >&2; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -24,8 +28,11 @@ jobs:
           cp -r examples packaging "$name/"
           tar czf "$name.tar.gz" "$name"
           deb=$(scripts/build-deb.sh target/x86_64-unknown-linux-musl/release/vramd)
-          cp "$deb" .
-          sha256sum "$name.tar.gz" "${deb##*/}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" "$name.tar.gz" "${deb##*/}" SHA256SUMS --generate-notes
+          # GitHub renames assets with a "~", which SHA256SUMS would not follow.
+          asset=$(basename "$deb" | tr '~' '-')
+          cp "$deb" "$asset"
+          sha256sum "$name.tar.gz" "$asset" > SHA256SUMS
+          case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" "$name.tar.gz" "$asset" SHA256SUMS --generate-notes $pre
         env:
           GH_TOKEN: ${{ github.token }}

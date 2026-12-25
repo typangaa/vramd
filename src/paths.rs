@@ -1,6 +1,6 @@
 //! Where the config, state and socket live. Each can be overridden.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name)
@@ -12,8 +12,29 @@ fn home() -> PathBuf {
     env_path("HOME").unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// The configuration of the system daemon.
+pub const SYSTEM_CONFIG: &str = "/etc/vramd/config.toml";
+
+pub fn named_config() -> Option<PathBuf> {
+    env_path("VRAMD_CONFIG")
+}
+
+/// Whether a system daemon or its helper runs here.
+pub fn system_mode() -> bool {
+    ["/run/vramd-helper", "/run/vramd/vramd.sock"]
+        .iter()
+        .any(|p| Path::new(p).exists())
+}
+
+pub fn config_for(system: bool) -> PathBuf {
+    match system {
+        true => SYSTEM_CONFIG.into(),
+        false => config(),
+    }
+}
+
 pub fn config() -> PathBuf {
-    env_path("VRAMD_CONFIG").unwrap_or_else(|| {
+    named_config().unwrap_or_else(|| {
         env_path("XDG_CONFIG_HOME")
             .unwrap_or_else(|| home().join(".config"))
             .join("vramd/config.toml")

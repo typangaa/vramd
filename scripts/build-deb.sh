@@ -12,7 +12,8 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 bin=${1:-$root/target/release/vramd}
 [ -x "$bin" ] || { echo "build-deb: no binary at $bin (cargo build --release --locked)" >&2; exit 1; }
 
-version=${VRAMD_DEB_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)}
+# A pre-release like 2.0.0-rc.3 is 2.0.0~rc3 to dpkg, which sorts before 2.0.0.
+version=${VRAMD_DEB_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1 | sed 's/-/~/g; s/~\([a-z]*\)\./~\1/')}
 description=$(sed -n 's/^description = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 homepage=$(sed -n 's/^repository = "\(.*\)"$/\1/p' "$root/Cargo.toml" | head -n 1)
 maintainer=${VRAMD_DEB_MAINTAINER:-vramd maintainers <$homepage/issues>}

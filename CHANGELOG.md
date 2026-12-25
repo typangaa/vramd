@@ -42,6 +42,9 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   `history` and `failed` in `status`.
 - `run` and `hold` outlive a daemon restart; clients reconnect.
 - A start command of a `command` service runs in its own systemd scope.
+- `--ram` and `--cpus` left out of `run` or `submit` come from the `[defaults]`
+  of the daemon's configuration; the client no longer reads one for them.
+- Piping any command into `head` ends quietly.
 
 ### Fixed
 

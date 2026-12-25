@@ -25,6 +25,9 @@ pub struct Ask {
     #[serde(default)]
     pub priority: i32,
     pub request: Request,
+    /// A `ram_mib` or `cpus` of 0 was left out: the daemon's `[defaults]` fill it.
+    #[serde(default)]
+    pub use_defaults: bool,
     /// May be told to leave for a more important class.
     #[serde(default)]
     pub preemptible: bool,

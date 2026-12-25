@@ -393,6 +393,65 @@ fn absurd_and_empty_requests_are_refused_by_the_daemon() {
 }
 
 #[test]
+fn what_is_left_out_comes_from_the_daemons_defaults() {
+    let d = Daemon::start("[defaults]\nram = '300M'\ncpus = 3\n[daemon]\ndashboard = ''\n");
+    probed(&d);
+    // Not the client's to read, so it may be anything.
+    std::fs::write(d.path("client.toml"), "gone_in_2 = true\n").unwrap();
+    let client = |args: &[&str]| {
+        let mut c = d.command();
+        c.env("VRAMD_CONFIG", d.path("client.toml")).args(args);
+        assert!(c.output().unwrap().status.success(), "{args:?}");
+    };
+    let asked = |id| {
+        let s = d.job_state(id, "running");
+        (job(&s, id)["ram_mib"].clone(), job(&s, id)["cpus"].clone())
+    };
+    client(&["submit", "--no-gpu", "--", "sleep", "30"]);
+    assert_eq!(asked(1), (300.into(), 3.into()));
+    client(&["submit", "--no-gpu", "--cpus", "2", "--", "sleep", "30"]);
+    assert_eq!(asked(2), (300.into(), 2.into()));
+    let mut run = d.command();
+    run.env("VRAMD_CONFIG", d.path("client.toml"))
+        .args(["run", "--no-gpu", "--", "sleep", "3"]);
+    let mut run = run.spawn().unwrap();
+    assert_eq!(asked(3), (300.into(), 3.into()));
+    assert!(run.wait().unwrap().success());
+    // A bare hold reserves neither, as before.
+    client(&["hold", "--gpu", "0", "--", "true"]);
+    assert_eq!(job(&d.job_state(4, "done"), 4)["ram_mib"], 0);
+    for id in ["1", "2"] {
+        d.output(&["cancel", id]);
+    }
+}
+
+#[test]
+fn check_config_checks_the_mode_too() {
+    let d = Daemon::start(PLAIN);
+    let service = "[[service]]\nname='llm'\ngpus=[0]\nvram='1G'\nlisten='127.0.0.1:1'\n\
+                   backend='127.0.0.1:2'\ncontrol={command={start=['a'],stop=['b']}}\n";
+    let check = |text: &str, flags: &[&str]| {
+        std::fs::write(d.path("checked.toml"), text).unwrap();
+        let mut c = d.command();
+        c.args(["check-config", "--config", "checked.toml"]);
+        c.args(flags).output().unwrap().status.code()
+    };
+    assert_eq!(check(service, &[]), Some(0));
+    assert_eq!(check(service, &["--system"]), Some(2));
+    assert_eq!(
+        check("[daemon]\nadmin_group='no-such-group-here'", &[]),
+        Some(2)
+    );
+    // With no file named, --system means the system's.
+    let mut c = d.command();
+    c.env_remove("VRAMD_CONFIG")
+        .args(["check-config", "--system"]);
+    let out = c.output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    assert!(String::from_utf8_lossy(&said).contains("/etc/vramd/config.toml"));
+}
+
+#[test]
 fn zero_and_absurd_flags_are_refused() {
     let d = Daemon::start(PLAIN);
     probed(&d);
@@ -2619,9 +2678,11 @@ fn a_log_that_cannot_be_written_stops_nothing() {
         .unwrap();
     // Every write to the log now fails.
     drop(d.child.stderr.take());
-    let s = d.until("given up", |s| s["services"][0]["state"] == "stopped");
-    let detail = s["services"][0]["detail"].to_string();
-    assert!(detail.contains("stop failed (try 3/3)"), "{detail}");
+    // It is also "stopped" before the first start.
+    d.until("given up", |s| {
+        let s = &s["services"][0];
+        s["state"] == "stopped" && s["detail"].to_string().contains("stop failed (try 3/3)")
+    });
 }
 
 #[test]
@@ -2638,6 +2699,61 @@ fn status_into_a_closed_pipe_does_not_panic() {
     let out = status.wait_with_output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("panicked"), "{err}");
+}
+
+#[test]
+fn output_into_a_closed_pipe_ends_quietly() {
+    let d = Daemon::start(PLAIN);
+    let id = d.submit(&["--no-gpu"], "seq 100000; sleep 1.1");
+    d.job_state(id, "done");
+    assert_eq!(d.output(&["key", "new"]).0, 0);
+    let id = id.to_string();
+    for args in [&["logs", &id][..], &["usage"], &["key", "list"], &["drain"]] {
+        assert!(!d.output(args).1.is_empty(), "{args:?} prints nothing");
+        let mut c = d.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        drop(child.stdout.take());
+        let out = child.wait_with_output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.is_empty(), "{args:?}: {err}");
+    }
+}
+
+/// The API does this to a user with too many connections open: it accepts, then
+/// hangs up, at times between a client's connect and its write.
+#[test]
+fn a_connection_dropped_at_once_kills_no_client() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let api = std::os::unix::net::UnixListener::bind(dir.path().join("sock")).unwrap();
+    let client = |args: &[&str]| {
+        let mut c = command(dir.path());
+        c.args(args).stderr(Stdio::null()).spawn().unwrap()
+    };
+    let mut run = client(&["run", "--no-gpu", "--", "sh", "-c", "sleep 3; exit 7"]);
+    let (mut lease, _) = api.accept().unwrap();
+    let _ = lease.read(&mut [0; 4096]).unwrap();
+    let events = "{\"event\":\"queued\",\"id\":1}\n{\"event\":\"granted\",\"unit\":\"u\",\
+                  \"gpus\":[],\"env\":[],\"limits\":{\"cpus\":1,\"ram_mib\":1,\"cpu_list\":[]}}\n";
+    write!(
+        lease,
+        "HTTP/1.1 200 OK\r\ncontent-length: 9999\r\n\r\n{events}"
+    )
+    .unwrap();
+    pause(300);
+    drop(lease);
+    std::thread::spawn(move || {
+        for c in api.incoming().flatten() {
+            // Reading first, or the client sees the end before it writes.
+            let _ = c.shutdown(std::net::Shutdown::Read);
+            pause(50);
+        }
+    });
+    for _ in 0..5 {
+        assert_eq!(client(&["usage"]).wait().unwrap().code(), Some(2));
+    }
+    assert_eq!(run.wait().unwrap().code(), Some(7));
 }
 
 #[test]
