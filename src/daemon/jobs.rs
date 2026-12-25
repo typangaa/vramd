@@ -218,26 +218,26 @@ impl Inner {
         if self.fault.is_some() {
             self.store.probe()?;
         }
-        for (&id, job) in &mut self.jobs {
-            let new = (job.rec.state, job.rec.cancelled);
-            if new == job.saved {
-                continue;
-            }
-            if new.0 == job.saved.0 {
-                self.store.cancel(id)?;
-            } else {
-                let change = Change {
-                    state: new.0,
+        let changed = |j: &Job| (j.rec.state, j.rec.cancelled) != j.saved;
+        let changes: Vec<_> = (self.jobs.iter().filter(|(_, j)| changed(j)))
+            .map(|(&id, job)| {
+                let change = (job.rec.state != job.saved.0).then(|| Change {
+                    state: job.rec.state,
                     detail: job.rec.detail.clone(),
                     at: now(),
                     mono: mono(),
                     exit: job.exit,
-                    cancelled: new.1,
+                    cancelled: job.rec.cancelled,
                     ..Change::default()
-                };
-                self.store.transition(id, &change)?;
-            }
-            job.saved = new;
+                });
+                (id, change)
+            })
+            .collect();
+        if !changes.is_empty() {
+            self.store.apply(&changes)?;
+        }
+        for job in self.jobs.values_mut().filter(|j| changed(j)) {
+            job.saved = (job.rec.state, job.rec.cancelled);
             job.report();
         }
         Ok(())
@@ -378,6 +378,10 @@ impl Daemon {
             u32::try_from(queued + tasks - 1).unwrap_or(u32::MAX),
         )
         .map_err(anyhow::Error::msg)?;
+        let max = policy::grace_ceiling(&limits, self.config.daemon.grace_s);
+        if ask.grace_s.is_some_and(|g| !(1..=max).contains(&g)) {
+            bail!("--grace must be between 1 s and your maximum of {max} s");
+        }
         let new = NewJob {
             uid: who.uid,
             gid: who.gid,
@@ -498,7 +502,9 @@ impl Daemon {
             }
             State::Stopping => {
                 let _ = events.send(Event::Revoke {
-                    grace_s: self.config.daemon.grace_s,
+                    // What is left of it: the client counts from now.
+                    grace_s: (self.grace_s(&job.rec))
+                        .saturating_sub(job.stop_since.map_or(0, |t| t.elapsed().as_secs())),
                 });
             }
             _ => {}
@@ -545,6 +551,30 @@ impl Daemon {
         if job.rec.state.ended() {
             bail!("job {id} has already ended");
         }
+        self.cancel_job(job);
+        self.cancelled(inner, format_args!("job {id}"))
+    }
+
+    /// Cancel every unfinished task of the array that `id` leads or is in, under
+    /// one lock, so that none starts in between.
+    pub fn cancel_array(&self, who: &Caller, id: u64) -> Result<()> {
+        let mut inner = self.lock();
+        let array = inner.record(who, id)?.array;
+        let array = array.with_context(|| format!("job {id} is not part of an array"))?;
+        let mut found = false;
+        for job in inner.jobs.values_mut() {
+            if job.rec.array.is_some_and(|a| a.id == array.id) && !job.rec.state.ended() {
+                found = true;
+                self.cancel_job(job);
+            }
+        }
+        if !found {
+            bail!("every task of array {} has already ended", array.id);
+        }
+        self.cancelled(inner, format_args!("array {}", array.id))
+    }
+
+    fn cancel_job(&self, job: &mut Job) {
         job.rec.cancelled = true;
         match job.rec.state {
             State::Queued => {
@@ -556,11 +586,19 @@ impl Daemon {
             State::Running => self.revoke(job, "cancelled"),
             _ => {}
         }
+    }
+
+    /// Record a cancellation and wake the scheduler.
+    fn cancelled(
+        &self,
+        mut inner: std::sync::MutexGuard<'_, Inner>,
+        what: std::fmt::Arguments<'_>,
+    ) -> Result<()> {
         let recorded = inner.sync();
         drop(inner);
         self.kick.notify_one();
         if !recorded {
-            bail!("job {id} is being cancelled, but that cannot be recorded yet (see status)");
+            bail!("{what} is being cancelled, but that cannot be recorded yet (see status)");
         }
         Ok(())
     }

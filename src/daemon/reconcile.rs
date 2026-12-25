@@ -104,11 +104,16 @@ impl Daemon {
         });
     }
 
+    /// Between SIGTERM and SIGKILL for this job.
+    pub(super) fn grace_s(&self, rec: &store::Job) -> u64 {
+        rec.ask.grace_s.unwrap_or(self.config.daemon.grace_s)
+    }
+
     /// Tell a running job to leave, however it is run.
     pub(super) fn revoke(&self, job: &mut Job, why: &str) {
         job.stop(why);
         job.send(Event::Revoke {
-            grace_s: self.config.daemon.grace_s,
+            grace_s: self.grace_s(&job.rec),
         });
         if job.rec.ask.kind == Kind::Submit {
             self.stop_unit(job, false);
@@ -125,8 +130,8 @@ impl Daemon {
 
     /// Notice ended jobs and kill those that outstayed their grace.
     pub(super) fn reap(&self, inner: &mut Inner, usage: &HashMap<String, Usage>, rebooting: bool) {
-        let grace = Duration::from_secs(self.config.daemon.grace_s);
         for job in inner.jobs.values_mut() {
+            let grace = Duration::from_secs(self.grace_s(&job.rec));
             let attached = job.rec.ask.kind != Kind::Submit;
             // Not listening: it has gone, or has yet to find us after a restart.
             let away = attached

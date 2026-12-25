@@ -33,6 +33,7 @@ cpus = 4
 #max_time = "1d"
 #default_time = "4h"
 #max_hold = "8h"               # ceiling for `hold` and interactive jobs
+#max_grace = "10m"             # longest --grace; at most 1h; grace_s is always allowed
 #gpu_hours = 100.0             # card-hours per window; 0: no limit
 #window_days = 14              # must be below history_days
 #interactive = true

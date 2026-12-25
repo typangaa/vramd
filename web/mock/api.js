@@ -83,7 +83,10 @@ export function createMock() {
       if (!job || !mine(job)) return fail(404, 'no such job')
       if (path[2] === 'cancel') {
         if (ENDED.includes(job.state)) return fail(409, `job ${job.id} has already ended`)
-        Object.assign(job, { state: 'cancelled', ended_at: now(), detail: `cancelled by ${me.user}` })
+        const array = url.searchParams.get('array') === 'true' && job.array_id
+        for (const j of array ? jobs.filter((t) => t.array_id === array && !ENDED.includes(t.state)) : [job]) {
+          Object.assign(j, { state: 'cancelled', ended_at: now(), detail: `cancelled by ${me.user}` })
+        }
         return send(200, {})
       }
       if (path[2] === 'log') return send(200, log(job, url.searchParams.get('offset')))
@@ -122,11 +125,11 @@ function makeJobs() {
   })
   const running = { state: 'running', detail: '', ended_at: null, started_at: t - 900 }
   const list = [
+    job(142, { user: 'alice', name: 'sweep-lr', array_id: '141', ...queued('waiting for GPU memory') }),
+    job(141, { user: 'alice', name: 'sweep-lr', array_id: '141', ...running, gpus: [0], vram_mib: 2048 }),
     job(140, { user: 'alice', name: '<img src=x onerror=alert(1)><b>bold</b>', ...queued('waiting for GPU memory', { estimated_start_at: t + 1800 }) }),
     job(139, { user: 'bob', ...queued('quota: max_gpus') }),
     job(138, { user: 'alice', name: 'eval-after-train', ...queued('dependency', { time_limit_s: null }) }),
-    job('137_1', { user: 'alice', name: 'sweep-lr', ...queued('waiting for GPU memory') }),
-    job('137_0', { user: 'alice', name: 'sweep-lr', ...running, gpus: [0], vram_mib: 2048 }),
     job(136, { user: 'bob', name: 'notebook', kind: 'hold', class: 'interactive', ...running, vram_mib: 1024, cmd: [] }),
     job(135, { user: 'alice', name: 'render-a', ...running, vram_mib: 18432, ram_mib: 8192 }),
     job(134, { user: 'carol', name: 'stopping-job', ...running, state: 'stopping', detail: 'time limit', gpus: [1], vram_mib: 512 }),

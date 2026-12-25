@@ -160,8 +160,22 @@ fn done(result: Result<()>) -> Response {
     }
 }
 
-async fn cancel(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response {
-    done(d.cancel(&who, id))
+#[derive(serde::Deserialize)]
+struct Cancel {
+    #[serde(default)]
+    array: bool,
+}
+
+async fn cancel(
+    State(d): App,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Query(q): Query<Cancel>,
+) -> Response {
+    done(match q.array {
+        true => d.cancel_array(&who, id),
+        false => d.cancel(&who, id),
+    })
 }
 
 #[derive(serde::Deserialize)]

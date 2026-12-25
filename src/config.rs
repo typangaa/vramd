@@ -9,7 +9,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 
 use crate::model::{GpuSelect, Request, MAX_CPUS, MAX_MIB};
-use crate::policy::{Limits, Quota};
+use crate::policy::{self, Limits, Quota};
 use crate::sched::Headroom;
 
 /// Parse `512M`, `8G`, `1.5G` or a bare MiB number into MiB.
@@ -187,6 +187,7 @@ pub struct LimitSet {
     max_time: Option<Secs>,
     default_time: Option<Secs>,
     max_hold: Option<Secs>,
+    max_grace: Option<Secs>,
     gpu_hours: Option<f64>,
     window_days: Option<u32>,
     interactive: Option<bool>,
@@ -209,6 +210,9 @@ impl LimitSet {
         ];
         if let Some((key, _)) = zero.iter().find(|(_, zero)| *zero) {
             bail!("{at}: {key} must be above 0");
+        }
+        if self.max_grace.is_some_and(|t| t.0 > policy::MAX_GRACE_S) {
+            bail!("{at}: max_grace must be at most 1h");
         }
         if self.gpu_hours.is_some_and(|h| !h.is_finite() || h < 0.0) {
             bail!("{at}: gpu_hours must be 0 or more");
@@ -261,6 +265,7 @@ impl LimitSet {
             max_time_s: key!(max_time).map(|t| t.0),
             default_time_s: key!(default_time).map(|t| t.0),
             max_hold_s: key!(max_hold).map(|t| t.0),
+            max_grace_s: key!(max_grace).map(|t| t.0),
             gpu_hours: key!(gpu_hours).unwrap_or(unset.gpu_hours),
             window_days: key!(window_days).unwrap_or(unset.window_days),
             interactive: key!(interactive).unwrap_or(unset.interactive),

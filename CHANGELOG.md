@@ -20,6 +20,9 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - `vramd wait ID`: block until a job, or its `--array`, ends; exits as it did.
 - A job using clearly more VRAM than it declared says so in `status` and the web
   interface (a warning only).
+- `run --grace` and `submit --grace`: how long one job has between SIGTERM and
+  SIGKILL, up to `[limits] max_grace` (10 minutes by default, at most 1 hour).
+- `vramd cancel --array` cancels a whole job array, also from the web interface.
 - Elastic LLM servers (`min_vram`, `resize`, `restore`): shrunk for a job instead
   of stopped.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,

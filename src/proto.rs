@@ -37,6 +37,9 @@ pub struct Ask {
     /// Seconds it may run; the user's default when left out.
     #[serde(default)]
     pub time_s: Option<u64>,
+    /// Seconds between SIGTERM and SIGKILL; `[daemon] grace_s` when left out.
+    #[serde(default)]
+    pub grace_s: Option<u64>,
     /// Jobs to wait for (submit only).
     #[serde(default)]
     pub after: Vec<(After, u64)>,

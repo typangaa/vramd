@@ -82,7 +82,12 @@ enum Cmd {
         json: bool,
     },
     /// Stop a job.
-    Cancel { id: u64 },
+    Cancel {
+        id: u64,
+        /// Cancel every unfinished task of the array that ID leads or is in.
+        #[arg(long)]
+        array: bool,
+    },
     /// Block until a job has ended; exits with its code (1 if it has none).
     Wait {
         id: u64,
@@ -218,6 +223,10 @@ struct JobArgs {
     /// Longest it may run, e.g. 2h; stopped with its grace after that.
     #[arg(long, value_parser = parse_duration)]
     time: Option<u64>,
+    /// Time to leave between SIGTERM and SIGKILL, e.g. 5m; at most your
+    /// `max_grace` (default 10m), never above 1h.
+    #[arg(long, value_parser = parse_duration)]
+    grace: Option<u64>,
     #[arg(long)]
     name: Option<String>,
     /// May be stopped when a more important request needs the room.
@@ -253,6 +262,7 @@ impl JobArgs {
             preemptible: self.preemptible || requeue,
             requeue,
             time_s: self.time,
+            grace_s: self.grace,
             after: Vec::new(),
             array: None,
             cmd,
@@ -375,6 +385,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 preemptible: false,
                 requeue: false,
                 time_s: time,
+                grace_s: None,
                 after: Vec::new(),
                 array: None,
                 cmd,
@@ -391,8 +402,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                 print_status(&s);
             }
         }
-        Cmd::Cancel { id } => {
-            client::call(&socket, "DELETE", &format!("/v1/jobs/{id}"), Vec::new()).await?;
+        Cmd::Cancel { id, array } => {
+            let path = format!("/v1/jobs/{id}?array={array}");
+            client::call(&socket, "DELETE", &path, Vec::new()).await?;
         }
         Cmd::Wait { id, timeout, array } => {
             return client::wait(&socket, id, array, timeout).await;

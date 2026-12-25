@@ -125,6 +125,7 @@ vramd why 12                                        # why it waits, or how it en
 vramd logs 12 -f                                    # submitted jobs only
 vramd wait 12 --timeout 2h                          # silent until it ends; --array
 vramd cancel 12
+vramd cancel --array 20      # every unfinished task of the array
 vramd history --state failed                        # --before ID: next page
 vramd usage --days 30                               # GPU-hours and CPU-hours
 ```
@@ -137,6 +138,7 @@ vramd usage --days 30                               # GPU-hours and CPU-hours
 | `--class batch\|interactive` | priority class | `batch` |
 | `--priority N` | order within a class; above 0 needs an admin; below 0 goes after the others | 0 |
 | `--time 2h` | time limit (`45s`, `90m`, `2h`, `3d`, `1-12`); then stopped, state `timeout` | from limits, else none |
+| `--grace 5m` | `run`, `submit`: time between SIGTERM and SIGKILL | `grace_s` (30s) |
 | `--name NAME` | shown in `status` | command name |
 | `--preemptible` | may be stopped for a more important request | off |
 | `--requeue` | `submit`: queue again after preemption or a reboot | off |
@@ -164,6 +166,11 @@ its command, or until Ctrl-C.
 
 A job that is told to leave (cancel, time limit, preemption) gets SIGTERM, and
 SIGKILL after `grace_s` (30).
+`--grace 5m` (`run`, `submit`) gives one job longer, or shorter, for example to
+save a checkpoint. It may be at most `max_grace` (10 minutes unless configured;
+`grace_s` is always allowed) and never above 1 hour. The card stays taken for
+that long, also when someone more important is waiting for it, and in multi-user
+mode a machine that is shutting down waits as long for such a job.
 
 ### Dependencies and arrays
 
@@ -175,7 +182,8 @@ vramd submit --after ok:$a --no-gpu -- ./merge.sh
 `ok:ID` waits for success, `any:ID` for the end; at most 8, your own jobs only.
 `ok` on an array's id means every task. A job that can then never start fails
 with `never runs`. Each array task is a job with its own id, the first being the
-one printed; `cancel` ends one task at a time.
+one printed; `cancel` ends one task, and `cancel --array` with any of those ids
+ends all unfinished ones at once.
 
 ### Who gets a card
 
@@ -230,6 +238,7 @@ share = 2
 | `max_queued` | waiting jobs; more are refused |
 | `max_time`, `default_time` | longest time limit, and the one used without `--time` |
 | `max_hold` | the same ceiling for `hold` and interactive jobs |
+| `max_grace` | longest `--grace` (default `10m`, at most `1h`) |
 | `gpu_hours`, `window_days` | whole cards times hours in the window; used up means new GPU jobs wait |
 | `interactive` | `false` forbids the interactive class |
 | `share` | weight in fair share (default 1) |
@@ -431,8 +440,7 @@ nothing.
 
 ## Not implemented yet
 
-- `cancel` on an array ends one task, not the whole array, and tasks have plain
-  numeric ids.
+- Array tasks have plain numeric ids.
 - Draining never stops running jobs (there is no `drain --now`).
 - No config reload: restart the daemon.
 
