@@ -58,6 +58,8 @@ vramd why 12                                        # why it waits, or how it en
 vramd logs 12 -f                                    # submitted jobs only
 vramd wait 12 --timeout 2h                          # block until it ends; --array
 vramd cancel 12                                     # --array cancels all tasks
+vramd park 12                                       # keep it from starting; unpark
+vramd edit 12 --vram 12G --time 3h                  # change a job that waits
 vramd history --state failed                        # --before ID: next page
 vramd usage --days 30                               # GPU-hours and CPU-hours
 ```

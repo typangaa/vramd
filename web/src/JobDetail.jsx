@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, usePoll } from './api.js'
 import { ENDED, canCancel, cleanLog, duration, formatCmd, size, time, vram } from './format.js'
+import { EditButton, ParkButton } from './EditJob.jsx'
 import { Badge, Button, Card } from './shadcn.jsx'
 import { Alert, CancelButton, CopyButton, Loaded, Meter, RelativeTime, useAction, useSecond } from './ui.jsx'
 
@@ -29,11 +30,18 @@ export default function JobDetail({ id, hideBanner = false }) {
           <>
             <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h1 className="mb-1 flex flex-wrap items-center gap-2.5">Job <span>{id}</span> <Badge state={job.state} /></h1>
+                <h1 className="mb-1 flex flex-wrap items-center gap-2.5">Job <span>{id}</span> <Badge state={job.parked ? 'parked' : job.state} /></h1>
                 <p className="wrap lead">{job.name}</p>
               </div>
               {canCancel(job) && (
                 <div className="flex flex-wrap gap-2">
+                  {job.state === 'queued' && (
+                    <>
+                      <EditButton job={job} after={poll.refresh} />
+                      <ParkButton job={job} action={action} />
+                      {job.array_id && <ParkButton job={job} action={action} array />}
+                    </>
+                  )}
                   <CancelButton job={job} action={action} />
                   {job.array_id && <CancelButton job={job} action={action} array />}
                 </div>
@@ -135,6 +143,7 @@ function Facts({ job }) {
     ['VRAM', vram(job)],
     ['RAM', size(job.ram_mib)],
     ['CPUs', job.cpus],
+    ['Priority', job.priority],
     ...(job.peak ? [
       ['Peak VRAM', size(job.peak.peak_vram_mib)],
       ['Peak RAM', size(job.peak.peak_ram_mib)],

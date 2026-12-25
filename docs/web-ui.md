@@ -42,9 +42,9 @@ for `web/`. For the implemented HTTP API contract, see
 1. **Overview**: lanes on one time axis (6 or 24 hours back, 4 ahead): each GPU with a block for each run (use,
    temperature, power, drained state and reason) and what is planned, RAM and CPU by program; the picked run; the
    oldest waiting jobs; LLM servers. A block narrower than 24 px is for the mouse only: the history log has it too.
-2. **Jobs**: list with state filter and paging in the URL, and a text filter over the loaded page; cancel (with
+2. **Jobs**: list with state filter and paging in the URL, and a text filter over the loaded page; park and unpark; cancel (with
    confirm; one job or, from its detail, its whole array); detail with timeline, resources and the reason it waits
-   or ended; log viewer with follow, search, copy and download.
+   or ended; a dialog that changes a queued job; log viewer with follow, search, copy and download.
 3. **Usage**: VRAM, RAM or CPU by program over 6 hours, 24 hours or 7 days, readable by pointer and by arrow keys;
    what every program uses now; the history log with peaks; GPU-hours and CPU-hours per day for 7, 30 or 90 days and,
    for admins, per user with share and fair-share factor. `web/src/timeline.js` does the calculations.

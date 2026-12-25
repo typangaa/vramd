@@ -24,7 +24,7 @@ use tokio_stream::StreamExt;
 
 use crate::daemon::{Caller, Daemon, CHUNK};
 use crate::job_exec::MAX_SPEC;
-use crate::proto::{Ask, Event, Kind};
+use crate::proto::{Ask, Edit, Event, Kind};
 use crate::store::Filter;
 
 /// Connections one user may have open at once, in system mode. An attached
@@ -161,7 +161,7 @@ fn done(result: Result<()>) -> Response {
 }
 
 #[derive(serde::Deserialize)]
-struct Cancel {
+struct Whole {
     #[serde(default)]
     array: bool,
 }
@@ -170,12 +170,22 @@ async fn cancel(
     State(d): App,
     who: Caller,
     UrlPath(id): UrlPath<u64>,
-    Query(q): Query<Cancel>,
+    Query(q): Query<Whole>,
 ) -> Response {
     done(match q.array {
         true => d.cancel_array(&who, id),
         false => d.cancel(&who, id),
     })
+}
+
+async fn edit(
+    State(d): App,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Query(q): Query<Whole>,
+    Json(e): Json<Edit>,
+) -> Response {
+    done(d.edit(&who, id, q.array, &e))
 }
 
 #[derive(serde::Deserialize)]
@@ -410,6 +420,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/admin/reload", post(reload))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
+        .route("/v1/jobs/{id}/edit", post(edit))
         .route("/v1/jobs/{id}/exit", post(exit))
         .route("/v1/jobs/{id}/why", get(why))
         .route("/v1/jobs/{id}/wait", get(wait))

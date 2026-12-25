@@ -88,7 +88,7 @@ export function createMock() {
             id, user: 'alice', name: `queued-${id}`, kind: 'submit', class: 'batch', state: 'queued',
             gpus: [], vram_mib: 4096, ram_mib: 8192, cpus: 2, detail: 'waiting for GPU memory',
             submitted_at: t - 300 + i, started_at: null, ended_at: null, time_limit_s: 3600,
-            estimated_start_at: null, array_id: null, preemptible: false,
+            estimated_start_at: null, array_id: null, preemptible: false, priority: 0, parked: false, uses_gpu: true,
             cmd: ['python', 'train.py'], cwd: '/home/alice/project',
           })
         }
@@ -104,7 +104,7 @@ export function createMock() {
             id, user: 'alice', name: `running-${id}`, kind: 'submit', class: 'batch', state: 'running',
             gpus: [], vram_mib: 0, ram_mib: 1024, cpus: 1, detail: '',
             submitted_at: t - 600 + i, started_at: t - 300 + i, ended_at: null, time_limit_s: 3600,
-            estimated_start_at: null, array_id: null, preemptible: false,
+            estimated_start_at: null, array_id: null, preemptible: false, priority: 0, parked: false, uses_gpu: true,
             cmd: ['python', 'run.py'], cwd: '/home/alice/project',
           })
         }
@@ -205,6 +205,19 @@ export function createMock() {
         }
         return send(200, {})
       }
+      if (path[2] === 'edit') {
+        const wantArray = url.searchParams.get('array') === 'true'
+        const targets = (wantArray ? st.jobs.filter((t) => t.array_id === job.array_id) : [job]).filter((t) => t.state === 'queued')
+        if (!targets.length) return fail(409, 'already started: only a job that waits can be changed')
+        if (body.priority > 0 && !me.admin) return fail(400, 'a priority above 0 needs an admin')
+        if (body.ram_mib > 262144) return fail(400, 'never fits: more RAM than the machine has')
+        const { time_s: limit, ...rest } = body
+        for (const j of targets) {
+          Object.assign(j, rest, limit ? { time_limit_s: limit } : {})
+          if ('parked' in body) j.detail = body.parked ? 'parked until `vramd unpark`' : 'waiting for GPU memory'
+        }
+        return send(200, {})
+      }
       if (path[2] === 'log') {
         if (job.kind !== 'submit') return fail(400, 'only submitted jobs have logs')
         return send(200, buildLog(job, url.searchParams.get('offset'), st.longLog))
@@ -264,7 +277,7 @@ function makeJobs() {
     id: String(id), user: ['alice', 'bob', 'carol'][Number.parseInt(id) % 3], name: `train-${id}`,
     kind: 'submit', class: 'batch', state: 'done', gpus: [0], vram_mib: 8192, ram_mib: 16384, cpus: 4,
     detail: 'exit 0', submitted_at: t - 7200, started_at: t - 7100, ended_at: t - 3600,
-    time_limit_s: 14400, estimated_start_at: null, array_id: null, preemptible: false,
+    time_limit_s: 14400, estimated_start_at: null, array_id: null, preemptible: false, priority: 0, parked: false, uses_gpu: true,
     cmd: ['python', 'train.py', '--config', 'configs/base.yaml'], cwd: '/home/alice/project', ...extra,
   })
   const queued = (detail, extra) => ({

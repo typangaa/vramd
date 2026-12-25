@@ -44,6 +44,25 @@ fn spec_bytes(ask: &Ask) -> usize {
     ask.cwd.len() + ask.cmd.iter().map(String::len).chain(env).sum::<usize>()
 }
 
+fn may_ask(who: &Caller, priority: i32, time_s: Option<u64>) -> Result<()> {
+    if priority > 0 && !who.admin {
+        bail!("a priority above 0 needs an admin");
+    }
+    if time_s.is_some_and(|t| t > config::MAX_SECS) {
+        bail!("absurdly long time limit");
+    }
+    Ok(())
+}
+
+fn check_request(kind: Kind, request: &Request) -> Result<()> {
+    request.check()?;
+    // A hold has no limits, so it may leave RAM and CPUs out.
+    if kind != Kind::Hold && (request.ram_mib == 0 || request.cpus == 0) {
+        bail!("--ram and --cpus must be above 0");
+    }
+    Ok(())
+}
+
 /// The `Instant` of a monotonic second noted before; now when there is none.
 fn since(at: Option<u64>) -> Instant {
     let ago = Duration::from_secs(at.map_or(0, |at| mono().saturating_sub(at)));
@@ -182,9 +201,10 @@ impl Job {
 }
 
 impl Inner {
-    /// Nothing is held, waits or changes, except servers that are up and full.
+    /// Nothing is held, waits or changes, except parked jobs and servers that are
+    /// up and full.
     pub(super) fn idle(&self) -> bool {
-        self.jobs.values().all(|j| j.rec.state.ended())
+        (self.jobs.values()).all(|j| j.rec.state.ended() || j.rec.parked.is_some())
             && self.reaping.is_empty()
             && self
                 .servers
@@ -305,19 +325,14 @@ impl Daemon {
                 ask.request.cpus = d.cpus;
             }
         }
-        ask.request.check()?;
-        if ask.time_s.is_some_and(|t| t > config::MAX_SECS) {
-            bail!("absurdly long time limit");
-        }
+        may_ask(who, ask.priority, ask.time_s)?;
+        check_request(ask.kind, &ask.request)?;
         let tasks = config::array_tasks(ask.array).context("bad array")?;
         if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
             bail!("only submit takes --array and --after");
         }
         if ask.after.len() > 8 {
             bail!("at most 8 jobs to wait for");
-        }
-        if ask.priority > 0 && !who.admin {
-            bail!("a priority above 0 needs an admin");
         }
         if ask.name.len() > 128 || ask.name.chars().any(char::is_control) {
             bail!("the name must be at most 128 bytes, without control characters");
@@ -338,10 +353,6 @@ impl Daemon {
                 _ if client.is_none() => bail!("cannot tell which process you are"),
                 _ => {}
             }
-        }
-        // A hold has no limits, so it may leave RAM and CPUs out.
-        if ask.kind != Kind::Hold && (ask.request.ram_mib == 0 || ask.request.cpus == 0) {
-            bail!("--ram and --cpus must be above 0");
         }
         let user = access::user_name(who.uid);
         // Outside the lock: the group lookup may be slow.
@@ -556,6 +567,109 @@ impl Daemon {
         inner.sync();
         drop(inner);
         self.kick.notify_one();
+    }
+
+    /// Change queued job `id`, or with `array` every queued task of its array: all
+    /// of them or none. They keep their place among jobs of the same priority.
+    pub fn edit(&self, who: &Caller, id: u64, array: bool, e: &Edit) -> Result<()> {
+        may_ask(who, e.priority.unwrap_or(0), e.time_s)?;
+        let mut inner = self.lock();
+        let rec = inner.record(who, id)?;
+        let of = rec.array.filter(|_| array).map(|a| a.id);
+        if array && of.is_none() {
+            bail!("job {id} is not part of an array");
+        }
+        if rec.state.ended() && !array {
+            bail!("job {id} has already ended");
+        }
+        if inner.fault.is_some() && !inner.sync() {
+            let why = inner.fault.as_deref().unwrap_or_default();
+            bail!("cannot record a change: {why}");
+        }
+        // Each is a write on disk, so they count like submits.
+        if !who.admin && !inner.may_submit(who.uid) {
+            bail!("changing jobs too fast: try again in a moment");
+        }
+        let named = |j: &&Job| match of {
+            Some(of) => j.rec.array.is_some_and(|a| a.id == of),
+            None => j.rec.id == id,
+        };
+        let queued = inner.jobs.values().filter(named);
+        let queued = queued.filter(|j| j.rec.state == State::Queued);
+        let new = queued
+            .map(|j| Ok((j.rec.id, self.terms(&inner, who, &j.rec, e)?)))
+            .collect::<Result<Vec<_>>>()?;
+        if new.is_empty() {
+            bail!("already started: only a job that waits can be changed");
+        }
+        let written = inner.store.edit(&new);
+        written.inspect_err(|e| inner.fault = Some(format!("{e:#}")))?;
+        eprintln!(
+            "vramd: {} job(s) from {id} changed by uid {}",
+            new.len(),
+            who.uid
+        );
+        for (id, new) in new {
+            let job = inner.jobs.get_mut(&id).expect("listed above");
+            job.rec.ask.request = new.request;
+            job.rec.ask.priority = new.priority;
+            (job.rec.time_limit_s, job.rec.parked) = (new.time_limit_s, new.parked);
+            (job.rec.estimated_start, job.impossible_since) = (None, None);
+        }
+        // As in `sync`: what was refused may fit now.
+        (inner.deps_dirty, inner.refused) = (true, Default::default());
+        drop(inner);
+        self.kick.notify_one();
+        Ok(())
+    }
+
+    /// Queued job `rec` as `e` would have it, checked like a new one.
+    fn terms(
+        &self,
+        inner: &Inner,
+        who: &Caller,
+        rec: &store::Job,
+        e: &Edit,
+    ) -> Result<store::Terms> {
+        let mut request = rec.ask.request.clone();
+        if e.gpus.is_some() || e.vram_mib.is_some() {
+            request.gpus = e.gpus.clone().unwrap_or(request.gpus);
+            request.vram_mib = e.vram_mib.unwrap_or(request.vram_mib);
+            request.exclusive = request.vram_mib == 0 && request.gpus != GpuSelect::None;
+            if request.vram_mib > 0 && request.gpus == GpuSelect::None {
+                bail!("job {} uses no card", rec.id);
+            }
+        }
+        request.ram_mib = e.ram_mib.unwrap_or(request.ram_mib);
+        request.cpus = e.cpus.unwrap_or(request.cpus);
+        check_request(rec.ask.kind, &request)?;
+        if let Some(why) = self.impossible(inner, &request) {
+            bail!("{why}");
+        }
+        let time_limit_s = e.time_s.or(rec.time_limit_s);
+        let hold = rec.ask.kind == Kind::Hold;
+        let limits = &inner.limits[&rec.uid];
+        policy::allow(limits, rec.ask.class, hold, &request, time_limit_s)
+            .map_err(anyhow::Error::msg)?;
+        let parked = match (e.parked, rec.parked) {
+            (None, by) => by,
+            // What an admin parked stays the admin's.
+            (Some(true), Some(by)) if !who.admin => Some(by),
+            (Some(true), _) => Some(who.uid),
+            (Some(false), Some(by)) if by != rec.uid && !who.admin => {
+                bail!(
+                    "only an admin may unpark job {}: an admin parked it",
+                    rec.id
+                )
+            }
+            (Some(false), _) => None,
+        };
+        Ok(store::Terms {
+            request,
+            priority: e.priority.unwrap_or(rec.ask.priority),
+            time_limit_s,
+            parked,
+        })
     }
 
     pub fn cancel(&self, who: &Caller, id: u64) -> Result<()> {

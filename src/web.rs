@@ -15,7 +15,9 @@ use serde_json::{json, Value};
 use crate::daemon::meter::{Held, OTHER};
 use crate::daemon::{now, user_name, Caller, Daemon, CHUNK};
 use crate::gate::hash_key;
+use crate::model::GpuSelect;
 use crate::probe::GpuInfo;
+use crate::proto::Edit;
 use crate::status::{ServiceStatus, Status};
 use crate::store::{self, Filter, State as Run};
 
@@ -64,7 +66,9 @@ impl From<anyhow::Error> for Fail {
         let code = match &m {
             m if m.contains("no such job") || m.starts_with("no card") => StatusCode::NOT_FOUND,
             m if m.contains("only an admin") => StatusCode::FORBIDDEN,
-            m if m.contains("already ended") => StatusCode::CONFLICT,
+            m if m.contains("already ended") || m.starts_with("already started") => {
+                StatusCode::CONFLICT
+            }
             _ => StatusCode::BAD_REQUEST,
         };
         Fail(code, m)
@@ -216,7 +220,8 @@ fn job(r: &store::Job) -> Value {
         "gpus": r.gpus, "vram_mib": q.vram_mib, "ram_mib": q.ram_mib, "cpus": q.cpus, "detail": r.detail,
         "submitted_at": r.created, "started_at": r.started, "ended_at": r.ended,
         "time_limit_s": r.time_limit_s, "estimated_start_at": r.estimated_start_at(),
-        "array_id": r.array.map(|a| a.id.to_string()),
+        "array_id": r.array.map(|a| a.id.to_string()), "priority": ask.priority, "parked": r.parked.is_some(),
+        "uses_gpu": q.gpus != GpuSelect::None,
     })
 }
 
@@ -271,6 +276,16 @@ async fn cancel(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>
         Some(true) => d.cancel_array(&who.0.caller, id),
         _ => d.cancel(&who.0.caller, id),
     })
+}
+
+async fn edit(
+    State(d): App,
+    who: Who,
+    Path(id): Path<u64>,
+    Query(q): Query<Q>,
+    Json(e): Json<Edit>,
+) -> Out {
+    done(d.edit(&who.0.caller, id, q.array == Some(true), &e))
 }
 
 /// A piece of the log as text, cut where a character ends so that the next one
@@ -492,6 +507,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/jobs", get(jobs))
         .route("/api/jobs/{id}", get(detail))
         .route("/api/jobs/{id}/cancel", post(cancel))
+        .route("/api/jobs/{id}/edit", post(edit))
         .route("/api/jobs/{id}/log", get(log))
         .route("/api/usage", get(usage))
         .route("/api/timeline", get(timeline))
@@ -586,6 +602,7 @@ mod tests {
                 age_s: 5,
                 log: None,
                 estimated_start_at: None,
+                parked: false,
             }],
             services: vec![ServiceStatus {
                 name: "web\n\"svc\"".into(),

@@ -554,6 +554,11 @@ struct Attached {
     life: Duration,
 }
 
+fn wall_ns() -> u128 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.unwrap().as_nanos()
+}
+
 /// Seconds the machine has spent suspended since it booted.
 fn suspended_s() -> i64 {
     let read = |clock| {
@@ -575,6 +580,7 @@ struct Totals {
     runs: u64,
     attached: u64,
     cancels: u64,
+    changes: u64,
     kills: u64,
     disk_full: u64,
     probe_faults: u64,
@@ -604,6 +610,8 @@ struct Episode {
     ext_until: Option<Instant>,
     mood_until: Option<Instant>,
     drained: Option<(usize, Instant)>,
+    /// Since when, until the first try to unpark it.
+    parked: BTreeMap<u64, Option<u128>>,
 }
 
 fn command(shared: &Shared) -> Command {
@@ -792,6 +800,7 @@ impl Episode {
             ext_until: None,
             mood_until: None,
             drained: None,
+            parked: BTreeMap::new(),
         };
         ep.wait_up();
         ep
@@ -1115,7 +1124,63 @@ impl Episode {
         }
     }
 
+    fn edit(&mut self, id: u64, change: &[&str]) -> std::process::Output {
+        let mut c = self.command();
+        c.arg(change[0]).arg(id.to_string()).args(&change[1..]);
+        c.output().unwrap()
+    }
+
+    /// Change or park a job that may be queued.
+    fn change(&mut self, id: u64, totals: &mut Totals) {
+        let done = match self.rng.below(4) {
+            0 => {
+                let Some(sub) = self.acked.get_mut(&id) else {
+                    return;
+                };
+                // Also if the daemon dies before it can say so.
+                sub.time = true;
+                self.edit(id, &["edit", "--time", "3s"]).status.success()
+            }
+            1 => {
+                let priority = (self.rng.below(5) as i64 - 2).to_string();
+                let change = ["edit", "--priority", &priority, "--cpus", "8"];
+                self.edit(id, &change).status.success()
+            }
+            _ => {
+                let done = self.edit(id, &["park"]).status.success();
+                self.shared.event(&format!("park {id}: {done}"));
+                // Without an answer it may be parked, or have started.
+                self.parked.insert(id, done.then(wall_ns));
+                done
+            }
+        };
+        totals.changes += u64::from(done);
+    }
+
+    /// None may have started since it was parked.
+    fn unpark(&mut self) {
+        let ledger = std::fs::read_to_string(self.shared.dir.join("ledger")).unwrap_or_default();
+        for (id, since) in std::mem::take(&mut self.parked) {
+            let tag = format!("S {id} ");
+            let mut starts = ledger.lines().filter_map(|l| l.strip_prefix(&tag));
+            let after = |at: &str| at.split(' ').nth(1)?.parse::<u128>().ok();
+            if starts.any(|at| since.is_some_and(|since| after(at) > Some(since))) {
+                self.shared
+                    .violate(format!("job {id} started while parked"));
+            }
+            let out = self.edit(id, &["unpark"]);
+            // It started or ended after all.
+            let over = String::from_utf8_lossy(&out.stderr).contains("already");
+            if !out.status.success() && !over {
+                self.parked.insert(id, None);
+            }
+        }
+    }
+
     fn expire(&mut self, all: bool) {
+        if !self.parked.is_empty() && (all || self.rng.chance(3)) {
+            self.unpark();
+        }
         let due = |t: &mut Option<Instant>| {
             let due = t.is_some_and(|t| all || t <= Instant::now());
             if due {
@@ -1159,7 +1224,11 @@ impl Episode {
             50..=58 => {
                 if let Some(&last) = self.acked.keys().next_back() {
                     let back = self.rng.below(30.min(self.acked.len() as u64));
-                    self.cancel(last.saturating_sub(back), totals);
+                    let id = last.saturating_sub(back);
+                    match what {
+                        50..=54 => self.cancel(id, totals),
+                        _ => self.change(id, totals),
+                    }
                 }
             }
             59..=70 => self.gate_request(totals),
@@ -1645,7 +1714,7 @@ fn soak() {
         }
         let t = &mut totals;
         println!(
-            "soak: {}s seed {seed}: {} episodes ({} failed), {} jobs, {} runs, {} attached, {} cancels, \
+            "soak: {}s seed {seed}: {} episodes ({} failed), {} jobs, {} runs, {} attached, {} cancels, {} changes, \
              {} daemon kills, {} disk-full, {} probe faults, {} gate requests {:?}; status p50 {:.1} p99 {:.1} ms; \
              1000 queued p99 {:.1} ms; canary max {:.1}s; idle CPU max {:.1}%; max fds {} threads {} rss {} MiB",
             start.elapsed().as_secs(),
@@ -1655,6 +1724,7 @@ fn soak() {
             t.runs,
             t.attached,
             t.cancels,
+            t.changes,
             t.kills,
             t.disk_full,
             t.probe_faults,

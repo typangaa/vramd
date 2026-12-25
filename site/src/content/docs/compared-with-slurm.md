@@ -11,7 +11,7 @@ does not have:
 - partitions, QOS, reservations, account hierarchies
 - an accounting database and reports (`sacct`, `sreport`)
 - batch scripts with `#SBATCH` directives, interactive shells on allocations
-- changing a queued job, or holding, suspending and resuming one
+- suspending and resuming a running job
 - MIG or MPS, GPU types, generic resources
 - prolog/epilog hooks, mail or signals before a time limit, node health checks
 - a long record of production use on shared clusters
