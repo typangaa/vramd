@@ -8,7 +8,7 @@ use anyhow::Result;
 use tokio::process::Command;
 
 use crate::config::{Config, Control, Service};
-use crate::daemon::entry;
+use crate::daemon::{check_mode, entry};
 use crate::probe::GpuInfo;
 use crate::status::Status;
 use crate::{helper, paths, probe};
@@ -34,23 +34,19 @@ impl Report {
 /// Exit status 1 if anything is wrong; warnings alone give 0.
 pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
     let mut r = Report::default();
-    let system = ["/run/vramd-helper", "/run/vramd/vramd.sock"]
-        .iter()
-        .any(|p| Path::new(p).exists());
+    let system = paths::system_mode();
     r.ok(if system {
         "system mode (root helper, several users)"
     } else {
         "single-user mode: limits guard against accidents, not against other users"
     });
-    let default = || match system {
-        true => "/etc/vramd/config.toml".into(),
-        false => paths::config(),
-    };
-    let path = config.unwrap_or_else(default);
+    let path = config.unwrap_or_else(|| paths::config_for(system));
     let config = Config::load(&path).unwrap_or_else(|e| {
         r.fail(format!("configuration {}: {e:#}", path.display()));
         Config::default()
     });
+    let live = path == Path::new(paths::SYSTEM_CONFIG);
+    config_checks(&mut r, &path, live, &config, system);
     let started = match system {
         true => helper_checks(&mut r).await,
         false => String::new(),
@@ -78,9 +74,9 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
             }
         },
     }
-    if !system {
-        unit_checks(&mut r, &config).await;
-    }
+    // SAFETY: getuid() takes no arguments and cannot fail.
+    let root = unsafe { libc::getuid() } == 0;
+    unit_checks(&mut r, &config, system, root, &["systemctl"]).await;
     database_check(&mut r, system);
     // What the running daemon knows to be wrong, such as a port held by another.
     let socket = paths::client_socket();
@@ -89,6 +85,20 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         r.fail(format!("the daemon reports: {error}"));
     }
     Ok(i32::from(r.failed))
+}
+
+/// `live`: the helper reads this file, so not a draft.
+fn config_checks(r: &mut Report, path: &Path, live: bool, config: &Config, system: bool) {
+    let shown = path.display();
+    let meta = std::fs::metadata(path);
+    if system && live && meta.is_ok_and(|m| !helper::root_only(&m)) {
+        r.fail(format!(
+            "{shown} must be owned by root and writable by no one else, or the helper starts no service"
+        ));
+    }
+    if let Err(e) = check_mode(config, system) {
+        r.fail(format!("configuration {shown}: {e:#}"));
+    }
 }
 
 /// Returns how the helper is started.
@@ -298,17 +308,42 @@ fn misfits<'a>(s: &'a Service, cards: &'a [GpuInfo]) -> impl Iterator<Item = Str
     })
 }
 
-async fn unit_checks(r: &mut Report, config: &Config) {
+/// `systemctl` is the command to ask with.
+async fn unit_checks(
+    r: &mut Report,
+    config: &Config,
+    system: bool,
+    root: bool,
+    systemctl: &[&str],
+) {
     for s in &config.services {
-        let Control::Systemd { systemd, .. } = &s.control else {
+        let Control::Systemd { systemd, user } = &s.control else {
             continue;
         };
-        let shown = Command::new("systemctl")
-            .args(["--user", "show", "-p", "LoadState", "--value", systemd])
+        // In system mode a unit is the system's, unless it names its user.
+        let manager = match user {
+            Some(u) if system && !root => {
+                r.warn(format!(
+                    "cannot check {systemd} of {u} as this user; run doctor as root"
+                ));
+                continue;
+            }
+            Some(u) if system => vec!["--user".into(), format!("--machine={u}@.host")],
+            None if system => Vec::new(),
+            _ => vec!["--user".to_string()],
+        };
+        let shown = Command::new(systemctl[0])
+            .args(&systemctl[1..])
+            .args(manager)
+            .args(["show", "-p", "LoadState", "--value", systemd])
             .output()
             .await;
-        if shown.is_ok_and(|o| o.stdout.starts_with(b"not-found")) {
-            r.fail(format!("service {:?}: no unit {systemd}", s.name));
+        match shown {
+            Ok(o) if o.stdout.starts_with(b"not-found") => {
+                r.fail(format!("service {:?}: no unit {systemd}", s.name));
+            }
+            Ok(o) if o.status.success() => {}
+            _ => r.warn(format!("service {:?}: cannot ask about {systemd}", s.name)),
         }
     }
 }
@@ -355,6 +390,67 @@ fn database_check(r: &mut Report, system: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_system_config_must_be_roots_and_fit_the_mode() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let judged = |path: &Path, live, text: &str, system| {
+            let mut r = Report::default();
+            config_checks(&mut r, path, live, &Config::parse(text).unwrap(), system);
+            r.failed
+        };
+        let failed = |path: &Path, text: &str, system| judged(path, true, text, system);
+        // Ours, not root's (tests do not run as root).
+        assert!(failed(file.path(), "", true));
+        assert!(!failed(file.path(), "", false));
+        assert!(!judged(file.path(), false, "", true));
+        let none = Path::new("/nonexistent");
+        assert!(!failed(none, "", true));
+        let command = "[[service]]\nname='llm'\ngpus=[0]\nvram='1G'\nlisten='127.0.0.1:1'\n\
+                       backend='127.0.0.1:2'\ncontrol={command={start=['a'],stop=['b']}}";
+        assert!(failed(none, command, true));
+        assert!(!failed(none, command, false));
+        let group = "[daemon]\nadmin_group='no-such-group-here'";
+        assert!(failed(none, group, true));
+    }
+
+    #[tokio::test]
+    async fn system_units_are_checked_with_the_manager_that_has_them() {
+        let config = Config::parse(
+            r#"[[service]]
+            name = "a"
+            control = { systemd = "a.service" }
+            gpus = [0]
+            vram = "1G"
+            listen = "127.0.0.1:1"
+            backend = "127.0.0.1:2"
+            [[service]]
+            name = "b"
+            control = { systemd = "b.service", user = "bob" }
+            gpus = [0]
+            vram = "1G"
+            listen = "127.0.0.1:3"
+            backend = "127.0.0.1:4""#,
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let asked = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        for (name, root) in [("plain", false), ("root", true)] {
+            let script = format!(
+                "echo \"$*\" >>{}; echo not-found",
+                dir.path().join(name).display()
+            );
+            let mut r = Report::default();
+            unit_checks(&mut r, &config, true, root, &["sh", "-c", &script, "sh"]).await;
+            assert!(r.failed);
+        }
+        let show = "show -p LoadState --value";
+        assert_eq!(asked("plain"), format!("{show} a.service\n"));
+        assert_eq!(
+            asked("root"),
+            format!("{show} a.service\n--user --machine=bob@.host {show} b.service\n")
+        );
+    }
 
     #[test]
     fn finds_services_that_cannot_start() {

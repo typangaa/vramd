@@ -94,6 +94,7 @@ admin_group = "vramd-admin"    # the group must exist
 sudo groupadd vramd-admin && sudo usermod -aG vramd-admin alice
 sudo systemctl restart vramd   # alice logs in again to get the group
 sudo vramd doctor              # check the installation
+sudo vramd check-config        # /etc/vramd/config.toml, with multi-user rules
 ```
 
 How it behaves:
@@ -131,7 +132,7 @@ vramd usage --days 30                               # GPU-hours and CPU-hours
 |---|---|---|
 | `--vram 8G` | VRAM per card | whole, empty card |
 | `--gpu 0,1` / `--gpus 2` / `--no-gpu` | which or how many cards | one card |
-| `--cpus 8`, `--ram 32G` | reserved and enforced | `[defaults]` |
+| `--cpus 8`, `--ram 32G` | reserved and enforced | the daemon's `[defaults]` |
 | `--class batch\|interactive` | priority class | `batch` |
 | `--priority N` | order within a class; above 0 needs an admin; below 0 goes after the others | 0 |
 | `--time 2h` | time limit (`45s`, `90m`, `2h`, `3d`, `1-12`); then stopped, state `timeout` | from limits, else none |

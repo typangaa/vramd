@@ -511,7 +511,7 @@ impl Helper {
     fn services(&self) -> Result<Vec<Service>> {
         let file = &self.set.config;
         let meta = std::fs::metadata(file)?;
-        if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+        if !root_only(&meta) {
             bail!("{} must be writable by root alone", file.display());
         }
         Ok(Config::load(file)?.services)
@@ -930,6 +930,11 @@ fn childless(pid: u32) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether only root can change what this file says.
+pub(crate) fn root_only(meta: &std::fs::Metadata) -> bool {
+    meta.uid() == 0 && meta.mode() & 0o022 == 0
 }
 
 /// A handle that keeps naming this process even if its pid is used again.

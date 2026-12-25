@@ -281,6 +281,17 @@ impl Daemon {
         if ask.class == Class::Service {
             bail!("the service class is for configured services");
         }
+        // What was left out is ours to say. A hold with a command is limited like
+        // any job in system mode.
+        if ask.use_defaults || (self.system && ask.kind == Kind::Hold && !ask.cmd.is_empty()) {
+            let d = &self.config.defaults;
+            if ask.request.ram_mib == 0 {
+                ask.request.ram_mib = d.ram;
+            }
+            if ask.request.cpus == 0 {
+                ask.request.cpus = d.cpus;
+            }
+        }
         ask.request.check()?;
         if ask.time_s.is_some_and(|t| t > config::MAX_SECS) {
             bail!("absurdly long time limit");
@@ -312,16 +323,6 @@ impl Daemon {
                 }
                 .check()?,
                 _ if client.is_none() => bail!("cannot tell which process you are"),
-                // A hold with a command is limited like any job.
-                Kind::Hold if !ask.cmd.is_empty() => {
-                    let d = &self.config.defaults;
-                    if ask.request.ram_mib == 0 {
-                        ask.request.ram_mib = d.ram;
-                    }
-                    if ask.request.cpus == 0 {
-                        ask.request.cpus = d.cpus;
-                    }
-                }
                 _ => {}
             }
         }

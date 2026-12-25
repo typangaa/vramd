@@ -1,7 +1,7 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
@@ -11,7 +11,11 @@ use vramd::policy;
 use vramd::proto::{Ask, Kind};
 use vramd::status::{Past, Status, Why};
 use vramd::store::DayUsage;
-use vramd::{api, client, daemon::Daemon, doctor, helper, job_exec, paths};
+use vramd::{
+    api, client,
+    daemon::{check_mode, Daemon},
+    doctor, helper, job_exec, paths,
+};
 
 #[derive(Parser)]
 #[command(version, about)]
@@ -118,10 +122,13 @@ enum Cmd {
     },
     /// Print a one-time link that logs you in to the web interface.
     Web,
-    /// Check the configuration file.
+    /// Check the configuration file: the system one where the system daemon runs.
     CheckConfig {
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Check for multi-user mode; needed with a draft in another place.
+        #[arg(long)]
+        system: bool,
     },
     /// Explain what is unsafe or broken in this setup (changes nothing).
     Doctor {
@@ -210,7 +217,6 @@ struct JobArgs {
 
 impl JobArgs {
     fn ask(self, kind: Kind, cmd: Vec<String>, requeue: bool) -> Result<Ask> {
-        let defaults = Config::load(&paths::config())?.defaults;
         let gpus = if self.no_gpu {
             GpuSelect::None
         } else if !self.gpu.is_empty() {
@@ -230,9 +236,10 @@ impl JobArgs {
                 exclusive: vram_mib.is_none() && gpus != GpuSelect::None,
                 gpus,
                 vram_mib: vram_mib.unwrap_or(0),
-                ram_mib: ram_mib.unwrap_or(defaults.ram),
-                cpus: self.cpus.unwrap_or(defaults.cpus),
+                ram_mib: ram_mib.unwrap_or(0),
+                cpus: self.cpus.unwrap_or(0),
             },
+            use_defaults: true,
             preemptible: self.preemptible || requeue,
             requeue,
             time_s: self.time,
@@ -354,6 +361,7 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     cpus: cpus.unwrap_or(0),
                     exclusive: true,
                 },
+                use_defaults: false,
                 preemptible: false,
                 requeue: false,
                 time_s: time,
@@ -457,9 +465,17 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             println!("{}", v["url"].as_str().unwrap_or_default());
         }
         Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
-        Cmd::CheckConfig { config } => {
-            let path = config.unwrap_or_else(paths::config);
+        Cmd::CheckConfig { config, system } => {
+            // A file that was named is judged as --system says, unless it is the system's.
+            let named = config.or_else(paths::named_config);
+            let system = system
+                || match &named {
+                    Some(path) => path == Path::new(paths::SYSTEM_CONFIG),
+                    None => paths::system_mode(),
+                };
+            let path = named.unwrap_or_else(|| paths::config_for(system));
             let c = Config::load(&path)?;
+            check_mode(&c, system).with_context(|| path.display().to_string())?;
             println!("{}: ok, {} service(s)", path.display(), c.services.len());
         }
         Cmd::Doctor { config, dev } => return doctor::run(config, &dev).await,
@@ -502,15 +518,28 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     Ok(0)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let cli = Cli::parse();
-    // `vramd status | head` ends quietly, not with a panic.
-    if matches!(cli.command, Cmd::Status { .. } | Cmd::History { .. }) {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // `vramd status | head` ends quietly, not with a panic. Servers must get an
+    // error instead. A job's disposition is set by the exec in job-exec.
+    if !matches!(
+        cli.command,
+        Cmd::Daemon { .. } | Cmd::Helper { .. } | Cmd::JobExec
+    ) {
         // SAFETY: restores the default before anything is written.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        // The main thread prints; the others write to the daemon's socket, and
+        // one that it closed must be an error there, not the end of `run`.
+        // SAFETY: a zeroed sigset_t is valid, and it outlives the calls.
+        runtime.on_thread_start(|| unsafe {
+            let mut pipe = std::mem::zeroed();
+            libc::sigaddset(&mut pipe, libc::SIGPIPE);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &pipe, std::ptr::null_mut());
+        });
     }
-    match dispatch(cli).await {
+    let runtime = runtime.enable_all().build().expect("start the runtime");
+    match runtime.block_on(dispatch(cli)) {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("vramd: {e:#}");

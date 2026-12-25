@@ -91,6 +91,28 @@ struct Inner {
     buckets: BTreeMap<u32, (f64, Instant)>,
 }
 
+/// What `Config::parse` cannot know: the mode and the groups of this machine.
+/// Returns the id of `admin_group`.
+pub fn check_mode(config: &Config, system: bool) -> anyhow::Result<Option<u32>> {
+    for s in &config.services {
+        s.check_mode(system)?;
+    }
+    access::group_id(&config.daemon.admin_group)
+}
+
+/// The ids in a list like `0-7,16-23`; `0..count` if there are none.
+fn online_cpus(list: &str, count: u32) -> Vec<u32> {
+    let range = |part: &str| {
+        let (a, b) = part.split_once('-').unwrap_or((part, part));
+        Some(a.parse().ok()?..=b.parse().ok()?)
+    };
+    let ids: Vec<u32> = list.trim().split(',').filter_map(range).flatten().collect();
+    match ids.is_empty() {
+        true => (0..count).collect(),
+        false => ids,
+    }
+}
+
 pub struct Daemon {
     pub config: Config,
     runner: Runner,
@@ -149,11 +171,10 @@ pub(crate) fn now() -> u64 {
 impl Daemon {
     pub fn new(mut config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
         use std::os::unix::fs::PermissionsExt;
+        let admin_group = check_mode(&config, system)?;
         for s in &mut config.services {
-            s.check_mode(system)?;
             s.load_key()?;
         }
-        let admin_group = access::group_id(&config.daemon.admin_group)?;
         let runner = match system {
             true => Runner::Helper(Path::new(helper::RUN_DIR).join("sock")),
             false if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() => Runner::Direct(dir.clone()),
@@ -755,7 +776,10 @@ impl Daemon {
             Limits::default()
         } else {
             let cpu_list = if self.config.daemon.pin_cpus {
-                (headroom..cpus)
+                let online = std::fs::read_to_string("/sys/devices/system/cpu/online");
+                online_cpus(&online.unwrap_or_default(), cpus)
+                    .into_iter()
+                    .skip(headroom as usize)
                     .filter(|c| !taken.contains(c))
                     .take(ask.request.cpus as usize)
                     .collect()
@@ -903,6 +927,12 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_online_cpus_are_listed() {
+        assert_eq!(online_cpus("0-2,8-9,12\n", 6), [0, 1, 2, 8, 9, 12]);
+        assert_eq!(online_cpus("", 3), [0, 1, 2]);
+    }
 
     /// A daemon that is not running: the test decides when anything happens.
     fn idle(dir: &Path) -> (Arc<Daemon>, Caller, Ask) {
