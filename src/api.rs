@@ -450,14 +450,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         eprintln!("vramd: {} on {} -> {}", cfg.name, cfg.listen, cfg.backend);
         let access = crate::gate::Access {
             keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
-            backend_key: cfg
-                .backend_key_file
-                .as_ref()
-                .map(|f| {
-                    anyhow::Ok(format!("Bearer {}", std::fs::read_to_string(f)?.trim()).parse()?)
-                })
-                .transpose()
-                .context("backend_key_file")?,
+            backend_key: cfg.backend_key.clone(),
         };
         let reserved = [&cfg.resize, &cfg.restore]
             .into_iter()

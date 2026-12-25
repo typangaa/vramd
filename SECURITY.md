@@ -22,6 +22,9 @@ Parts and trust:
   start jobs as any ordinary user**. `--refuse-group` (see the unit file) keeps
   it from starting jobs for members of groups such as `sudo` or `docker`; those
   users then cannot use vramd.
+- For LLM servers the daemon can only have the helper start, stop or report the
+  state of a service named in `/etc/vramd/config.toml`. The helper takes the unit
+  and its user from that file, and refuses if anyone but root can write it.
 
 What a user cannot do through vramd: see the name, command or log of another
 user's job, or cancel it. What any local user can see: the cards, how full they
@@ -33,6 +36,13 @@ Known limits:
   job. `--enforce-devices` puts ACLs on the NVIDIA device nodes; it needs the
   driver settings in `packaging/system/vramd-modprobe.conf`, and
   `/dev/nvidia-uvm*` may still return to mode `0666`. Check with `vramd doctor`.
+- **With `--enforce-devices`, an LLM server that does not run as root cannot open
+  its cards** unless its user is named with `--always USER`: only jobs hold
+  leases, and the helper does not take the daemon's word for a service. That user
+  can then open every card at any time, also from outside vramd and while others
+  hold them. So run such a server as an account of its own that nobody logs in
+  to, not as a person's. `vramd doctor` warns about a service whose user is
+  missing.
 - No per-user log quota: one user can slowly fill the disk with many jobs. Each
   log is bounded by `max_log`, and submits are limited in rate and total size.
 - A user's supplementary groups for a job come from the user database, not from
@@ -47,6 +57,9 @@ Known limits:
 - With `auth = "none"`, anyone who can reach `listen` can use the server.
 - The backend port stays reachable to local users unless the server itself
   requires a key (`backend_key_file`).
+- While the server is down, any local user can take a backend port above 1023,
+  pass for the server and be sent that key, by health checks as well. Use a port
+  below 1024 where that matters.
 - Keys are stored as SHA-256 hashes. The gate speaks plain HTTP: beyond
   loopback, put a TLS proxy in front.
 

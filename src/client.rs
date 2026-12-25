@@ -7,7 +7,9 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
+use hyper::header::{HeaderValue, AUTHORIZATION};
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
@@ -17,6 +19,27 @@ use crate::runner::{self, Runner};
 
 /// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
+
+/// One HTTP/1 request on a connection of its own. `key` is an `Authorization` header.
+pub async fn send(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    (method, host, path): (&str, &str, &str),
+    key: Option<&HeaderValue>,
+    body: Vec<u8>,
+) -> Result<hyper::Response<Incoming>> {
+    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(conn);
+    let mut req = hyper::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", host)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(body)))?;
+    if let Some(key) = key {
+        req.headers_mut().insert(AUTHORIZATION, key.clone());
+    }
+    Ok(send.send_request(req).await?)
+}
 
 pub async fn call(
     socket: &Path,
@@ -30,15 +53,7 @@ pub async fn call(
             socket.display()
         )
     })?;
-    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
-    let req = hyper::Request::builder()
-        .method(method)
-        .uri(path)
-        .header("host", "vramd")
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))?;
-    let res = send.send_request(req).await?;
+    let res = send(stream, (method, "vramd", path), None, body).await?;
     if res.status().is_success() {
         return Ok(res);
     }

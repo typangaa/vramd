@@ -51,8 +51,15 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         r.fail(format!("configuration {}: {e:#}", path.display()));
         Config::default()
     });
-    let enforced = system && helper_checks(&mut r).await;
-    node_checks(&mut r, dev, system, enforced);
+    let started = match system {
+        true => helper_checks(&mut r).await,
+        false => String::new(),
+    };
+    let always = always_let_in(&started);
+    node_checks(&mut r, dev, system, always.is_some());
+    if let Some(always) = always {
+        service_user_checks(&mut r, &config, &always).await;
+    }
     cgroup_checks(&mut r, system, config.daemon.pin_cpus);
     if system {
         user_checks(&mut r).await;
@@ -84,8 +91,8 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
     Ok(i32::from(r.failed))
 }
 
-/// Returns whether the helper was told to enforce device access.
-async fn helper_checks(r: &mut Report) -> bool {
+/// Returns how the helper is started.
+async fn helper_checks(r: &mut Report) -> String {
     let socket = Path::new(helper::RUN_DIR).join("sock");
     // Any answer will do: it serves only the vramd user.
     match std::os::unix::net::UnixStream::connect(&socket) {
@@ -97,11 +104,50 @@ async fn helper_checks(r: &mut Report) -> bool {
             "the helper does not answer ({e}): systemctl status vramd-helper"
         )),
     }
+    unit_property("ExecStart", "vramd-helper.service").await
+}
+
+async fn unit_property(property: &str, unit: &str) -> String {
     let shown = Command::new("systemctl")
-        .args(["show", "-p", "ExecStart", "--value", "vramd-helper.service"])
+        .args(["show", "-p", property, "--value", "--", unit])
         .output()
         .await;
-    shown.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("--enforce-devices"))
+    let text = shown.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    text.unwrap_or_default()
+}
+
+/// The `--always` users of a helper with this command line, if it enforces
+/// device access.
+fn always_let_in(command: &str) -> Option<Vec<&str>> {
+    let words: Vec<&str> = command.split([' ', '=']).collect();
+    let users = words.windows(2).filter(|w| w[0] == "--always");
+    (words.contains(&"--enforce-devices")).then(|| users.map(|w| w[1]).collect())
+}
+
+/// A server holds no lease, so enforcement shuts it out unless it runs as root.
+async fn service_user_checks(r: &mut Report, config: &Config, always: &[&str]) {
+    for s in &config.services {
+        let Control::Systemd { systemd, user } = &s.control else {
+            continue;
+        };
+        let user = match user {
+            Some(user) => user.clone(),
+            None => unit_property("User", systemd).await,
+        };
+        if shut_out(&user, always) {
+            r.warn(format!(
+                "service {:?} runs as {user}, who cannot open the cards: add --always {user} to the helper (see SECURITY.md for what that allows)",
+                s.name
+            ));
+        }
+    }
+}
+
+/// `user` as in a unit's `User=`: a name, a uid or nothing for root.
+fn shut_out(user: &str, always: &[&str]) -> bool {
+    let uid = |u: &str| entry("passwd", u, 2).unwrap_or_else(|| u.into());
+    let user = uid(user);
+    !user.is_empty() && user != "0" && always.iter().all(|a| uid(a) != user)
 }
 
 fn node_checks(r: &mut Report, dev: &Path, system: bool, enforced: bool) {
@@ -335,6 +381,30 @@ mod tests {
         assert_eq!(wrong.len(), 2, "{wrong:?}");
         assert!(wrong[0].contains("card 1 has only 16000 MiB"));
         assert!(wrong[1].contains("card 5 does not exist"));
+    }
+
+    #[test]
+    fn finds_service_users_that_enforcement_shuts_out() {
+        let line = |flags| format!("{{ path=/x ; argv[]=/x helper {flags} ; pid=0 }}");
+        assert_eq!(always_let_in(&line("--refuse-group sudo")), None);
+        let on = line("--always gdm --enforce-devices --always=daemon");
+        let always = always_let_in(&on).unwrap();
+        assert_eq!(always, ["gdm", "daemon"]);
+        // Root needs no grant; the others do, by name or uid.
+        for (user, out) in [
+            ("", false),
+            ("root", false),
+            ("0", false),
+            ("daemon", false),
+        ] {
+            assert_eq!(shut_out(user, &always), out, "{user}");
+        }
+        assert!(shut_out("nobody", &always) && shut_out("65534", &always));
+        assert!(!shut_out("1", &always) && !shut_out("daemon", &["1"]));
+        assert!(shut_out(
+            "daemon",
+            &always_let_in(&line("--enforce-devices")).unwrap()
+        ));
     }
 
     #[test]

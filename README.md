@@ -300,15 +300,18 @@ The health path needs no key.
 
 The backend port is still open to anyone on the machine. To close that, start
 the server with an API key of its own and give vramd the same key in
-`backend_key_file`.
+`backend_key_file`. vramd sends it with forwarded requests, health checks and
+HTTP resize hooks, and reads the file only when it starts.
 
 ### LLM servers in multi-user mode
 
 The admin describes them in `/etc/vramd/config.toml`; users cannot. The unit is
 a system unit, or a user's own with `control = { systemd = "llm.service",
-user = "alice" }`. The root helper starts and stops only units named in that
-file, which must be writable by root alone. `control = { command = ... }` is
-refused in this mode.
+user = "alice" }`. The root helper starts, stops and looks at only the units
+named in that file, which must be writable by root alone.
+`control = { command = ... }` is refused in this mode. With `--enforce-devices`,
+a server that does not run as root needs its user named with `--always`; see
+[SECURITY.md](SECURITY.md#multi-user-mode).
 
 A port that another program holds does not stop the daemon: that service shows as
 `unavailable` in `vramd status`, the rest works, and vramd keeps trying.
