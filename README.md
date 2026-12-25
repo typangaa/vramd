@@ -350,8 +350,9 @@ has users, cards and reasons, but no job names, commands or environments.
 The database `vramd.db` holds jobs, keys (hashed) and drains. Ended jobs and
 their logs are deleted after `history_days` (30; 0 keeps them). A job whose log
 passes `max_log` (1G; 0 for no limit) is stopped. If the database cannot be
-written (full disk), nothing new is accepted or started and `status` says so. A
-damaged database is refused, never replaced by an empty one.
+written (full disk), nothing new is accepted or started and `status` says so. If
+vramd itself dies meanwhile, a job it had just stopped shows as `failed`, without
+the reason. A damaged database is refused, never replaced by an empty one.
 
 `vramd admin backup FILE` writes a consistent copy while the daemon runs; FILE
 must not exist. It contains job environments, so keep it private. Logs are not

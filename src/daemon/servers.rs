@@ -139,6 +139,10 @@ impl Daemon {
     }
 
     pub(super) fn spawn_start(self: &Arc<Self>, index: usize, s: &mut Server, launch: bool) {
+        if launch {
+            // At full size from now on, even if it died shrunk while we were away.
+            self.forget_shrink(s);
+        }
         (s.active, s.busy) = (true, true);
         s.handle.set_state(Svc::Starting);
         tokio::spawn(self.clone().start_server(index, launch));
@@ -416,10 +420,6 @@ impl Daemon {
         match failed {
             None => {
                 s.detail.clear();
-                if launch {
-                    // Started afresh, whatever it was told before.
-                    self.forget_shrink(s);
-                }
                 s.handle.set_state(Svc::Running);
             }
             Some(why) => {
