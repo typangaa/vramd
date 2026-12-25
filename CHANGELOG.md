@@ -2,7 +2,7 @@
 
 ## 2.0.0 (not yet released)
 
-Read [Upgrading from 1.x](README.md#upgrading-from-1x) first.
+Read [Upgrading from 1.x](site/src/content/docs/upgrade-from-1x.md) first.
 
 Databases of development builds of 2.0 are not read: end all jobs with that
 build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
@@ -32,6 +32,7 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   `backend_key_file`, `response_timeout_s` (`504`).
 - Web interface with one-time login (`vramd web`), `public_url`. It also holds the
   documentation of the installed version, readable without a login.
+- Documentation site, built from the same pages as the web interface.
 - `vramd history` and `vramd admin backup`; `history_days`, `max_log`.
 - The expected start of a queued job (`vramd why`, `status --json`, web), where
   the jobs in its way have time limits.

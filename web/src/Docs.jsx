@@ -2,8 +2,7 @@ import { createElement, useEffect, useState } from 'react'
 import built from 'virtual:docs'
 import HowItWorks from './HowItWorks.jsx'
 
-const PAGES = [{ id: 'how-it-works', title: 'How it works', group: 'Start', text: '' }, ...built]
-  .map((p) => (p.id === 'vramd' ? { ...p, title: 'What vramd is' } : p))
+const PAGES = built
 const GROUPS = [...new Set(PAGES.map((p) => p.group))]
 export const docTitle = (id) => (PAGES.find((p) => p.id === id) ?? PAGES[0]).title
 

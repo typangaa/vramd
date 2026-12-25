@@ -1,0 +1,29 @@
+---
+const { data } = Astro.locals.starlightRoute.entry
+const { title = data.title, tagline, actions = [] } = data.hero || {}
+---
+<div class="vramd-hero not-content">
+  <div class="vramd-hero-copy">
+    <h1 id="_top" data-page-title>{title}</h1>
+    {tagline && <p class="vramd-tagline">{tagline}</p>}
+    {actions.length > 0 && (
+      <div class="vramd-actions">
+        {actions.map(({ link, text, variant }) => (
+          <a href={link} class:list={['vramd-btn', variant === 'primary' ? 'vramd-btn--primary' : 'vramd-btn--secondary']}>
+            {text}
+          </a>
+        ))}
+      </div>
+    )}
+  </div>
+
+  <section class="vramd-panel vramd-hero-terminal" aria-labelledby="terminal-heading">
+    <h2 id="terminal-heading">Queue a job, inspect why it waits, watch its output</h2>
+    <pre class="vramd-terminal"><code>{`$ vramd submit --vram 20G --requeue -- python train.py
+12
+$ vramd why 12
+job 12: queued, waiting for GPU memory
+score 1.00 (fair share 1.00, waiting 0.00)
+$ vramd logs 12 -f`}</code></pre>
+  </section>
+</div>
