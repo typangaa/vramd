@@ -1507,7 +1507,10 @@ fn a_log_too_large_kills_at_once_a_job_that_ignores_sigterm() {
 // fails while the file `broken` exists, and llm.service is always active.
 const SYSTEMD_RUN: &str = r#"#!/bin/sh
 dir=$(dirname "$0")
-for a; do case $a in --unit=*) unit=${a#--unit=} ;; esac; done
+for a; do case $a in
+  --unit=*) unit=${a#--unit=} ;;
+  TimeoutStopSec=*) echo "$a" >> "$dir/stop-timeouts" ;;
+esac; done
 while [ "$1" != -- ]; do shift; done; shift
 n=$#
 while [ $n -gt 0 ]; do
@@ -3105,4 +3108,227 @@ fn the_first_look_at_many_servers_feeds_the_watchdog() {
         fed += u32::from(said(&socket).as_deref() == Some("WATCHDOG=1"));
     }
     assert_eq!(fed, 3, "not fed between servers");
+}
+
+/// Ignores SIGTERM, so it lives for exactly its grace after being told to leave.
+const STUBBORN: &str = "trap '' TERM; echo up; sleep 30";
+const QUICK: &str = "[daemon]\ndashboard = ''\ngrace_s = 1\n";
+
+/// Submit a stubborn job and wait until its trap is in place.
+fn stubborn(d: &Daemon, flags: &[&str]) -> u64 {
+    let id = d.submit(flags, STUBBORN);
+    d.until("trap set", |_| {
+        d.output(&["logs", &id.to_string()]).1.contains("up")
+    });
+    id
+}
+
+fn state(d: &Daemon, id: u64) -> Value {
+    job(&d.status().unwrap(), id)["state"].clone()
+}
+
+#[test]
+fn a_job_has_its_own_grace_also_over_a_restart() {
+    let mut d = Daemon::start(QUICK);
+    let long = stubborn(&d, &["--no-gpu", "--grace", "6s"]);
+    let plain = stubborn(&d, &["--no-gpu"]);
+    for id in [long, plain] {
+        assert_eq!(d.output(&["cancel", &id.to_string()]).0, 0);
+    }
+    let start = Instant::now();
+    d.job_state(plain, "failed");
+    pause(2000);
+    d.restart("-KILL");
+    pause(1000);
+    assert_eq!(state(&d, long), "stopping");
+    d.job_state(long, "failed");
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "started again: {took:?}");
+}
+
+#[test]
+fn a_time_limit_and_preemption_give_the_jobs_own_grace() {
+    let d = Daemon::start(QUICK);
+    let timed = stubborn(&d, &["--gpu", "0", "--time", "1s", "--grace", "6s"]);
+    let polite = stubborn(&d, &["--gpu", "1", "--preemptible", "--grace", "6s"]);
+    let mut hold = d
+        .command()
+        .args(["hold", "--gpu", "1", "--", "true"])
+        .spawn()
+        .unwrap();
+    d.job_state(polite, "stopping");
+    d.job_state(timed, "stopping");
+    pause(3000);
+    assert_eq!(state(&d, timed), "stopping");
+    assert_eq!(state(&d, polite), "stopping");
+    assert!(hold.try_wait().unwrap().is_none(), "the card was not free");
+    assert!(hold.wait().unwrap().success());
+    d.job_state(polite, "failed");
+}
+
+#[test]
+fn an_attached_run_has_its_own_grace_and_keeps_what_is_left_of_it() {
+    let mut d = Daemon::start(QUICK);
+    let errors = d.path("run.err");
+    let mut run = d
+        .command()
+        .args(["run", "--gpu", "0", "--grace", "8s", "--", "sh", "-c"])
+        .arg("trap '' TERM; echo up; sleep 30")
+        .stdout(std::fs::File::create(d.path("run.out")).unwrap())
+        .stderr(std::fs::File::create(&errors).unwrap())
+        .spawn()
+        .unwrap();
+    d.until("trap set", |_| {
+        std::fs::read_to_string(d.path("run.out")).is_ok_and(|o| o.contains("up"))
+    });
+    assert_eq!(d.output(&["cancel", "1"]).0, 0);
+    let start = Instant::now();
+    pause(3000);
+    d.restart("-KILL");
+    assert!(run.try_wait().unwrap().is_none(), "killed early");
+    run.wait().unwrap();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "grace began anew: {took:?}");
+    let said = std::fs::read_to_string(errors).unwrap();
+    // Told again after the restart, but only of what was left.
+    assert_eq!(said.matches("stopping in").count(), 2, "{said}");
+    assert_eq!(said.matches("stopping in 8s").count(), 1, "{said}");
+}
+
+#[test]
+fn a_long_grace_needs_to_be_allowed() {
+    let refused = |d: &Daemon, grace: &str| {
+        let args = ["submit", "--no-gpu", "--ram", "100M", "--grace", grace];
+        d.output(&[&args[..], &["--", "true"]].concat()).0 != 0
+    };
+    let d = Daemon::start(QUICK);
+    assert!(!refused(&d, "10m"));
+    assert!(refused(&d, "601s"));
+    assert!(refused(&d, "0s"));
+    let d = Daemon::start(&format!("{QUICK}[limits]\nmax_grace = '1h'\n"));
+    assert!(!refused(&d, "1h"));
+    assert!(refused(&d, "3601s"));
+    // The daemon's own grace is always allowed.
+    let d = Daemon::start(&format!("{PLAIN}[limits]\nmax_grace = '1s'\n"));
+    assert!(!refused(&d, "2s"));
+    assert!(refused(&d, "3s"));
+    std::fs::write(d.path("config.toml"), "[limits]\nmax_grace = '2h'\n").unwrap();
+    assert_ne!(d.output(&["check-config"]).0, 0);
+}
+
+#[test]
+fn systemd_is_told_the_jobs_own_grace() {
+    let tools = [("systemd-run", SYSTEMD_RUN), ("systemctl", SYSTEMCTL)];
+    let d = Daemon::start_with(PLAIN, &tools);
+    let id = d.submit(&["--no-gpu", "--grace", "45s"], "true");
+    d.job_state(id, "done");
+    let told = std::fs::read_to_string(d.path("bin/stop-timeouts")).unwrap();
+    assert_eq!(told, "TimeoutStopSec=45\n");
+}
+
+/// What the scheduler expects to be free, and when, counts each job's grace.
+#[test]
+fn backfill_counts_each_jobs_own_grace() {
+    let config = format!("{QUICK}[limits]\nmax_grace = '1h'\n");
+    // A holder's grace moves the start of what waits for it further away, so
+    // that something longer fits in front.
+    let d = Daemon::start(&config);
+    d.submit(
+        &["--gpu", "0", "--time", "100s", "--grace", "200s"],
+        "sleep 30",
+    );
+    d.submit(&["--gpu", "0,1"], "true");
+    let short = d.submit(&["--gpu", "1", "--time", "150s"], "true");
+    d.job_state(short, "done");
+    // Also while it is stopping.
+    let d = Daemon::start(&config);
+    let a = stubborn(&d, &["--gpu", "0", "--grace", "200s"]);
+    d.submit(
+        &["--gpu", "1", "--vram", "10G", "--time", "100s"],
+        "sleep 30",
+    );
+    assert_eq!(d.output(&["cancel", &a.to_string()]).0, 0);
+    d.submit(&["--gpu", "0,1"], "true");
+    let short = d.submit(&["--gpu", "1", "--vram", "10G", "--time", "150s"], "true");
+    d.job_state(short, "done");
+    // A waiter's grace makes it too long to run in front.
+    let d = Daemon::start(&config);
+    d.submit(&["--gpu", "0", "--time", "100s"], "sleep 30");
+    d.submit(&["--gpu", "0,1"], "true");
+    let long = d.submit(&["--gpu", "1", "--time", "60s", "--grace", "300s"], "true");
+    pause(1500);
+    assert_eq!(state(&d, long), "queued");
+}
+
+#[test]
+fn a_whole_array_is_cancelled_at_once() {
+    let d = Daemon::start(PLAIN);
+    probed(&d);
+    let array = |spec: &str| {
+        let script = "echo $VRAMD_ARRAY_INDEX >> ran; [ $VRAMD_ARRAY_INDEX = 0 ] || sleep 30";
+        d.submit(&["--no-gpu", "--array", spec], script)
+    };
+    let ran = || std::fs::read_to_string(d.path("ran")).unwrap_or_default();
+    let ended = |ids: std::ops::Range<u64>| {
+        d.until("array over", |s| {
+            ids.clone()
+                .all(|id| !["queued", "running"].contains(&job(s, id)["state"].as_str().unwrap()))
+        });
+    };
+    // One running, the rest queued: none of those starts in its place.
+    let first = array("1-4%1");
+    d.job_state(first, "running");
+    d.until("it ran", |_| ran() == "1\n");
+    let cancel = |id: u64| d.output(&["cancel", "--array", &id.to_string()]).0;
+    assert_eq!(cancel(first), 0);
+    ended(first..first + 4);
+    pause(500);
+    assert_eq!(ran(), "1\n");
+    assert_ne!(cancel(first), 0, "all have ended");
+
+    // By a task that is not the first, after the first has ended; others stay.
+    let other = d.submit(&["--no-gpu"], "sleep 30");
+    let first = array("0-2");
+    d.job_state(first, "done");
+    d.job_state(first + 2, "running");
+    assert_eq!(cancel(first + 2), 0);
+    ended(first..first + 3);
+    assert_eq!(state(&d, first), "done");
+    assert_eq!(state(&d, other), "running");
+    assert_ne!(cancel(other), 0, "not an array");
+    assert_eq!(state(&d, other), "running");
+
+    // Only its owner or an admin, told as for a job that never was.
+    let body = r#"{"kind":"submit","name":"a","class":"batch","array":[0,1,2],"cmd":["sleep","30"],"cwd":"/","request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
+    let id = request(&d, ALICE, "POST", "/v1/jobs", body);
+    let id: u64 = serde_json::from_str::<Value>(id.split_once('\n').unwrap().1).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let delete =
+        |uid, id: u64| request(&d, uid, "DELETE", &format!("/v1/jobs/{id}?array=true"), "");
+    let none = delete(BOB, 999);
+    assert!(none.contains("no such job"), "{none}");
+    assert_eq!(delete(BOB, id), none);
+    assert_eq!(delete(BOB, id + 1), none);
+    assert!(delete(ALICE, id + 1).starts_with("HTTP/1.1 204"));
+    ended(id..id + 2);
+}
+
+#[test]
+fn the_web_interface_cancels_a_whole_array() {
+    let site = Site::start();
+    let body = r#"{"kind":"submit","name":"a","class":"batch","array":[0,1,1],"cmd":["sleep","30"],"cwd":"/","request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
+    assert!(request(&site.d, ALICE, "POST", "/v1/jobs", body).contains("\"id\":1"));
+    let (alice, bob) = (site.login(ALICE), site.login(BOB));
+    let (_, task) = site.get(&alice, "/api/jobs/2");
+    let task: Value = serde_json::from_str(&task).unwrap();
+    assert_eq!(task["array_id"], "1", "{task}");
+    let path = "/api/jobs/2/cancel?array=true";
+    assert_eq!(status_of(&site.post(&bob, path, "")), "404");
+    assert_eq!(status_of(&site.post(&alice, path, "")), "200");
+    site.d.until("both over", |s| {
+        [1, 2]
+            .iter()
+            .all(|&id| job(s, id)["state"] != "queued" && job(s, id)["state"] != "running")
+    });
 }

@@ -261,6 +261,9 @@ struct Wanted {
     limits: Limits,
     #[serde(default)]
     gpus: Vec<u32>,
+    /// Not a column, so that databases without it stay readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grace_s: Option<u64>,
 }
 
 pub struct Store {
@@ -326,6 +329,7 @@ impl Store {
             requeue: ask.requeue,
             limits: new.limits.clone(),
             gpus: Vec::new(),
+            grace_s: ask.grace_s,
         })?;
         let client = new.client.as_ref().map(json).transpose()?;
         let tx = self.conn.transaction()?;
@@ -388,66 +392,19 @@ impl Store {
     /// Move a job to another state, or fail without changing anything if that
     /// move is not allowed (so nothing starts twice). Fsyncs.
     pub fn transition(&mut self, id: u64, c: &Change) -> Result<()> {
+        self.apply(&[(id, Some(c.clone()))])
+    }
+
+    /// Several transitions, and for `None` a note that a job being stopped was
+    /// also cancelled: all of them or none. Fsyncs once.
+    pub fn apply(&mut self, changes: &[(u64, Option<Change>)]) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let (from, spec, wanted): (String, i64, String) = tx
-            .query_row(
-                "SELECT state, spec_id, request FROM job WHERE id = ?1",
-                [id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .with_context(|| format!("no job {id}"))?;
-        if !parse::<State>(&from)?.may_become(c.state) {
-            bail!("job {id} is {from}, cannot become {}", word(&c.state)?);
-        }
-        let starting = c.state == State::Running;
-        tx.execute(
-            "UPDATE job SET state = ?2, detail = ?3, exit = ?4, \
-             cancelled = cancelled OR ?5 WHERE id = ?1",
-            params![id, word(&c.state)?, c.detail, c.exit, c.cancelled],
-        )?;
-        if starting {
-            let mut wanted: Wanted = serde_json::from_str(&wanted)?;
-            let cpus = wanted.request.cpus;
-            wanted.gpus = c.gpus.clone();
-            wanted.limits = c.limits.clone();
-            tx.execute(
-                "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5, \
-                 started_mono = ?6 WHERE id = ?1",
-                params![
-                    id,
-                    c.at,
-                    json(&c.gpu_uuids)?,
-                    c.cost_rate,
-                    json(&wanted)?,
-                    c.mono
-                ],
-            )?;
-            tx.execute(
-                "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL)",
-                params![id, c.at, c.gpu_uuids.len(), cpus, c.cost_rate],
-            )?;
-        } else if c.state == State::Stopping {
-            tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.mono])?;
-        } else {
-            tx.execute(
-                "UPDATE run SET ended = ?2, secs = ifnull(max(0, ?3 - (SELECT started_mono \
-                 FROM job WHERE id = ?1)), secs) WHERE job_id = ?1 AND ended IS NULL",
-                [id, c.at, c.mono],
-            )?;
-            if c.state == State::Queued {
-                tx.execute(
-                    "UPDATE job SET started = NULL, stopping = NULL, gpu_uuids = '[]' \
-                     WHERE id = ?1",
-                    [id],
-                )?;
-            } else {
-                tx.execute(
-                    "UPDATE job SET ended = ?2, \
-                     end_seq = (SELECT ifnull(max(end_seq), 0) + 1 FROM job) WHERE id = ?1",
-                    [id, c.at],
-                )?;
-                forget_env(&tx, spec)?;
+        for (id, change) in changes {
+            match change {
+                Some(c) => transition(&tx, *id, c)?,
+                None => {
+                    tx.execute("UPDATE job SET cancelled = 1 WHERE id = ?1", [id])?;
+                }
             }
         }
         tx.commit()?;
@@ -472,13 +429,6 @@ impl Store {
             "BEGIN; UPDATE run SET secs = ifnull(secs, 0) WHERE ended IS NULL;
              UPDATE job SET started_mono = NULL; COMMIT;",
         )?;
-        Ok(())
-    }
-
-    /// Note that a job being stopped was also cancelled. Fsyncs.
-    pub fn cancel(&mut self, id: u64) -> Result<()> {
-        self.conn
-            .execute("UPDATE job SET cancelled = 1 WHERE id = ?1", [id])?;
         Ok(())
     }
 
@@ -828,6 +778,71 @@ fn check(path: &Path) -> Result<Connection> {
     Ok(conn)
 }
 
+fn transition(tx: &Transaction, id: u64, c: &Change) -> Result<()> {
+    let (from, spec, wanted): (String, i64, String) = tx
+        .query_row(
+            "SELECT state, spec_id, request FROM job WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .with_context(|| format!("no job {id}"))?;
+    if !parse::<State>(&from)?.may_become(c.state) {
+        bail!("job {id} is {from}, cannot become {}", word(&c.state)?);
+    }
+    let starting = c.state == State::Running;
+    tx.execute(
+        "UPDATE job SET state = ?2, detail = ?3, exit = ?4, \
+         cancelled = cancelled OR ?5 WHERE id = ?1",
+        params![id, word(&c.state)?, c.detail, c.exit, c.cancelled],
+    )?;
+    if starting {
+        let mut wanted: Wanted = serde_json::from_str(&wanted)?;
+        let cpus = wanted.request.cpus;
+        wanted.gpus = c.gpus.clone();
+        wanted.limits = c.limits.clone();
+        tx.execute(
+            "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5, \
+             started_mono = ?6 WHERE id = ?1",
+            params![
+                id,
+                c.at,
+                json(&c.gpu_uuids)?,
+                c.cost_rate,
+                json(&wanted)?,
+                c.mono
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO run VALUES (?1, ?2, NULL, ?3, ?4, ?5, NULL)",
+            params![id, c.at, c.gpu_uuids.len(), cpus, c.cost_rate],
+        )?;
+    } else if c.state == State::Stopping {
+        tx.execute("UPDATE job SET stopping = ?2 WHERE id = ?1", [id, c.mono])?;
+    } else {
+        tx.execute(
+            "UPDATE run SET ended = ?2, secs = ifnull(max(0, ?3 - (SELECT started_mono \
+             FROM job WHERE id = ?1)), secs) WHERE job_id = ?1 AND ended IS NULL",
+            [id, c.at, c.mono],
+        )?;
+        if c.state == State::Queued {
+            tx.execute(
+                "UPDATE job SET started = NULL, stopping = NULL, gpu_uuids = '[]' \
+                 WHERE id = ?1",
+                [id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE job SET ended = ?2, \
+                 end_seq = (SELECT ifnull(max(end_seq), 0) + 1 FROM job) WHERE id = ?1",
+                [id, c.at],
+            )?;
+            forget_env(tx, spec)?;
+        }
+    }
+    Ok(())
+}
+
 /// Once no task needs it, drop the environment (it may hold secrets) and all but
 /// the head of the command, so that what has ended cannot fill the disk.
 fn forget_env(tx: &Transaction, spec: i64) -> Result<()> {
@@ -885,6 +900,7 @@ fn read_job(r: &Row) -> Result<Job> {
             preemptible: wanted.preemptible,
             requeue: wanted.requeue,
             time_s: r.get("time_limit_s")?,
+            grace_s: wanted.grace_s,
             after: Vec::new(),
             array: None,
             cmd: serde_json::from_str(&text("cmd")?)?,
@@ -941,6 +957,7 @@ mod tests {
                 preemptible: true,
                 requeue: true,
                 time_s: Some(60),
+                grace_s: Some(300),
                 after: Vec::new(),
                 array: None,
                 cmd: vec!["python".into(), "x.py".into()],
@@ -996,6 +1013,8 @@ mod tests {
         assert_eq!(job.ask.request.cpus, 4);
         assert_eq!(job.limits.cpu_list, [1, 2]);
         assert_eq!(job.gpu_uuids, ["GPU-a", "GPU-b"]);
+        // Kept, also over the start which rewrites that column.
+        assert_eq!(job.ask.grace_s, Some(300));
         s.transition(id, &to(State::Done, 30)).unwrap();
         let job = s.job(id).unwrap().unwrap();
         assert_eq!(job.ended, Some(30));
@@ -1016,6 +1035,18 @@ mod tests {
             cmd[0].starts_with("[\"xxx") && cmd[0].len() == 4096,
             "{cmd:.40?}"
         );
+    }
+
+    #[test]
+    fn several_changes_are_recorded_together_or_not_at_all() {
+        let (_dir, mut s) = fresh();
+        let a = s.insert(&new_job("a")).unwrap()[0];
+        let b = s.insert(&new_job("b")).unwrap()[0];
+        let cancel = |id| (id, Some(to(State::Cancelled, 1)));
+        assert!(s.apply(&[cancel(a), cancel(999)]).is_err());
+        assert_eq!(s.job(a).unwrap().unwrap().state, State::Queued);
+        s.apply(&[cancel(a), cancel(b)]).unwrap();
+        assert!(s.live().unwrap().is_empty());
     }
 
     #[test]

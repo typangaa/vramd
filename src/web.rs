@@ -199,6 +199,7 @@ fn job(r: &store::Job) -> Value {
         "gpus": r.gpus, "vram_mib": q.vram_mib, "ram_mib": q.ram_mib, "cpus": q.cpus, "detail": r.detail,
         "submitted_at": r.created, "started_at": r.started, "ended_at": r.ended,
         "time_limit_s": r.time_limit_s, "estimated_start_at": r.estimated_start_at(),
+        "array_id": r.array.map(|a| a.id.to_string()),
     })
 }
 
@@ -210,6 +211,7 @@ struct Q {
     limit: Option<u32>,
     offset: Option<u64>,
     days: Option<u64>,
+    array: Option<bool>,
 }
 
 async fn jobs(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
@@ -240,8 +242,11 @@ async fn detail(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
     Ok(Json(v))
 }
 
-async fn cancel(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
-    done(d.cancel(&who.0.caller, id))
+async fn cancel(State(d): App, who: Who, Path(id): Path<u64>, Query(q): Query<Q>) -> Out {
+    done(match q.array {
+        Some(true) => d.cancel_array(&who.0.caller, id),
+        _ => d.cancel(&who.0.caller, id),
+    })
 }
 
 /// A piece of the log as text, cut where a character ends so that the next one

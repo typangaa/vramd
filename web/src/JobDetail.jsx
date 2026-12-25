@@ -31,7 +31,12 @@ export default function JobDetail({ id }) {
                 <strong>{detailLabel(job.state)}:</strong> {job.detail}
               </p>
             )}
-            {canCancel(job) && <p><CancelButton job={job} action={action} /></p>}
+            {canCancel(job) && (
+              <div>
+                <CancelButton job={job} action={action} />{' '}
+                {job.array_id && <CancelButton job={job} action={action} array />}
+              </div>
+            )}
             <Facts job={job} />
             {job.kind === 'submit' && <Log path={`${path}/log`} />}
           </>
@@ -46,6 +51,7 @@ function Facts({ job }) {
   const facts = [
     ['User', job.user],
     ['Kind', `${job.kind}, ${job.class}`],
+    ...(job.array_id ? [['Array', job.array_id]] : []),
     ['GPUs', job.gpus.join(', ') || '—'],
     ['VRAM', vram(job)],
     ['RAM', size(job.ram_mib)],

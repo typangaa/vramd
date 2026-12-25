@@ -571,11 +571,11 @@ impl Daemon {
     fn holders(&self, inner: &Inner, usage: &HashMap<String, Usage>) -> Vec<Holder> {
         let snap = &inner.snapshot;
         let mut holders = Vec::new();
-        let grace = self.config.daemon.grace_s;
         let left =
             |total: u64, at: Option<Instant>| Some(total.saturating_sub(at?.elapsed().as_secs()));
         for job in inner.jobs.values().filter(|j| j.rec.state.holds()) {
             let unit = job.unit();
+            let grace = self.grace_s(&job.rec);
             let limit = job.rec.time_limit_s.map(|t| t.saturating_add(grace));
             let ends_s = match job.rec.state {
                 State::Stopping => left(grace, job.stop_since),
@@ -647,7 +647,6 @@ impl Daemon {
                     && !inner.reaping.contains(&j.rec.id)
             })
         };
-        let grace = self.config.daemon.grace_s;
         let score = limits::scorer(inner);
         let mut waiters: Vec<Waiter> = queued()
             .map(|j| Waiter {
@@ -658,7 +657,7 @@ impl Daemon {
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
                 score: score(&j.rec).total,
-                time_s: j.rec.time_limit_s.map(|t| t.saturating_add(grace)),
+                time_s: (j.rec.time_limit_s).map(|t| t.saturating_add(self.grace_s(&j.rec))),
                 user: j.rec.uid,
                 quota: inner.limits[&j.rec.uid].quota.clone(),
                 array: j.rec.array.map(|a| (a.id, a.limit)),
@@ -926,7 +925,7 @@ impl Daemon {
             env: &env,
             log: &log,
             exit_file: &exit_file,
-            grace: Duration::from_secs(self.config.daemon.grace_s),
+            grace: Duration::from_secs(self.grace_s(&rec)),
         };
         // Nothing starts on a machine that is going down: it stays queued.
         let mut result = None;

@@ -64,15 +64,17 @@ export function useAction(after) {
   return { run, error, busy }
 }
 
-export function CancelButton({ job, action }) {
+// With `array`, every unfinished task of the job's array.
+export function CancelButton({ job, action, array = false }) {
   const [asking, setAsking] = useState(false)
+  const what = array ? `array ${job.array_id}` : `job ${job.id}`
   return (
     <>
       <button type="button" className="danger" disabled={action.busy} onClick={() => setAsking(true)}
-        aria-label={`Cancel job ${job.id}`}>Cancel</button>
+        aria-label={`Cancel ${what}`}>{array ? 'Cancel array' : 'Cancel'}</button>
       {asking && (
-        <Confirm title={`Cancel job ${job.id}?`} action="Cancel job" onClose={() => setAsking(false)}
-          onConfirm={() => action.run(`jobs/${encodeURIComponent(job.id)}/cancel`)}>
+        <Confirm title={`Cancel ${what}?`} action={array ? 'Cancel all tasks' : 'Cancel job'} onClose={() => setAsking(false)}
+          onConfirm={() => action.run(`jobs/${encodeURIComponent(job.id)}/cancel${array ? '?array=true' : ''}`)}>
           <p className="wrap">{job.name}</p>
         </Confirm>
       )}

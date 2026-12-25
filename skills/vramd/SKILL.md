@@ -37,11 +37,13 @@ queued and running (`detail` says why a job waits or how it ended).
   must be that card.
 - `--after ok:ID` (submit) waits for a job of yours; `--array 0-9%2` runs tasks
   (`$VRAMD_ARRAY_INDEX`) two at a time. Each task is a job of its own, with ids
-  counting up from the one printed; `cancel` ends one task, `wait --array`
-  waits for all.
+  counting up from the one printed; `cancel` ends one task, `cancel --array ID`
+  all unfinished ones, and `wait --array` waits for all.
 - `--time 2h` sets a time limit; the job is stopped when it ends (state
   `timeout`). A user's limits may refuse a request: read the message.
-- `--requeue` (submit) for work that can restart from a checkpoint.
+- `--requeue` (submit) for work that can restart from a checkpoint. If saving
+  one after SIGTERM takes more than 30 s, say so with `--grace 5m` (10m at most
+  unless the admin allows more); do not ask for more than saving needs.
 - Do not set `CUDA_VISIBLE_DEVICES` yourself; the job receives it. Do not pass
   `--class interactive` for your own jobs; that class is for a person waiting.
 

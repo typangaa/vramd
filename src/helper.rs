@@ -411,7 +411,7 @@ impl Helper {
                 check_grant(&grant, false)?;
                 spec.check()?;
                 // systemd reads a stop timeout of 0 as "wait for ever".
-                if !(1..=3600).contains(&grace_s) {
+                if !(1..=crate::policy::MAX_GRACE_S).contains(&grace_s) {
                     bail!("grace out of range");
                 }
                 let devices = self.devices(&grant.gpus)?;

@@ -147,7 +147,7 @@ impl Runner {
                     gpus: rec.gpu_uuids.clone(),
                     limits: limits.clone(),
                 },
-                grace_s: job.grace.as_secs().clamp(1, 3600),
+                grace_s: job.grace.as_secs().clamp(1, crate::policy::MAX_GRACE_S),
                 spec: Spec {
                     argv: asked.cmd.clone(),
                     cwd: asked.cwd.clone(),

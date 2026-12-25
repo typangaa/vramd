@@ -22,6 +22,8 @@ pub struct Limits {
     pub default_time_s: Option<u64>,
     /// Bounds `hold` and interactive jobs.
     pub max_hold_s: Option<u64>,
+    /// Longest `--grace`; see [`grace_ceiling`].
+    pub max_grace_s: Option<u64>,
     /// Card-hours per window. 0 means no limit.
     pub gpu_hours: f64,
     pub window_days: u32,
@@ -38,6 +40,7 @@ impl Default for Limits {
             max_time_s: None,
             default_time_s: None,
             max_hold_s: None,
+            max_grace_s: None,
             gpu_hours: 0.0,
             window_days: 30,
             interactive: true,
@@ -104,6 +107,18 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
 /// Why the quota rules `req` out even for someone who holds nothing.
 pub fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
     quota_block(quota, Tally::default(), req).map(|w| w.replace("waiting: at", "never fits: above"))
+}
+
+/// No grace is longer, whatever is configured: the helper refuses more.
+pub const MAX_GRACE_S: u64 = 3600;
+/// `max_grace` when it is not configured.
+const DEFAULT_MAX_GRACE_S: u64 = 600;
+
+/// The longest grace a user may ask for. A job told to leave keeps its cards
+/// for up to that long. The daemon's own `grace_s` is always allowed.
+pub fn grace_ceiling(limits: &Limits, grace_s: u64) -> u64 {
+    let max = limits.max_grace_s.unwrap_or(DEFAULT_MAX_GRACE_S);
+    max.max(grace_s).min(MAX_GRACE_S)
 }
 
 /// Check a submission against its owner's limits. Returns the time limit to

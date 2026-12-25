@@ -161,3 +161,16 @@ id=$(ssubmit alice --no-gpu -- sh -c 'echo one; sleep 1; echo two')
 eq "follow" "$(sys alice logs -f "$id")" "one
 two"
 wait_for "units reaped" no_units
+
+# A job's own grace is what its unit gets, through the helper; a whole array ends.
+id=$(ssubmit alice --no-gpu --grace 20s -- sleep 600)
+swait "$id" running
+stop_timeout() { [ "$(systemctl show -p TimeoutStopUSec --value "vramd-job-$1.service")" = 20s ]; }
+wait_for "its grace" stop_timeout "$id"
+sys alice cancel "$id"
+swait "$id" cancelled
+id=$(ssubmit alice --no-gpu --array 0-3%2 -- sleep 600)
+swait "$((id + 1))" running
+sys alice cancel --array "$((id + 3))"
+for task in 0 1 2 3; do swait "$((id + task))" cancelled; done
+wait_for "units reaped" no_units

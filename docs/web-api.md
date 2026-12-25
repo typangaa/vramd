@@ -43,7 +43,7 @@ Where the daemon differs from the draft below:
 
 1. **Overview**: each GPU (used and total VRAM, utilisation, temperature and power draw, what holds it, drained state and reason), RAM, CPUs,
    LLM services.
-2. **Jobs**: list with state filter and paging; cancel (with confirm); detail with resources, times and the reason it
+2. **Jobs**: list with state filter and paging; cancel (with confirm; one job or, from its detail, its whole array); detail with resources, times and the reason it
    waits or ended; live log tail.
 3. **Usage**: GPU-hours and CPU-hours per day; for admins, per user with share and fair-share factor.
 4. **Admin** (only when `admin` is true): drain and resume a GPU.
@@ -95,11 +95,12 @@ service is shrunk and 0 when stopped.
   {"id": "12", "user": "alice", "name": "render-a", "kind": "submit", "class": "batch", "state": "running",
    "gpus": [0], "vram_mib": 18432, "ram_mib": 8192, "cpus": 4, "detail": "",
    "submitted_at": 1796990000, "started_at": 1796990010, "ended_at": null, "time_limit_s": 14400,
-   "estimated_start_at": null}
+   "estimated_start_at": null, "array_id": null}
  ],
  "next_before": null}
 ```
 - `id` is a string of digits.
+- `array_id`: for a task of a job array, the id of its first task (a string); else `null`.
 - `kind`: `run`, `submit`, `hold`. `class`: `interactive`, `batch`.
 - `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
 - `detail`: why it waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`). A running job has none unless it holds clearly more VRAM than declared (`using 14200 MiB of 8192 MiB declared`).
@@ -107,8 +108,9 @@ service is shrunk and 0 when stopped.
 ### `GET /api/jobs/{id}`
 One job object, plus `"cmd": ["python", "x.py"]` and `"cwd": "/home/alice"`.
 
-### `POST /api/jobs/{id}/cancel`
-Returns `{}`; 409 if already ended.
+### `POST /api/jobs/{id}/cancel?array=true`
+Returns `{}`; 409 if already ended. With `array=true` (optional), cancels every unfinished task of the array that
+`id` leads or belongs to; 400 if `id` is not part of an array.
 
 ### `GET /api/jobs/{id}/log?offset=<bytes>`
 ```json
