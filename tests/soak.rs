@@ -499,6 +499,11 @@ fn api(sock: &Path, method: &str, path: &str) -> Option<(u16, String, Duration)>
     Some((code, body, start.elapsed()))
 }
 
+/// The JSON object in a chunked body.
+fn parse(body: &str) -> Option<Value> {
+    serde_json::from_str(&body[body.find('{')?..=body.rfind('}')?]).ok()
+}
+
 /// The history, every page of it.
 fn history(sock: &Path) -> Option<BTreeMap<u64, Value>> {
     let mut all = BTreeMap::new();
@@ -530,6 +535,8 @@ struct Sub {
     time: bool,
     after: Vec<(bool, u64)>,
     cancelled: bool,
+    /// The daemon died before it could record that it was stopping this job.
+    unrecorded: bool,
     interactive: bool,
     canary: bool,
 }
@@ -690,8 +697,9 @@ impl Episode {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().to_string()
         };
-        let listen = free_port();
+        // Bound first, or it could be given the port meant for `listen`.
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listen = free_port();
         let backend_addr = backend.local_addr().unwrap().to_string();
         let d = dir.display();
         let control = if systemd {
@@ -1062,6 +1070,23 @@ impl Episode {
     fn kill_daemon(&mut self, totals: &mut Totals) {
         totals.kills += 1;
         self.shared.event("kill daemon");
+        // What it cannot write dies with it, and only it can say what that is.
+        let status = api(&self.sock(), "GET", "/v1/status").and_then(|s| parse(&s.1));
+        let status = status.unwrap_or_default();
+        let error = status["error"].as_str().unwrap_or_default();
+        if error.starts_with("cannot write the database") {
+            for job in status["jobs"].as_array().into_iter().flatten() {
+                let why = job["detail"].as_str().unwrap_or_default();
+                let told = ["cancelled", "preempted", "time limit"];
+                if job["state"] == "queued" || !told.iter().any(|t| why.starts_with(t)) {
+                    continue;
+                }
+                if let Some(sub) = job["id"].as_u64().and_then(|id| self.acked.get_mut(&id)) {
+                    sub.unrecorded = true;
+                    self.shared.event(&format!("unrecorded {job}"));
+                }
+            }
+        }
         self.shared.generation.fetch_add(1, SeqCst);
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
@@ -1078,6 +1103,7 @@ impl Episode {
             if let Some(sub) = self.acked.get_mut(&id) {
                 sub.cancelled = true;
             }
+            self.shared.event(&format!("cancel {id}: {code}"));
             totals.cancels += u64::from(code == 204);
         }
     }
@@ -1384,9 +1410,11 @@ impl Episode {
                     } else if detail.starts_with("client went away") {
                         kind != "submit"
                     } else {
-                        // Its own writes hit the full disk: nobody can know.
+                        // Its own writes, or the daemon's, hit the full disk: nobody
+                        // can know.
                         let exit = self.shared.dir.join(format!("state/jobs/{id}.exit"));
-                        detail == "killed" && std::fs::metadata(exit).is_ok_and(|m| m.len() == 0)
+                        let exit = std::fs::metadata(exit).map(|m| m.len());
+                        detail == "killed" && (exit.is_ok_and(|len| len == 0) || sub.unrecorded)
                     }
                 }
                 "cancelled" => sub.cancelled,

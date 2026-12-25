@@ -1,5 +1,6 @@
 //! The real binary, with a fake machine and plain processes instead of systemd.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -95,7 +96,8 @@ impl Daemon {
             }
             assert!(
                 start.elapsed() < Duration::from_secs(20),
-                "timed out: {what}: {status:?}"
+                "timed out: {what}: {status:?}, log: {}",
+                std::fs::read_to_string(self.path("daemon.log")).unwrap_or_default()
             );
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -254,9 +256,22 @@ fn with_server(backend: &str, listen: &str) -> String {
     )
 }
 
+/// Never the same one twice: a config that listens on one address twice is refused.
 fn free_port() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
+    static GIVEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    loop {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        if GIVEN.lock().unwrap().insert(addr.clone()) {
+            return addr;
+        }
+    }
+}
+
+#[test]
+fn free_ports_are_not_given_twice() {
+    let ports: BTreeSet<String> = (0..1000).map(|_| free_port()).collect();
+    assert_eq!(ports.len(), 1000);
 }
 
 fn backend() -> String {
@@ -974,11 +989,10 @@ fn file_limit(d: &Daemon, bytes: libc::rlim_t) {
     assert_eq!(r, 0, "prlimit");
 }
 
-#[test]
-fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
+/// A daemon whose writes past the file limit fail instead of killing it.
+fn start_limitable() -> Daemon {
     let mut d = Daemon::start(PLAIN);
     kill9(&mut d);
-    // Ignored, so that a write past the limit fails instead of killing.
     let inner = command(d.dir.path());
     let mut shell = Command::new("sh");
     shell
@@ -992,6 +1006,35 @@ fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
     }
     d.child = shell.spawn().unwrap();
     d.until("daemon up", |_| true);
+    d
+}
+
+#[test]
+fn a_cancel_that_a_full_disk_kept_from_being_recorded_is_lost_with_the_daemon() {
+    let mut d = start_limitable();
+    let id = d.submit(
+        &["--no-gpu"],
+        "trap '' TERM; echo up; sleep 30 & wait; wait",
+    );
+    d.until("started", |_| {
+        d.output(&["logs", &id.to_string()]).1.contains("up")
+    });
+    file_limit(&d, 0);
+    assert_eq!(d.output(&["cancel", &id.to_string()]).0, 2);
+    let s = d.until("killed", |s| job(s, id)["state"] == "failed");
+    assert_eq!(job(&s, id)["detail"], "cancelled");
+    // Nothing on disk says why it ended, so nothing is made up.
+    d.restart("-KILL");
+    let past = history(&d, &[]);
+    assert_eq!(
+        (&past[0]["state"], &past[0]["detail"]),
+        (&"failed".into(), &"killed".into())
+    );
+}
+
+#[test]
+fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
+    let mut d = start_limitable();
     let running = d.submit(&["--gpu", "0"], "echo up; exec sleep 30");
     let queued = d.submit(&["--gpu", "0"], "true");
     d.job_state(running, "running");
@@ -1478,6 +1521,36 @@ fn a_shrunk_server_is_known_after_restarts() {
         pause(500);
     }
     assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn a_server_started_again_after_a_daemon_restart_counts_at_full_size() {
+    let (mut d, llm, _listen) = elastic(Mood::Works);
+    let id = job_beside(&d, 1);
+    d.until("small", |s| {
+        job(s, id)["state"] == "running" && size(s) < FULL
+    });
+    // It dies while no daemon is there to see it.
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    pause(1500);
+    for file in ["sick", "bin/stopped"] {
+        std::fs::write(d.path(file), "").unwrap();
+    }
+    std::fs::copy(d.path("down.json"), d.path("probe.json")).unwrap();
+    // Loading: started, but not yet seen on the card.
+    std::fs::copy(d.path("down.json"), d.path("up.json")).unwrap();
+    d.child = spawn(d.dir.path());
+    let starting = |s: &Value| s["services"][0]["state"] == "starting";
+    let s = d.until("starting", starting);
+    assert_eq!(size(&s), FULL);
+    let id = job_beside(&d, 1);
+    pause(1500);
+    let s = d.status().unwrap();
+    assert!(starting(&s) && job(&s, id)["state"] == "queued", "{s}");
+    llm.report(FULL);
+    std::fs::remove_file(d.path("sick")).unwrap();
+    d.job_state(id, "done");
 }
 
 #[test]
