@@ -49,7 +49,7 @@ export async function logout() {
 }
 
 // Fetches `path` now and then every `ms` while the page is visible; requests never overlap.
-// `ms` = 0 fetches once; `done(data)` returning true stops the polling.
+// No `path`, no request. `ms` = 0 fetches once; `done(data)` returning true stops the polling.
 export function usePoll(path, ms = 0, done) {
   const [state, setState] = useState({ path, data: null, error: null })
   const [tick, setTick] = useState(0)
@@ -57,6 +57,7 @@ export function usePoll(path, ms = 0, done) {
   doneRef.current = done
 
   useEffect(() => {
+    if (!path) return undefined
     const abort = new AbortController()
     let timer
     let finished = false

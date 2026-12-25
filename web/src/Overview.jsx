@@ -77,7 +77,7 @@ function Services({ services }) {
   return (
     <section>
       <h2>LLM services</h2>
-      {!services.length ? <p className="muted">No services configured.</p> : (
+      {!services.length ? <p className="muted">No services configured. <a href="#/docs/llm-servers">How to add one</a>.</p> : (
         <div className="table-wrap" role="region" aria-label="LLM services table" tabIndex={0}>
           <table>
             <thead>

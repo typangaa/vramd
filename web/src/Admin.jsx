@@ -5,7 +5,7 @@ export default function Admin({ status }) {
   return (
     <>
       <h1>Admin</h1>
-      <p className="muted">A drained GPU takes no new jobs until it is resumed.</p>
+      <p className="muted">A drained GPU takes no new jobs until it is resumed. <a href="#/docs/using-it/draining-a-card">About draining</a></p>
       <Loaded poll={status}>
         {(s) => (
           <div className="cards">

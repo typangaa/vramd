@@ -26,7 +26,7 @@ Where the daemon differs from the draft below:
   It should answer `GET /favicon.ico` with 204: browsers ask for it, there is no icon among the three files, and a
   `data:` icon is blocked by the CSP, so a 404 would put an error in the console.
 - No Rust changes. Serving and authentication are added by the backend milestone.
-- Keep it small and readable; aim for under 1,000 lines in `web/src/`.
+- Keep it small and readable; aim for under 1,200 lines in `web/src/`.
 
 ## Security rules
 
@@ -35,7 +35,8 @@ Where the daemon differs from the draft below:
 - Job names, commands, details and logs are untrusted: render as text only. No `dangerouslySetInnerHTML`.
 - No cookies. The session token lives in `sessionStorage` and is sent as `Authorization: Bearer <token>`.
 - Login: `vramd web` prints `http://127.0.0.1:8787/#code=...`. Read the code from `location.hash`, remove it with
-  `history.replaceState`, exchange it once. Without a token or code, show "run `vramd web` to get a login link".
+  `history.replaceState`, exchange it once. Without a token or code, show "run `vramd web` to get a login link"
+  and the docs.
 - Any 401 drops the token and returns to that screen.
 - There is no job submission in the web UI.
 
@@ -47,6 +48,9 @@ Where the daemon differs from the draft below:
    waits or ended; live log tail.
 3. **Usage**: GPU-hours and CPU-hours per day; for admins, per user with share and fair-share factor.
 4. **Admin** (only when `admin` is true): drain (optionally stopping what may be stopped) and resume a GPU.
+
+5. **Docs** (also without a session): `README.md`, `SECURITY.md`, `CHANGELOG.md` and `examples/vramd.toml`, turned into
+   pages at build time by `web/build/docs.js`, and an interactive "How it works" (`web/src/scenarios.js`).
 
 Must work in light and dark (`prefers-color-scheme`) and on a phone-width screen.
 
