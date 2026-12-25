@@ -229,7 +229,8 @@ export function mockPlugin() {
     },
     configurePreviewServer(server) {
       server.middlewares.use(setSecurityHeaders)
-      server.middlewares.use(createMock())
+      const mocks = {} // one per test worker, so that they do not see each other's jobs
+      server.middlewares.use((req, res, next) => (mocks[req.headers['x-mock']] ??= createMock())(req, res, next))
     },
   }
 }

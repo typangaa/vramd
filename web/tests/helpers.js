@@ -1,9 +1,10 @@
 import { test as base, expect } from '@playwright/test'
 import AxeBuilder from '@axe-core/playwright'
 
-const ORIGIN = `http://127.0.0.1:${process.env.TEST_PORT ?? '6347'}`
+const ORIGIN = 'http://127.0.0.1:6347'
 
 export const test = base.extend({
+  extraHTTPHeaders: async ({}, use, { parallelIndex }) => use({ 'x-mock': String(parallelIndex) }),
   guard: [async ({ page, request }, use) => {
     const res = await request.get('/api/_mock?reset=1')
     expect(res.ok()).toBeTruthy()

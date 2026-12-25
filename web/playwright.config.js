@@ -1,11 +1,11 @@
 import { defineConfig } from '@playwright/test'
 
-// Another port, when this one is taken. Vite allows one preview per checkout.
-const PORT = process.env.TEST_PORT ?? '6347'
+const PORT = 6347
 
 export default defineConfig({
   testDir: './tests',
-  workers: 1,
+  fullyParallel: true,
+  workers: 4,
   timeout: 30000,
   reporter: 'list',
   use: {
