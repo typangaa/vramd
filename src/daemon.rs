@@ -407,8 +407,9 @@ impl Daemon {
         loop {
             // The watchdog is fed only from here, after each step that ended:
             // a stuck step stops it.
-            self.tick().await;
+            let usage = self.tick().await;
             notify("WATCHDOG=1");
+            self.measure(&usage).await;
             self.sync_devices().await;
             notify("WATCHDOG=1");
             let pause = if self.lock().idle() { IDLE_TICK } else { TICK };
@@ -419,7 +420,8 @@ impl Daemon {
         }
     }
 
-    pub async fn tick(self: &Arc<Self>) {
+    /// Returns what the units were found to use.
+    async fn tick(self: &Arc<Self>) -> HashMap<String, Usage> {
         let probed_at = Instant::now();
         // What became ready while the probe ran is not in it.
         for s in &mut self.lock().servers {
@@ -449,8 +451,6 @@ impl Daemon {
                 && !self.alive(j, usage.as_ref().ok())
         });
         let rebooting = ending && self.runner.shutting_down().await;
-        let due = self.lock().meter.due();
-        let procs = due.then(probe::processes);
 
         let mut inner = self.lock();
         // A failure costs only what depends on it: ending jobs, killing and
@@ -508,7 +508,7 @@ impl Daemon {
                 job.rec.estimated_start = None;
             }
         }
-        self.measure(&mut inner, &usage, procs);
+        self.note_peaks(&mut inner, &usage);
         if self.system && !degraded {
             self.sweep(&mut inner, &usage);
         }
@@ -516,6 +516,7 @@ impl Daemon {
         if !degraded {
             self.prune(&mut inner);
         }
+        usage
     }
 
     /// A reboot is noted only once what it did to the jobs is on disk.

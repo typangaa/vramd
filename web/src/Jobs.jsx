@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { usePoll } from './api.js'
 import { STATES, canCancel, duration, vram } from './format.js'
-import { Alert, Badge, CancelButton, Loaded, RelativeTime, useAction, useSecond } from './ui.jsx'
+import { Badge, Button, Card } from './shadcn.jsx'
+import { Alert, CancelButton, Loaded, RelativeTime, useAction, useSecond } from './ui.jsx'
 
 function RunTime({ start, end }) {
   const nowSec = useSecond(Boolean(start && !end))
@@ -14,6 +15,8 @@ const link = (state, before) => {
   if (before) q.set('before', before)
   return `#/jobs${q.size ? `?${q}` : ''}`
 }
+
+const TAB = 'inline-flex min-h-8 items-center rounded-md px-3 font-medium capitalize no-underline aria-[current=true]:bg-card aria-[current=true]:shadow-sm'
 
 // Filter and page live in the URL, so back and forward work.
 export default function Jobs({ query, admin, hideBanner = false }) {
@@ -31,31 +34,32 @@ export default function Jobs({ query, admin, hideBanner = false }) {
 
   return (
     <>
-      <h1>Jobs</h1>
-      <nav className="tabs" aria-label="Job state filter">
-        <a href={link('')} aria-current={!state ? 'true' : undefined}>All</a>
+      <h1 className="mb-4">Jobs</h1>
+      <nav className="mb-3 flex w-fit max-w-full flex-wrap gap-0.5 rounded-lg bg-muted p-[3px]" aria-label="Job state filter">
+        <a className={TAB} href={link('')} aria-current={!state ? 'true' : undefined}>All</a>
         {STATES.map((s) => (
-          <a key={s} href={link(s)} aria-current={state === s ? 'true' : undefined}>{s}</a>
+          <a key={s} className={TAB} href={link(s)} aria-current={state === s ? 'true' : undefined}>{s}</a>
         ))}
       </nav>
 
-      <div className="filter-row">
-        <label className="filter-label" htmlFor="jobs-filter">Filter loaded page</label>
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <label className="font-medium" htmlFor="jobs-filter">Filter loaded page</label>
         <input
           id="jobs-filter"
           type="search"
+          className="w-64 max-w-full"
           value={filterText}
           onChange={(e) => setFilterText(e.target.value)}
           placeholder="ID, name, user, detail"
         />
         {filterText && (
-          <button type="button" className="btn-sm" onClick={() => setFilterText('')}>Clear</button>
+          <Button onClick={() => setFilterText('')}>Clear</Button>
         )}
-        <span className="muted filter-hint">Searches the current page only</span>
+        <span className="muted text-[13px]">Searches the current page only</span>
       </div>
 
       <Alert>{action.error}</Alert>
-      <Loaded poll={poll} rows={4} hideBanner={hideBanner}>
+      <Loaded poll={poll} hideBanner={hideBanner}>
         {({ jobs, next_before: next }) => {
           const shown = needle
             ? jobs.filter((j) => `${j.id} ${j.name} ${admin ? j.user : ''} ${j.detail}`.toLowerCase().includes(needle))
@@ -64,7 +68,7 @@ export default function Jobs({ query, admin, hideBanner = false }) {
           return (
             <>
               {needle && (
-                <p className="muted filter-count" role="status">
+                <p className="muted mb-2" role="status">
                   Showing {shown.length} of {jobs.length} loaded jobs
                 </p>
               )}
@@ -73,7 +77,7 @@ export default function Jobs({ query, admin, hideBanner = false }) {
               ) : !shown.length ? (
                 <p className="muted">No loaded jobs match “{filterText.trim()}”.</p>
               ) : (
-                <table className="stack">
+                <Card className="py-2"><table className="stack w-full">
                   <thead>
                     <tr>
                       <th>ID</th>
@@ -92,17 +96,17 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                     {shown.map((job) => (
                       <tr key={job.id}>
                         <td data-label="ID">
-                          <a className="mono" href={`#/jobs/${encodeURIComponent(job.id)}`} aria-label={`Job ${job.id}`}>
+                          <a href={`#/jobs/${encodeURIComponent(job.id)}`} aria-label={`Job ${job.id}`}>
                             {job.id}
                           </a>
                         </td>
                         <td data-label="Name" className="wrap">{job.name}</td>
                         {admin && <td data-label="User">{job.user}</td>}
                         <td data-label="State"><Badge state={job.state} /></td>
-                        <td data-label="Cards" className="mono nowrap">{job.gpus.join(', ') || '—'}</td>
-                        <td data-label="VRAM" className="mono nowrap">{vram(job)}</td>
+                        <td data-label="Cards" className="nowrap">{job.gpus.join(', ') || '—'}</td>
+                        <td data-label="VRAM" className="nowrap">{vram(job)}</td>
                         <td data-label="Submitted" className="nowrap"><RelativeTime ts={job.submitted_at} /></td>
-                        <td data-label="Run time" className="mono nowrap"><RunTime start={job.started_at} end={job.ended_at} /></td>
+                        <td data-label="Run time" className="nowrap"><RunTime start={job.started_at} end={job.ended_at} /></td>
                         <td data-label="Detail" className="wrap">
                           <span>
                             {job.detail || '—'}
@@ -115,11 +119,11 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </table></Card>
               )}
-              <nav className="pager" aria-label="Pages">
-                {before && <a href={link(state)}>Newest</a>}
-                {next && <a href={link(state, next)}>Older →</a>}
+              <nav className="mt-4 flex justify-end gap-2" aria-label="Pages">
+                {before && <Button href={link(state)}>Newest</Button>}
+                {next && <Button href={link(state, next)}>Older →</Button>}
               </nav>
             </>
           )

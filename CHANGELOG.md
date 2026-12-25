@@ -32,6 +32,10 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   `backend_key_file`, `response_timeout_s` (`504`).
 - Web interface with one-time login (`vramd web`), `public_url`. It also holds the
   documentation of the installed version, readable without a login.
+- A timeline of what each program held (VRAM, RAM, CPU), measured once a minute
+  and kept for a week, and the peak use of each job: in the web interface and
+  `GET /api/timeline`. It covers jobs, LLM servers and, for admins, programs
+  that vramd did not start, by the name of their file only.
 - Documentation site, built from the same pages as the web interface.
 - `vramd history` and `vramd admin backup`; `history_days`, `max_log`.
 - The expected start of a queued job (`vramd why`, `status --json`, web), where

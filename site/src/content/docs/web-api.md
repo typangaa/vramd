@@ -127,7 +127,8 @@ List jobs, newest first. `limit` defaults to `50` and is clamped to `1..=200`.
       "ended_at": null,
       "time_limit_s": 14400,
       "estimated_start_at": null,
-      "array_id": null
+      "array_id": null,
+      "peak": {"peak_vram_mib": 17920, "peak_ram_mib": 6100, "cpu_ms": 5400000}
     }
   ],
   "next_before": null
@@ -138,6 +139,7 @@ List jobs, newest first. `limit` defaults to `50` and is clamped to `1..=200`.
 - `user` is the owner's user name.
 - `array_id` is the id of the array's first task (a string), or `null`.
 - `kind`: `run`, `submit`, `hold`.
+- `peak`: the most the job was seen to hold at once (VRAM over all its cards) and its CPU time so far, or `null` if it has not run or ran before vramd recorded this. Where no systemd unit is used, RAM and CPU are `0`.
 - `class`: `interactive`, `batch`.
 - `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
 - `vram_mib` is `0` for jobs given whole cards.
@@ -167,6 +169,31 @@ Returns a piece of a submitted job's log, cut on a UTF-8 character boundary.
 - Jobs that are not `submit` have no log and return `400`.
 - Unknown ids and other users' jobs return `404`.
 - Poll with `next_offset` until `eof` is `true`.
+
+### `GET /api/timeline?hours=24`
+
+What each program held over the last `6`, `24` (default) or `168` hours, and holds now. Measured once a minute, averaged over steps of 2, 5 or 30 minutes.
+
+```json
+{
+  "since": 1796990100,
+  "step": 300,
+  "steps": 288,
+  "programs": [
+    {"kind": "job", "name": "render-a", "vram_mib": {"0": [null, 0, 17900]}, "ram_mib": [null, 0, 6100], "cpu_milli": [null, 0, 2400]}
+  ],
+  "measured_at": 1797076400,
+  "now": [
+    {"kind": "job", "name": "render-a", "job": {"id": "12"}, "vram_mib": {"0": 17920}, "ram_mib": 6100, "cpu_milli": 2400}
+  ]
+}
+```
+
+- Each list has `steps` values; the first starts at `since`. `null` means that nothing was measured then, for example while vramd was stopped.
+- `kind`: `job` (jobs of one name are one program), `service` (an LLM server that is a systemd unit), `outside` (a program that vramd did not start, by the name of its file) or `other` (the rest, including shared memory and the system's own).
+- `vram_mib` is keyed by card. `cpu_milli` is in thousandths of a core.
+- In `now`, `job` is a job object as in the list above without `peak`, or `null` for other kinds.
+- A non-admin gets their own jobs, the services, and everything else summed as `other`.
 
 ### `GET /api/usage?days=30`
 

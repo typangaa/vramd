@@ -6,6 +6,8 @@ use crate::probe::Proc;
 use crate::store::{Peak, Sample};
 
 const EVERY: Duration = Duration::from_secs(60);
+/// CPU use is the difference of two measurements, so the first is only a start.
+const FIRST: Duration = Duration::from_secs(2);
 /// Programs that vramd did not start and that are named one by one.
 const NAMED: usize = 8;
 pub const OTHER: &str = "Other programs";
@@ -36,127 +38,129 @@ pub(super) struct Meter {
 
 impl Meter {
     pub fn due(&self) -> bool {
-        self.last.is_none_or(|t| t.elapsed() >= EVERY)
+        let every = if self.at == 0 { FIRST } else { EVERY };
+        self.last.is_none_or(|t| t.elapsed() >= every)
     }
 }
 
 impl Daemon {
-    /// `procs` are given when a measurement is due.
-    pub(super) fn measure(
-        &self,
-        inner: &mut Inner,
-        usage: &HashMap<String, Usage>,
-        procs: Option<Vec<Proc>>,
-    ) {
-        let (jobs, snap, meter) = (&inner.jobs, &inner.snapshot, &mut inner.meter);
+    pub(super) fn note_peaks(&self, inner: &mut Inner, usage: &HashMap<String, Usage>) {
+        let (jobs, meter) = (&inner.jobs, &mut inner.meter);
         for j in jobs.values().filter(|j| j.rec.state.holds()) {
             let (unit, peak) = (j.unit(), meter.peaks.entry(j.rec.id).or_default());
             let seen = usage.get(&unit).copied().unwrap_or_default();
-            let vram = vram_of(snap, &unit, self.system).values().sum();
+            let vram = vram_of(&inner.snapshot, &unit, self.system).values().sum();
             peak.vram_mib = peak.vram_mib.max(vram);
             peak.ram_mib = peak.ram_mib.max(seen.ram_mib);
             peak.cpu_ms = peak.cpu_ms.max(seen.cpu_ms);
         }
         let holds = |id: &u64| jobs.get(id).is_some_and(|j| j.rec.state.holds());
-        let mut result = Ok(());
-        if procs.is_some() || !meter.peaks.keys().all(holds) {
-            result = inner.store.set_peaks(&meter.peaks);
+        if meter.due() || !meter.peaks.keys().all(holds) {
+            told(inner.store.set_peaks(&meter.peaks));
             meter.peaks.retain(|id, _| holds(id));
         }
-        if let Some(procs) = procs {
-            let seconds = meter.last.map_or(0.0, |t| t.elapsed().as_secs_f64());
-            let mut cpu = HashMap::new();
-            // Nothing is known of the time before the first measurement.
-            let mut rate = |key: String, ms: u64| {
-                let new = ms.saturating_sub(meter.cpu.get(&key).copied().unwrap_or(0));
-                cpu.insert(key, ms);
-                match seconds > 0.0 {
-                    true => (new as f64 / seconds) as u64,
-                    false => 0,
-                }
-            };
-            let mut held = Vec::new();
-            let mut units = Vec::new();
-            for j in jobs.values().filter(|j| j.rec.state.holds()) {
-                let unit = j.unit();
-                let seen = usage.get(&unit).copied().unwrap_or_default();
-                let mut vram: BTreeMap<u32, u64> = j.rec.gpus.iter().map(|g| (*g, 0)).collect();
-                vram.extend(vram_of(snap, &unit, self.system));
-                held.push(Held {
-                    kind: "job",
-                    name: j.rec.ask.name.clone(),
-                    job: Some(j.rec.clone()),
-                    vram,
-                    ram_mib: seen.ram_mib,
-                    cpu_milli: rate(unit.clone(), seen.cpu_ms),
-                });
-                units.push((unit, self.system));
-            }
-            for s in inner.servers.iter().filter(|s| s.active) {
-                // Without a unit its processes are not known to be its own.
-                let Some(unit) = s.unit() else { continue };
-                let seen = usage.get(unit).copied().unwrap_or_default();
-                held.push(Held {
-                    kind: "service",
-                    name: s.cfg.name.clone(),
-                    vram: vram_of(snap, unit, false),
-                    ram_mib: seen.ram_mib,
-                    cpu_milli: rate(unit.into(), seen.cpu_ms),
-                    job: None,
-                });
-                units.push((unit.into(), false));
-            }
-            let ours = |p: &&Proc| {
-                let of =
-                    |(unit, strict): &(String, bool)| system::in_group(&p.cgroup, unit, *strict);
-                !units.iter().any(of)
-            };
-            let mut outside: BTreeMap<&str, (Held, u64)> = BTreeMap::new();
-            for p in procs.iter().filter(ours) {
-                let (h, kib) = outside.entry(&p.name).or_default();
-                *kib += p.ram_kib;
-                h.cpu_milli += rate(format!("{} {}", p.pid, p.start), p.cpu_ms);
-                for g in snap.processes.iter().filter(|g| g.pid == p.pid) {
-                    if let Some(card) = snap.gpus.iter().find(|c| c.uuid == g.uuid) {
-                        *h.vram.entry(card.index).or_default() += g.used_mib;
-                    }
-                }
-            }
-            let named = outside.into_iter().map(|(name, (h, kib))| Held {
-                kind: "outside",
-                name: name.into(),
-                ram_mib: kib / 1024,
-                ..h
-            });
-            let mut named: Vec<Held> = named.collect();
-            named.sort_by_key(|h| std::cmp::Reverse(h.weight()));
-            let rest = named.split_off(named.len().min(NAMED));
-            held.extend(named);
+    }
+
+    /// After a round of scheduling, which reading all of /proc must not hold up.
+    pub(super) async fn measure(&self, usage: &HashMap<String, Usage>) {
+        if !self.lock().meter.due() {
+            return;
+        }
+        let Ok(procs) = tokio::task::spawn_blocking(probe::processes).await else {
+            return;
+        };
+        let inner = &mut *self.lock();
+        let (jobs, snap, meter) = (&inner.jobs, &inner.snapshot, &mut inner.meter);
+        let seconds = meter
+            .last
+            .map_or(f64::INFINITY, |t| t.elapsed().as_secs_f64());
+        let mut cpu = HashMap::new();
+        let mut rate = |key: String, ms: u64| {
+            let new = ms.saturating_sub(meter.cpu.get(&key).copied().unwrap_or(0));
+            cpu.insert(key, ms);
+            // A unit that ran long before it was looked at used it over all that time.
+            ((new as f64 / seconds) as u64).min(u64::from(snap.cpus) * 1000)
+        };
+        let mut held = Vec::new();
+        let mut units = Vec::new();
+        for j in jobs.values().filter(|j| j.rec.state.holds()) {
+            let unit = j.unit();
+            let seen = usage.get(&unit).copied().unwrap_or_default();
+            let mut vram: BTreeMap<u32, u64> = j.rec.gpus.iter().map(|g| (*g, 0)).collect();
+            vram.extend(vram_of(snap, &unit, self.system));
             held.push(Held {
-                kind: "other",
-                name: OTHER.into(),
-                ram_mib: left(
-                    snap.ram_total_mib.saturating_sub(snap.ram_available_mib),
-                    held.iter().map(|h| h.ram_mib),
-                ),
-                cpu_milli: rest.iter().map(|h| h.cpu_milli).sum(),
-                vram: (snap.gpus.iter())
-                    .map(|g| {
-                        let used = g.total_mib.saturating_sub(g.free_mib);
-                        let known = held.iter().filter_map(|h| h.vram.get(&g.index).copied());
-                        (g.index, left(used, known))
-                    })
-                    .filter(|(_, mib)| *mib > 0)
-                    .collect(),
+                kind: "job",
+                name: j.rec.ask.name.clone(),
+                job: Some(j.rec.clone()),
+                vram,
+                ram_mib: seen.ram_mib,
+                cpu_milli: rate(unit.clone(), seen.cpu_ms),
+            });
+            units.push((unit, self.system));
+        }
+        for s in inner.servers.iter().filter(|s| s.active) {
+            // Without a unit its processes are not known to be its own.
+            let Some(unit) = s.unit() else { continue };
+            let seen = usage.get(unit).copied().unwrap_or_default();
+            held.push(Held {
+                kind: "service",
+                name: s.cfg.name.clone(),
+                vram: vram_of(snap, unit, false),
+                ram_mib: seen.ram_mib,
+                cpu_milli: rate(unit.into(), seen.cpu_ms),
                 job: None,
             });
-            (meter.cpu, meter.last, meter.at) = (cpu, Some(Instant::now()), now());
-            let rows: Vec<Sample> = held.iter().flat_map(Held::rows).collect();
-            result = result.and(inner.store.sample(meter.at, &rows));
-            meter.held = held;
+            units.push((unit.into(), false));
         }
-        if let Err(e) = result {
-            eprintln!("vramd: cannot record what programs hold: {e:#}");
+        let alien = |p: &&Proc| {
+            let of = |(unit, strict): &(String, bool)| system::in_group(&p.cgroup, unit, *strict);
+            !units.iter().any(of)
+        };
+        let mut outside: BTreeMap<&str, (Held, u64)> = BTreeMap::new();
+        for p in procs.iter().filter(alien) {
+            let (h, kib) = outside.entry(&p.name).or_default();
+            *kib += p.ram_kib;
+            h.cpu_milli += rate(format!("{} {}", p.pid, p.start), p.cpu_ms);
+            for g in snap.processes.iter().filter(|g| g.pid == p.pid) {
+                if let Some(card) = snap.gpus.iter().find(|c| c.uuid == g.uuid) {
+                    *h.vram.entry(card.index).or_default() += g.used_mib;
+                }
+            }
+        }
+        let named = outside.into_iter().map(|(name, (h, kib))| Held {
+            kind: "outside",
+            name: name.into(),
+            ram_mib: kib / 1024,
+            ..h
+        });
+        let mut named: Vec<Held> = named.collect();
+        named.sort_by_key(|h| std::cmp::Reverse(h.weight()));
+        let rest = named.split_off(named.len().min(NAMED));
+        held.extend(named);
+        held.push(Held {
+            kind: "other",
+            name: OTHER.into(),
+            ram_mib: left(
+                snap.ram_total_mib.saturating_sub(snap.ram_available_mib),
+                held.iter().map(|h| h.ram_mib),
+            ),
+            cpu_milli: rest.iter().map(|h| h.cpu_milli).sum(),
+            vram: (snap.gpus.iter())
+                .map(|g| {
+                    let used = g.total_mib.saturating_sub(g.free_mib);
+                    let known = held.iter().filter_map(|h| h.vram.get(&g.index).copied());
+                    (g.index, left(used, known))
+                })
+                .filter(|(_, mib)| *mib > 0)
+                .collect(),
+            job: None,
+        });
+        let first = meter.last.replace(Instant::now()).is_none();
+        meter.cpu = cpu;
+        if !first {
+            (meter.at, meter.held) = (now(), held);
+            let rows: Vec<Sample> = meter.held.iter().flat_map(Held::rows).collect();
+            told(inner.store.sample(meter.at, &rows));
         }
     }
 
@@ -174,6 +178,12 @@ impl Daemon {
         let inner = self.lock();
         let stored = inner.store.peak(id).ok().flatten();
         inner.meter.peaks.get(&id).copied().or(stored)
+    }
+}
+
+fn told(result: Result<()>) {
+    if let Err(e) = result {
+        eprintln!("vramd: cannot record what programs hold: {e:#}");
     }
 }
 

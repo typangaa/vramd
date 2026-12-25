@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { Button, Card as Panel } from './shadcn.jsx'
 import { FULL, SCENARIOS } from './scenarios.js'
 
 const gb = (n) => `${Math.round(n * 10) / 10} GB`
@@ -43,33 +44,35 @@ export default function HowItWorks() {
         <li><strong>Give back:</strong> the next job starts, or the LLM server grows back.</li>
       </ol>
       <h2>Step through a scenario</h2>
-      <label className="pick">
+      <label className="my-4 flex flex-wrap items-center gap-2 font-medium">
         Scenario{' '}
         <select id="scenario" value={name} onChange={(e) => go([e.target.value, 0])}>
           {NAMES.map((n) => <option key={n}>{n}</option>)}
         </select>
       </label>
-      <section className="card">
+      <Panel>
         <Card index={0} jobs={gpu0} />
         <Card index={1} jobs={gpu1} />
         <h3>Waiting</h3>
         {waiting.length
           ? <ul>{waiting.map(([who, why]) => <li key={who}><strong>{who}</strong>: {why}</li>)}</ul>
           : <p className="muted">Nothing</p>}
-        <p className="key muted">
-          <span className="llm">LLM server</span> <span className="batch">batch job</span> <span className="person">person</span>
+        <p className="muted flex flex-wrap gap-4 text-[13px]">
+          {[['LLM server', 'var(--p1)'], ['batch job', 'var(--p0)'], ['person', 'var(--p3)']].map(([label, color]) => (
+            <span key={label} className="inline-flex items-center gap-1.5"><span className="swatch" style={{ background: color }} />{label}</span>
+          ))}
         </p>
-      </section>
+      </Panel>
       <div aria-live="polite">
         <h3>Step {at + 1} of {steps.length}: {title}</h3>
         <p>{text}</p>
       </div>
       <pre>{command}</pre>
-      <p className="actions">
-        <button type="button" disabled={!at} onClick={() => go([name, at - 1])}>Back</button>
-        <button type="button" onClick={() => go([name, (at + 1) % steps.length])}>
+      <p className="flex justify-end gap-2">
+        <Button disabled={!at} onClick={() => go([name, at - 1])}>Back</Button>
+        <Button onClick={() => go([name, (at + 1) % steps.length])}>
           {at + 1 < steps.length ? 'Next step' : 'Start again'}
-        </button>
+        </Button>
       </p>
       <p>Next: <a href="#/docs/using-it">using it</a>, or <a href="#/docs/scheduling">who gets a card</a>.</p>
     </>

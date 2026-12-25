@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { api, usePoll } from './api.js'
 import { ENDED, canCancel, cleanLog, duration, formatCmd, size, time, vram } from './format.js'
-import { Alert, Badge, CancelButton, CopyButton, Loaded, Meter, RelativeTime, useAction, useSecond } from './ui.jsx'
+import { Badge, Button, Card } from './shadcn.jsx'
+import { Alert, CancelButton, CopyButton, Loaded, Meter, RelativeTime, useAction, useSecond } from './ui.jsx'
 
 const LOG_LIMIT = 200_000
 const MAX_MARKS = 200
@@ -21,18 +22,18 @@ export default function JobDetail({ id, hideBanner = false }) {
 
   return (
     <>
-      <p className="back-link"><a href="#/jobs">← All jobs</a></p>
+      <p className="mb-3"><a href="#/jobs">← All jobs</a></p>
       <Alert>{action.error}</Alert>
-      <Loaded poll={poll} cards={1} hideBanner={hideBanner}>
+      <Loaded poll={poll} hideBanner={hideBanner}>
         {(job) => (
           <>
-            <header className="detail-head">
+            <header className="mb-4 flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h1 className="detail-title">Job <span className="mono">{id}</span> <Badge state={job.state} /></h1>
+                <h1 className="mb-1 flex flex-wrap items-center gap-2.5">Job <span>{id}</span> <Badge state={job.state} /></h1>
                 <p className="wrap lead">{job.name}</p>
               </div>
               {canCancel(job) && (
-                <div className="detail-actions">
+                <div className="flex flex-wrap gap-2">
                   <CancelButton job={job} action={action} />
                   {job.array_id && <CancelButton job={job} action={action} array />}
                 </div>
@@ -46,8 +47,8 @@ export default function JobDetail({ id, hideBanner = false }) {
             )}
 
             {job.array_id && (
-              <p className="muted">
-                Part of array <span className="mono">{job.array_id}</span>
+              <p className="muted mb-4">
+                Part of array <span>{job.array_id}</span>
                 {job.id !== job.array_id && <> · <a href={`#/jobs/${encodeURIComponent(job.array_id)}`}>First task ({job.array_id})</a></>}
                 . {canCancel(job) ? 'Use Cancel array to stop all unfinished tasks.' : 'Each array task has its own numeric id.'}
               </p>
@@ -70,15 +71,15 @@ function Timeline({ job }) {
   const elapsed = job.started_at ? Math.max((job.ended_at ?? nowSec) - job.started_at, 0) : 0
 
   return (
-    <section className="card timeline-card" aria-label="Job timeline">
-      <ol className="timeline">
-        <li className="timeline-step">
-          <span className="timeline-label">Submitted</span>
+    <Card className="timeline-card mb-4" aria-label="Job timeline">
+      <ol className="grid grid-cols-[repeat(auto-fit,minmax(min(180px,100%),1fr))] gap-4">
+        <li className="grid content-start">
+          <span className="text-[13px] text-muted-foreground">Submitted</span>
           <RelativeTime ts={job.submitted_at} />
           <span className="muted">{time(job.submitted_at)}</span>
         </li>
-        <li className="timeline-step">
-          <span className="timeline-label">{job.started_at ? 'Started' : 'Expected start'}</span>
+        <li className="grid content-start">
+          <span className="text-[13px] text-muted-foreground">{job.started_at ? 'Started' : 'Expected start'}</span>
           {job.started_at ? (
             <>
               <RelativeTime ts={job.started_at} />
@@ -93,8 +94,8 @@ function Timeline({ job }) {
             <span className="muted">{ENDED.includes(job.state) ? 'Did not start' : 'No estimate'}</span>
           )}
         </li>
-        <li className="timeline-step">
-          <span className="timeline-label">{job.ended_at ? 'Ended' : 'Status'}</span>
+        <li className="grid content-start">
+          <span className="text-[13px] text-muted-foreground">{job.ended_at ? 'Ended' : 'Status'}</span>
           {job.ended_at ? (
             <>
               <RelativeTime ts={job.ended_at} />
@@ -115,12 +116,12 @@ function Timeline({ job }) {
             tone={elapsed >= job.time_limit_s ? 'danger' : elapsed >= job.time_limit_s * 0.85 ? 'warn' : undefined}
           />
         ) : (
-          <p className="muted time-limit-none">Time limit <span className="mono">{duration(job.time_limit_s)}</span></p>
+          <p className="muted mt-4">Time limit <span>{duration(job.time_limit_s)}</span></p>
         )
       ) : (
-        <p className="muted time-limit-none">No time limit</p>
+        <p className="muted mt-4">No time limit</p>
       )}
-    </section>
+    </Card>
   )
 }
 
@@ -134,19 +135,24 @@ function Facts({ job }) {
     ['VRAM', vram(job)],
     ['RAM', size(job.ram_mib)],
     ['CPUs', job.cpus],
+    ...(job.peak ? [
+      ['Peak VRAM', size(job.peak.peak_vram_mib)],
+      ['Peak RAM', size(job.peak.peak_ram_mib)],
+      ['CPU time', duration(job.peak.cpu_ms / 1000)],
+    ] : []),
   ]
   return (
-    <dl className="facts card">
-      {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd className="mono">{value}</dd></div>)}
+    <Card><dl className="facts">
+      {facts.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}
       <div className="full">
         <dt>Command</dt>
-        <dd className="cmd-row">
+        <dd className="flex flex-wrap items-start justify-between gap-2">
           <code className="wrap">{cmdText || '—'}</code>
           {cmdText && <CopyButton text={cmdText} toast="Copied command" />}
         </dd>
       </div>
       <div className="full"><dt>Directory</dt><dd><code className="wrap">{job.cwd || '—'}</code></dd></div>
-    </dl>
+    </dl></Card>
   )
 }
 
@@ -298,8 +304,8 @@ function Log({ path, jobId }) {
   }, [cleaned, needle, matches, safeActive])
 
   return (
-    <section className="log-section">
-      <div className="log-head">
+    <section className="mt-6">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <h2>Log</h2>
         <span className="muted" role="status">
           {eof ? 'End of log.' : follow ? 'Following live output…' : 'Follow paused.'}
@@ -313,8 +319,8 @@ function Log({ path, jobId }) {
       )}
       <Alert>{error}</Alert>
 
-      <div className="log-toolbar">
-        <div className="log-search">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
           <label className="sr-only" htmlFor="log-search">Search loaded log</label>
           <input
             id="log-search"
@@ -331,24 +337,24 @@ function Log({ path, jobId }) {
           />
           {needle && (
             <>
-              <span className="muted mono match-count" role="status">
+              <span className="muted match-count" role="status">
                 {matches.length ? `${safeActive + 1} / ${matches.length}` : '0 matches'}
               </span>
-              <button type="button" className="btn-sm" disabled={!matches.length} onClick={() => stepMatch(-1)}>Prev</button>
-              <button type="button" className="btn-sm" disabled={!matches.length} onClick={() => stepMatch(1)}>Next</button>
+              <Button size="sm" disabled={!matches.length} onClick={() => stepMatch(-1)}>Prev</Button>
+              <Button size="sm" disabled={!matches.length} onClick={() => stepMatch(1)}>Next</Button>
             </>
           )}
         </div>
-        <div className="log-actions">
-          <button type="button" className="btn-sm" aria-pressed={follow} onClick={() => setFollow((f) => !f)}>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Button size="sm" aria-pressed={follow} onClick={() => setFollow((f) => !f)}>
             Follow: {follow ? 'On' : 'Off'}
-          </button>
-          <button type="button" className="btn-sm" onClick={jumpEnd}>Jump to end</button>
-          <button type="button" className="btn-sm" aria-pressed={wrap} onClick={() => setWrap((w) => !w)}>
+          </Button>
+          <Button size="sm" onClick={jumpEnd}>Jump to end</Button>
+          <Button size="sm" aria-pressed={wrap} onClick={() => setWrap((w) => !w)}>
             Wrap: {wrap ? 'On' : 'Off'}
-          </button>
+          </Button>
           <CopyButton text={cleaned} label="Copy" toast="Copied log" disabled={!cleaned} />
-          <button type="button" className="btn-sm" disabled={!cleaned} onClick={download}>Download</button>
+          <Button size="sm" disabled={!cleaned} onClick={download}>Download</Button>
         </div>
       </div>
 
