@@ -5,6 +5,7 @@ mod access;
 mod jobs;
 mod limits;
 mod reconcile;
+mod reload;
 mod servers;
 mod system;
 
@@ -12,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -121,15 +122,15 @@ fn online_cpus(list: &str, count: u32) -> Vec<u32> {
 }
 
 pub struct Daemon {
-    pub config: Config,
+    /// See [`Daemon::config`].
+    config: RwLock<Arc<Config>>,
+    reloading: Mutex<()>,
     runner: Runner,
     dir: PathBuf,
     /// Multi-user: jobs are started by the root helper as whoever asked.
     system: bool,
     /// In user mode, who every job belongs to.
     uid: u32,
-    /// Members are admins (system mode).
-    admin_group: Option<u32>,
     /// Tests may claim to be another user, see [`Daemon::caller`].
     fake_users: bool,
     inner: Mutex<Inner>,
@@ -194,12 +195,9 @@ pub(crate) fn now() -> u64 {
 }
 
 impl Daemon {
-    pub fn new(mut config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
+    pub fn new(config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
         use std::os::unix::fs::PermissionsExt;
-        let admin_group = check_mode(&config, system)?;
-        for s in &mut config.services {
-            s.load_key()?;
-        }
+        let config = reload::complete(config, system)?;
         let runner = match system {
             true => Runner::Helper(Path::new(helper::RUN_DIR).join("sock")),
             false if std::env::var_os("VRAMD_NO_SYSTEMD").is_some() => Runner::Direct(dir.clone()),
@@ -232,13 +230,17 @@ impl Daemon {
                 }
                 // Started before we restarted, so possibly still loading.
                 let up = marker.exists();
+                let state = if up { Svc::Starting } else { Svc::Stopped };
+                let handle = Handle::new(&cfg.name, state);
+                handle.set_timeouts(cfg.timeouts());
                 Server {
                     cfg: cfg.clone(),
                     settled: false,
-                    handle: Handle::new(&cfg.name, if up { Svc::Starting } else { Svc::Stopped }),
+                    handle,
                     active: up,
                     busy: up,
                     drain_since: None,
+                    evict: BTreeSet::new(),
                     retry_at: None,
                     detail: String::new(),
                     yielded_to: None,
@@ -292,12 +294,12 @@ impl Daemon {
             keys: Arc::new(std::sync::RwLock::new(inner.store.hashes()?)),
             runner,
             unbound: Mutex::default(),
-            config,
+            config: RwLock::new(Arc::new(config)),
+            reloading: Mutex::default(),
             dir,
             system,
             // SAFETY: getuid() takes no arguments and cannot fail.
             uid: unsafe { libc::getuid() },
-            admin_group,
             fake_users,
             inner: Mutex::new(inner),
             units: tokio::sync::Mutex::new(None),
@@ -352,20 +354,19 @@ impl Daemon {
             ram_available_mib: 0,
             cpus: snap.cpus,
         };
-        sched::never_fits(&host, &self.config.headroom.headroom(), &req)
+        sched::never_fits(&host, &self.config().headroom.headroom(), &req)
     }
 
     /// Fail queued jobs that got in before the machine was known, or that it
-    /// or their owner's quota has since become too small for.
+    /// or their owner's limits have since become too small for.
     fn refuse_impossible(&self, inner: &mut Inner) {
         let verdicts: Vec<(u64, Option<String>)> = inner
             .jobs
             .values()
             .filter(|j| j.rec.state == State::Queued)
             .map(|j| {
-                let (quota, req) = (&inner.limits[&j.rec.uid].quota, &j.rec.ask.request);
-                let why = self.impossible(inner, req);
-                (j.rec.id, why.or_else(|| policy::above_quota(quota, req)))
+                let why = self.impossible(inner, &j.rec.ask.request);
+                (j.rec.id, why.or_else(|| limits::allow(inner, &j.rec).err()))
             })
             .collect();
         for (id, verdict) in verdicts {
@@ -528,7 +529,7 @@ impl Daemon {
     /// Forget jobs past retention, one batch per tick. In system mode the
     /// helper removes their logs first, and until it has, their rows stay.
     fn prune(self: &Arc<Self>, inner: &mut Inner) {
-        let days = self.config.daemon.history_days;
+        let days = self.config().daemon.history_days;
         if days == 0 || Instant::now() < inner.prune_at {
             return;
         }
@@ -604,8 +605,7 @@ impl Daemon {
                 // Jobs are only ours in the helper's slice; services run anywhere.
                 vram_used: vram_of(snap, &unit, self.system),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
-                yields_to_higher: job.rec.ask.preemptible
-                    && job.rec.ask.class != Class::Interactive,
+                yields_to_higher: job.yields(),
                 yields_to_lower: false,
                 leaving: job.rec.state == State::Stopping,
                 user: job.rec.uid,
@@ -663,8 +663,9 @@ impl Daemon {
             })
         };
         let score = limits::scorer(inner);
-        let mut waiters: Vec<Waiter> = queued()
-            .map(|j| Waiter {
+        let waiter = |j: &Job| {
+            let allowed = limits::allow(inner, &j.rec);
+            Waiter {
                 id: j.rec.id,
                 class: j.rec.ask.class,
                 priority: j.rec.ask.priority,
@@ -672,17 +673,19 @@ impl Daemon {
                 req: j.rec.ask.request.clone(),
                 may_preempt: true,
                 score: score(&j.rec).total,
-                time_s: (j.rec.time_limit_s).map(|t| t.saturating_add(self.grace_s(&j.rec))),
+                time_s: (allowed.as_ref().ok())
+                    .and_then(|t| Some(t.as_ref()?.saturating_add(self.grace_s(&j.rec)))),
                 user: j.rec.uid,
                 quota: inner.limits[&j.rec.uid].quota.clone(),
                 array: j.rec.array.map(|a| (a.id, a.limit)),
                 // Nothing starts before its dependencies are met.
                 held: match j.rec.eligible {
                     None => Some(j.rec.detail.clone()),
-                    Some(_) => limits::hours_block(inner, &j.rec),
+                    Some(_) => limits::hours_block(inner, &j.rec).or(allowed.err()),
                 },
-            })
-            .collect();
+            }
+        };
+        let mut waiters: Vec<Waiter> = queued().map(waiter).collect();
         for (i, s) in inner.servers.iter().enumerate() {
             if s.active || s.retry_at.is_some_and(|t| t > Instant::now()) {
                 continue;
@@ -725,6 +728,11 @@ impl Daemon {
     }
 
     fn schedule(self: &Arc<Self>, inner: &mut Inner, usage: &HashMap<String, Usage>) {
+        for job in inner.jobs.values_mut() {
+            if std::mem::take(&mut job.evict) && job.rec.state == State::Running {
+                self.revoke(job, PREEMPTED);
+            }
+        }
         self.reapply(inner);
         self.charge(inner);
         let snap = &inner.snapshot;
@@ -746,7 +754,7 @@ impl Daemon {
         };
         let holders = self.holders(inner, usage);
         let waiters = self.waiters(inner, usage);
-        let room = self.config.headroom.headroom();
+        let room = self.config().headroom.headroom();
         let elastic = inner.servers.iter().enumerate();
         let elastic = elastic
             .filter_map(|(i, s)| Some((server_id(i), s.elastic()?)))
@@ -831,8 +839,9 @@ impl Daemon {
             .filter_map(|i| snap.gpus.iter().find(|g| g.index == *i))
             .map(|g| g.uuid.clone())
             .collect();
-        let (cpus, headroom) = (snap.cpus, self.config.headroom.cpus);
-        let Some(job) = inner.jobs.get_mut(&id) else {
+        let (cpus, headroom) = (snap.cpus, self.config().headroom.cpus);
+        let allowed = inner.jobs.get(&id).map(|j| limits::allow(inner, &j.rec));
+        let (Some(job), Some(Ok(time_limit_s))) = (inner.jobs.get_mut(&id), allowed) else {
             return;
         };
         let ask = &job.rec.ask;
@@ -841,7 +850,7 @@ impl Daemon {
         let limits = if ask.kind == Kind::Hold && (!self.system || ask.cmd.is_empty()) {
             Limits::default()
         } else {
-            let cpu_list = if self.config.daemon.pin_cpus {
+            let cpu_list = if self.config().daemon.pin_cpus {
                 let online = std::fs::read_to_string("/sys/devices/system/cpu/online");
                 online_cpus(&online.unwrap_or_default(), cpus)
                     .into_iter()
@@ -882,6 +891,7 @@ impl Daemon {
             limits: limits.clone(),
             gpu_uuids: uuids.clone(),
             cost_rate,
+            time_limit_s,
             ..Change::default()
         };
         // Never start a job whose start is not on disk.
@@ -898,6 +908,7 @@ impl Daemon {
         job.exit = None;
         job.rec.gpus = gpus.clone();
         job.rec.limits = limits;
+        job.rec.time_limit_s = time_limit_s;
         job.rec.gpu_uuids = uuids;
         job.report();
         if submit {
@@ -1076,6 +1087,45 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let job = &daemon.lock().jobs[&id];
         assert_eq!((job.rec.state, job.stop_since), (State::Queued, None));
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ended_just_before_its_card_was_cleared_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        let who = Caller { admin: true, ..who };
+        let card = r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":24000}],
+            "ram_total_mib":9000,"ram_available_mib":9000,"cpus":8}"#;
+        daemon.lock().snapshot = serde_json::from_str(card).unwrap();
+        for (secs, after) in [("0", State::Done), ("60", State::Stopping)] {
+            let mut ask = ask.clone();
+            (ask.preemptible, ask.cmd) = (true, vec!["sleep".into(), secs.into()]);
+            let id = daemon.submit(&who, ask, None).unwrap();
+            daemon.grant(&mut daemon.lock(), id, vec![0]);
+            let ended = || daemon.exit_path(id).exists();
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                if daemon.lock().jobs[&id].spawned && (ended() || secs == "60") {
+                    break;
+                }
+            }
+            // It is not known yet whether it has ended.
+            let left = daemon.set_drain(&who, "0", Some("fan".into()), true);
+            assert_eq!(left.unwrap(), []);
+            {
+                let mut inner = daemon.lock();
+                daemon.reap(&mut inner, &HashMap::new(), false);
+                daemon.schedule(&mut inner, &HashMap::new());
+                assert_eq!(inner.jobs[&id].rec.state, after);
+            }
+            for _ in 0..100 {
+                if ended() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(ended(), "never told to stop");
+        }
     }
 
     #[tokio::test]

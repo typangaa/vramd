@@ -14,6 +14,8 @@ WatchdogSec=360
 User=vramd
 Group=vramd
 ExecStart=/usr/bin/vramd daemon --system
+# As root (+), who is an admin. Fails with the reason if the file is refused.
+ExecReload=+/usr/bin/vramd admin reload
 Environment=PATH=/usr/bin:/bin
 Environment=VRAMD_CONFIG=/etc/vramd/config.toml
 Environment=VRAMD_STATE_DIR=/var/lib/vramd

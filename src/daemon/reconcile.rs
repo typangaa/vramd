@@ -106,7 +106,9 @@ impl Daemon {
 
     /// Between SIGTERM and SIGKILL for this job.
     pub(super) fn grace_s(&self, rec: &store::Job) -> u64 {
-        rec.ask.grace_s.unwrap_or(self.config.daemon.grace_s)
+        rec.ask
+            .grace_s
+            .unwrap_or_else(|| self.config().daemon.grace_s)
     }
 
     /// Tell a running job to leave, however it is run.
@@ -189,7 +191,7 @@ impl Daemon {
             }
             let seen = usage.get(&job.unit());
             if self.alive(job, Some(usage)) {
-                let max = self.config.daemon.max_log;
+                let max = self.config().daemon.max_log;
                 let size = self.log_bytes(job, seen);
                 if overdue {
                     self.stop_unit(job, true);

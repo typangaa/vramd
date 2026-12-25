@@ -21,6 +21,8 @@ wait_for "status as bob" sys bob status
 eq "socket" "$(stat -c '%U:%G %a' /run/vramd/vramd.sock)" "vramd:vramd 666"
 eq "state dir" "$(stat -c '%U %a' /var/lib/vramd)" "vramd 700"
 
+systemctl reload vramd || fail "cannot reload the packaged config"
+
 # A job runs through the helper.
 id=$(ssubmit alice --no-gpu -- true)
 done_jobs() { sys alice history --json | python3 -c 'import json,sys; print(sum(j["state"] == "done" for j in json.load(sys.stdin)))'; }

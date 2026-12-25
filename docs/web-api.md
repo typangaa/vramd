@@ -46,7 +46,7 @@ Where the daemon differs from the draft below:
 2. **Jobs**: list with state filter and paging; cancel (with confirm; one job or, from its detail, its whole array); detail with resources, times and the reason it
    waits or ended; live log tail.
 3. **Usage**: GPU-hours and CPU-hours per day; for admins, per user with share and fair-share factor.
-4. **Admin** (only when `admin` is true): drain and resume a GPU.
+4. **Admin** (only when `admin` is true): drain (optionally stopping what may be stopped) and resume a GPU.
 
 Must work in light and dark (`prefers-color-scheme`) and on a phone-width screen.
 
@@ -126,4 +126,7 @@ Without `offset`, returns the last 64 KiB. Poll with `next_offset` until `eof`. 
 A non-admin gets only their own numbers.
 
 ### `POST /api/gpus/{index}/drain` `{"reason": "fan"}` and `POST /api/gpus/{index}/resume`
-Admin only. Return `{}`. Running jobs are not stopped.
+Admin only. Return `{}`. Running jobs are not stopped, unless the drain has `"preempt": true`: then the LLM servers on
+the GPU are stopped once their requests are done and preemptible jobs are told to leave (`--requeue` ones queue again).
+The answer names the jobs that stay: `{"left": [{"id": "123", "user": "alice", "name": "train"}]}`. An empty reason
+keeps the one of an earlier drain.

@@ -19,6 +19,7 @@ export default function Admin({ status }) {
 
 function GpuControl({ gpu, refresh }) {
   const [reason, setReason] = useState('')
+  const [preempt, setPreempt] = useState(false)
   const [asking, setAsking] = useState(false)
   const action = useAction(refresh)
   const path = `gpus/${gpu.index}`
@@ -28,8 +29,9 @@ function GpuControl({ gpu, refresh }) {
     if (reason.trim()) setAsking(true)
   }
   const drain = async () => {
-    await action.run(`${path}/drain`, { reason: reason.trim() })
+    await action.run(`${path}/drain`, { reason: reason.trim(), preempt })
     setReason('')
+    setPreempt(false)
   }
 
   return (
@@ -49,12 +51,20 @@ function GpuControl({ gpu, refresh }) {
             Reason
             <input value={reason} onChange={(e) => setReason(e.target.value)} required pattern=".*\S.*" maxLength={200} />
           </label>
+          <p><label>
+            <input type="checkbox" checked={preempt} onChange={(e) => setPreempt(e.target.checked)} />{' '}
+            Also stop its LLM servers and preemptible jobs
+          </label></p>
           <button type="submit" className="danger" disabled={action.busy}>Drain GPU {gpu.index}</button>
         </form>
       )}
       {asking && (
         <Confirm title={`Drain GPU ${gpu.index}?`} action="Drain" onConfirm={drain} onClose={() => setAsking(false)}>
-          <p>Running jobs continue; no new jobs will start here.</p>
+          <p>
+            No new jobs will start here. {preempt
+              ? 'LLM servers and preemptible jobs on it are stopped; other jobs continue.'
+              : 'Running jobs continue.'}
+          </p>
         </Confirm>
       )}
     </section>

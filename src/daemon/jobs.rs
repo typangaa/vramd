@@ -17,6 +17,9 @@ pub(super) struct Job {
     /// What the command returned, when known.
     pub exit: Option<i32>,
     pub impossible_since: Option<Instant>,
+    /// `drain --preempt` wants it off its card: done by the next `schedule`,
+    /// which knows whether it has ended.
+    pub evict: bool,
 }
 
 /// The detail of a job told to leave for someone else.
@@ -60,8 +63,14 @@ impl Job {
             saved: (rec.state, rec.cancelled),
             exit: None,
             impossible_since: None,
+            evict: false,
             rec,
         }
+    }
+
+    /// Gives way to more important work.
+    pub fn yields(&self) -> bool {
+        self.rec.ask.preemptible && self.rec.ask.class != Class::Interactive
     }
 
     pub fn preempted(&self) -> bool {
@@ -278,6 +287,7 @@ impl Daemon {
         mut ask: Ask,
         events: Option<mpsc::UnboundedSender<Event>>,
     ) -> Result<u64> {
+        let config = self.config();
         if ask.kind == Kind::Submit && (ask.cmd.is_empty() || ask.cwd.is_empty()) {
             bail!("submit needs a command and a working directory");
         }
@@ -287,7 +297,7 @@ impl Daemon {
         // What was left out is ours to say. A hold with a command is limited like
         // any job in system mode.
         if ask.use_defaults || (self.system && ask.kind == Kind::Hold && !ask.cmd.is_empty()) {
-            let d = &self.config.defaults;
+            let d = &config.defaults;
             if ask.request.ram_mib == 0 {
                 ask.request.ram_mib = d.ram;
             }
@@ -335,7 +345,8 @@ impl Daemon {
         }
         let user = access::user_name(who.uid);
         // Outside the lock: the group lookup may be slow.
-        let limits = self.config.limits.resolve(&user, &access::groups(&user));
+        let groups = access::groups(&user);
+        let limits = config.limits.resolve(&user, &groups);
         let mut inner = self.lock();
         if let Some(reason) = self.impossible(&inner, &ask.request) {
             bail!("{reason}");
@@ -358,7 +369,9 @@ impl Daemon {
                 );
             }
         }
-        inner.limits.insert(who.uid, limits.clone());
+        // Admitted by the configuration it arrived under, scheduled by the current.
+        let current = self.config().limits.resolve(&user, &groups);
+        inner.limits.insert(who.uid, current);
         let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);
         let (unfinished, queued) = own.fold((0, 0), |(n, q), j| {
             (n + 1, q + usize::from(j.rec.state == State::Queued))
@@ -378,7 +391,7 @@ impl Daemon {
             u32::try_from(queued + tasks - 1).unwrap_or(u32::MAX),
         )
         .map_err(anyhow::Error::msg)?;
-        let max = policy::grace_ceiling(&limits, self.config.daemon.grace_s);
+        let max = policy::grace_ceiling(&limits, self.config().daemon.grace_s);
         if ask.grace_s.is_some_and(|g| !(1..=max).contains(&g)) {
             bail!("--grace must be between 1 s and your maximum of {max} s");
         }

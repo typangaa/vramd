@@ -201,8 +201,8 @@ impl Job {
     }
 }
 
-/// A state transition. `gpus`, `gpu_uuids`, `limits` and `cost_rate` count only
-/// when starting.
+/// A state transition. `gpus`, `gpu_uuids`, `limits`, `cost_rate` and
+/// `time_limit_s` count only when starting.
 #[derive(Debug, Clone, Default)]
 pub struct Change {
     pub state: State,
@@ -214,6 +214,7 @@ pub struct Change {
     pub limits: Limits,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
+    pub time_limit_s: Option<u64>,
     pub exit: Option<i32>,
     /// Sticky: once set it stays.
     pub cancelled: bool,
@@ -803,14 +804,15 @@ fn transition(tx: &Transaction, id: u64, c: &Change) -> Result<()> {
         wanted.limits = c.limits.clone();
         tx.execute(
             "UPDATE job SET started = ?2, gpu_uuids = ?3, cost_rate = ?4, request = ?5, \
-             started_mono = ?6 WHERE id = ?1",
+             started_mono = ?6, time_limit_s = ?7 WHERE id = ?1",
             params![
                 id,
                 c.at,
                 json(&c.gpu_uuids)?,
                 c.cost_rate,
                 json(&wanted)?,
-                c.mono
+                c.mono,
+                c.time_limit_s
             ],
         )?;
         tx.execute(

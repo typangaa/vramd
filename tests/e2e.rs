@@ -2115,7 +2115,7 @@ fn a_drained_card_gets_no_new_work_and_stays_drained_over_a_restart() {
     let other = d.submit(&["--gpu", "1"], "true");
     d.job_state(other, "done");
     for (method, path, body) in [
-        ("POST", "/v1/drains", r#"["1","x"]"#),
+        ("POST", "/v1/drains", r#"["1","x",true]"#),
         ("DELETE", "/v1/drains/GPU-0", ""),
     ] {
         let answer = request(&d, BOB, method, path, body);
@@ -2733,7 +2733,7 @@ fn one_users_unfinished_specs_are_capped() {
 fn only_admins_see_who_drained_a_card() {
     let d = Daemon::start(PLAIN);
     probed(&d);
-    let drained = request(&d, 0, "POST", "/v1/drains", r#"["0","fan"]"#);
+    let drained = request(&d, 0, "POST", "/v1/drains", r#"["0","fan",false]"#);
     assert!(drained.contains("200 OK"), "{drained}");
     let admin = request(&d, 0, "GET", "/v1/drains", "");
     assert!(admin.contains("by_uid") && admin.contains("fan"), "{admin}");
@@ -3415,4 +3415,193 @@ fn the_web_interface_cancels_a_whole_array() {
             .iter()
             .all(|&id| job(s, id)["state"] != "queued" && job(s, id)["state"] != "running")
     });
+}
+
+/// Rewrite the configuration and have the daemon read it; what it said.
+fn reload(d: &Daemon, config: &str) -> (i32, String) {
+    std::fs::write(d.path("config.toml"), config).unwrap();
+    let out = d.command().args(["admin", "reload"]).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    (out.status.code().unwrap(), said)
+}
+
+#[test]
+fn a_reload_changes_what_is_new_and_disturbs_nothing_that_runs() {
+    let site = Site::start();
+    let (d, base) = (&site.d, format!("[daemon]\ndashboard = '{}'\n", site.host));
+    let session = site.login(ALICE);
+    let pid = |d: &Daemon| d.child.id();
+    let before = pid(d);
+    let two = d.submit(&["--gpus", "2"], "sleep 6");
+    d.job_state(two, "running");
+    let mut run = d.command();
+    run.args(["run", "--no-gpu", "--", "sh", "-c", "sleep 5; exit 7"]);
+    let mut run = run.spawn().unwrap();
+    d.job_state(2, "running");
+    let queued = d.submit(&["--gpus", "2"], "true");
+
+    let lower = format!("{base}[limits]\nmax_gpus = 1\nmax_time = '1h'\n[defaults]\ncpus = 3\n");
+    assert!(request(d, BOB, "POST", "/v1/admin/reload", "").contains("only an admin"));
+    assert_eq!(reload(d, &lower).0, 0);
+    let refused = d
+        .command()
+        .args(["submit", "--gpus", "2", "--", "true"])
+        .output();
+    let refused = String::from_utf8_lossy(&refused.unwrap().stderr).into_owned();
+    assert!(refused.contains("above your limit of 1 cards"), "{refused}");
+    assert_eq!(d.output(&["submit", "--no-gpu", "--", "sleep", "30"]).0, 0);
+    let s = d.job_state(4, "running");
+    assert_eq!(job(&s, 4)["cpus"], 3);
+    // Above the new limit, both go on; what only waited can never start now.
+    assert_eq!(job(&s, two)["state"], "running", "{s}");
+    assert_eq!(status_of(&site.get(&session, "/api/status")), "200");
+    assert_eq!(run.wait().unwrap().code(), Some(7));
+    d.job_state(two, "done");
+    let s = d.job_state(queued, "failed");
+    assert!(job(&s, queued)["detail"]
+        .as_str()
+        .unwrap()
+        .contains("above your limit"));
+    d.output(&["cancel", "4"]);
+
+    // Wrong, gone, or not to be had without a restart: the old one stays, whole.
+    let moved = lower
+        .replace(&site.host, "127.0.0.1:1")
+        .replace("cpus = 3", "cpus = 5");
+    let (code, said) = reload(d, &moved);
+    assert!(code == 2 && said.contains("[daemon] dashboard"), "{said}");
+    let (code, said) = reload(d, &lower.replace("max_gpus", "max_gpu"));
+    assert!(code == 2 && said.contains("max_gpu"), "{said}");
+    std::fs::remove_file(d.path("config.toml")).unwrap();
+    assert_eq!(d.output(&["admin", "reload"]).0, 2);
+    assert_eq!(d.output(&["submit", "--no-gpu", "--", "true"]).0, 0);
+    assert_eq!(job(&d.job_state(5, "done"), 5)["cpus"], 3);
+
+    // SIGHUP does the same, and says in the log how it went.
+    let hangup = |config: &str, said: &str| {
+        let log = || std::fs::read_to_string(d.path("daemon.log")).unwrap();
+        let old = log().len();
+        std::fs::write(d.path("config.toml"), config).unwrap();
+        // SAFETY: signals the daemon this test started.
+        unsafe { libc::kill(d.child.id() as i32, libc::SIGHUP) };
+        d.until(said, |_| log()[old..].contains(said));
+    };
+    hangup("nonsense", "not reloaded, the old one stays");
+    hangup(
+        &lower.replace("cpus = 3", "cpus = 4"),
+        "configuration reloaded",
+    );
+    assert_eq!(d.output(&["submit", "--no-gpu", "--", "true"]).0, 0);
+    assert_eq!(job(&d.job_state(6, "done"), 6)["cpus"], 4);
+    assert_eq!(status_of(&site.get(&session, "/api/status")), "200");
+    assert_eq!(pid(d), before);
+}
+
+#[test]
+fn a_lowered_max_time_holds_for_jobs_that_wait() {
+    let mut d = Daemon::start(PLAIN);
+    let block = d.submit(&["--gpu", "0"], "sleep 6");
+    d.job_state(block, "running");
+    let long = d.submit(&["--gpu", "0", "--time", "10h"], "touch ran");
+    let open = d.submit(&["--gpu", "0"], "sleep 60");
+    let lower = format!("{PLAIN}[limits]\nmax_time = '4s'\n");
+    assert_eq!(reload(&d, &lower).0, 0);
+    let s = d.job_state(open, "running");
+    // What ran already went on, and what may never start did not go first.
+    assert_eq!(job(&s, block)["state"], "done", "{s}");
+    assert_eq!(job(&s, long)["state"], "queued", "{s}");
+    // It is on disk too.
+    d.restart("-KILL");
+    let s = d.job_state(open, "failed");
+    let detail = |s: &Value, id| job(s, id)["detail"].as_str().unwrap().to_string();
+    assert!(detail(&s, open).starts_with("time limit"), "{s}");
+    let s = d.job_state(long, "failed");
+    assert!(detail(&s, long).contains("above your maximum"), "{s}");
+}
+
+#[test]
+fn a_reload_changes_how_long_a_gate_holds_a_request() {
+    let (d, listen) = resident(|c| c);
+    d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(1, "running");
+    let config = std::fs::read_to_string(d.path("config.toml")).unwrap();
+    let short = config.replace("max_hold_s = 20", "max_hold_s = 1");
+    let long_held = through(&listen, "/v1/x");
+    d.until("held", |s| s["services"][0]["waiting"] == 1);
+    assert_eq!(reload(&d, &short).0, 0);
+    let start = Instant::now();
+    assert!(get(&listen).starts_with("HTTP/1.1 503"));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    // The one from before is still held, and is served in its time.
+    assert_eq!(d.status().unwrap()["services"][0]["waiting"], 1);
+    d.output(&["cancel", "1"]);
+    assert!(long_held.join().unwrap().starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn drain_preempt_clears_a_card_of_what_may_be_stopped() {
+    let (d, listen) = resident(|c| c);
+    let again = d.submit(&["--gpu", "0", "--vram", "1G", "--requeue"], "sleep 60");
+    d.job_state(again, "running");
+    let firm = d.submit(
+        &["--gpu", "0", "--vram", "1G", "--name", "firm"],
+        "sleep 60",
+    );
+    let gone = d.submit(&["--gpu", "0", "--vram", "1G", "--preemptible"], "sleep 60");
+    let other = d.submit(&["--gpu", "1", "--vram", "1G", "--preemptible"], "sleep 60");
+    for id in [firm, gone, other] {
+        d.job_state(id, "running");
+    }
+    let later = d.submit(&["--gpu", "0", "--vram", "1G"], "sleep 60");
+    d.job_state(later, "running");
+    let (code, out) = d.output(&["drain", "0", "--preempt"]);
+    assert_eq!(code, 0);
+    let named: Vec<&str> = out.lines().collect();
+    assert_eq!(named.len(), 2, "{out}");
+    assert!(named[0].starts_with(&format!("job {firm} ")) && named[0].contains("(firm)"));
+    assert!(named[1].starts_with(&format!("job {later} ")), "{out}");
+    let s = d.job_state(again, "queued");
+    d.job_state(gone, "failed");
+    for id in [firm, later, other] {
+        assert_eq!(job(&s, id)["state"], "running", "{s}");
+    }
+    // Queued behind it, but it keeps its place.
+    let behind = d.submit(&["--gpu", "0"], "sleep 60");
+    d.output(&["cancel", &firm.to_string()]);
+    d.output(&["cancel", &later.to_string()]);
+    d.job_state(later, "failed");
+    assert_eq!(d.output(&["undrain", "0"]).0, 0);
+    let s = d.job_state(again, "running");
+    assert_eq!(job(&s, behind)["state"], "queued", "{s}");
+    d.output(&["cancel", &behind.to_string()]);
+    d.output(&["cancel", &again.to_string()]);
+    d.output(&["cancel", &other.to_string()]);
+
+    // The server leaves too, with nobody waiting for the card, and stays away.
+    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert_eq!(d.output(&["drain", "0", "--preempt"]), (0, String::new()));
+    d.until("llm stopped", |s| s["services"][0]["state"] == "stopped");
+    let wanted = through(&listen, "/v1/x");
+    pause(2500);
+    let s = d.status().unwrap();
+    assert_eq!(s["services"][0]["state"], "stopped", "{s}");
+    assert_eq!(d.output(&["undrain", "0"]).0, 0);
+    assert!(wanted.join().unwrap().starts_with("HTTP/1.1 200"));
+}
+
+#[test]
+fn an_admin_may_clear_a_card_from_the_web() {
+    let site = Site::start();
+    submit_as(&site.d, ALICE, "stays", "sleep 30");
+    site.d.job_state(1, "running");
+    let clear = r#"{"reason":"fan","preempt":true}"#;
+    let (alice, root) = (site.login(ALICE), site.login(0));
+    let no = site.post(&alice, "/api/gpus/0/drain", clear);
+    assert_eq!(status_of(&no), "403");
+    let (_, left) = site.post(&root, "/api/gpus/0/drain", clear);
+    let left: Value = serde_json::from_str(&left).unwrap();
+    assert_eq!(
+        (&left["left"][0]["id"], &left["left"][0]["name"]),
+        (&"1".into(), &"stays".into())
+    );
 }

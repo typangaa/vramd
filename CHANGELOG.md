@@ -16,7 +16,10 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   (`--enforce-devices`, off by default).
 - Per-user limits and card-hour quotas (`[limits]`), time limits (`--time`,
   state `timeout`), fair share, `vramd why`, `vramd usage`.
-- `submit --after` and `--array`; `vramd drain` and `undrain`.
+- `submit --after` and `--array`; `vramd drain` and `undrain`; `drain --preempt`
+  also stops the card's LLM servers and preemptible jobs.
+- `vramd admin reload` (`systemctl reload vramd`) applies a changed configuration
+  without a restart.
 - `vramd wait ID`: block until a job, or its `--array`, ends; exits as it did.
 - A job using clearly more VRAM than it declared says so in `status` and the web
   interface (a warning only).
@@ -55,6 +58,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - `--ram` and `--cpus` left out of `run` or `submit` come from the `[defaults]`
   of the daemon's configuration; the client no longer reads one for them.
 - Piping any command into `head` ends quietly.
+- SIGHUP reloads the configuration; it used to end the daemon, as closing the
+  terminal it runs in did.
 
 ### Fixed
 

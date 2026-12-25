@@ -2,7 +2,9 @@
 # Single-user mode:  ~/.config/vramd/config.toml
 # Multi-user mode:   /etc/vramd/config.toml
 # A line starting "#key" is an optional setting. Check with `vramd check-config`
-# and restart the daemon after a change.
+# and apply a change with `vramd admin reload` (multi-user mode: with sudo). That
+# leaves everything running, and refuses a file that is wrong or that changes the
+# dashboard address or a [[service]] other than its timeouts: those need a restart.
 
 [daemon]
 dashboard = "127.0.0.1:8787"   # web interface and /metrics; "" disables
@@ -10,7 +12,7 @@ dashboard = "127.0.0.1:8787"   # web interface and /metrics; "" disables
 grace_s = 30                   # between SIGTERM and SIGKILL
 pin_cpus = false               # give each job its own CPU cores
 history_days = 30              # ended jobs and logs older than this go; 0 keeps them
-max_log = "1G"                 # a job with a larger log is stopped; 0: no limit
+max_log = "1G"                 # a job with a larger log is stopped; 0: no limit; lower: restart
 #admin_group = "vramd-admin"   # multi-user mode: admins besides root (must exist)
 
 [headroom]                     # never handed out

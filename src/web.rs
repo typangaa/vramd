@@ -96,7 +96,8 @@ impl FromRequestParts<Arc<Daemon>> for Who {
 
 /// On the control socket: a login link for the caller.
 pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
-    let c = &d.config.daemon;
+    let config = d.config();
+    let c = &config.daemon;
     let (user, at) = (user_name(caller.uid), now());
     let mut held = SESSIONS.lock().unwrap();
     held.retain(|_, s| s.until > at);
@@ -121,6 +122,21 @@ pub(crate) async fn code(State(d): App, caller: Caller) -> Out {
         url => url.trim_end_matches('/').to_string(),
     };
     Ok(Json(json!({ "url": format!("{base}/#code={code}") })))
+}
+
+/// Decide again who is an admin, by the user database.
+pub(crate) fn regroup(is_admin: impl Fn(&str) -> bool) {
+    let mut users = BTreeMap::new();
+    for s in SESSIONS.lock().unwrap().values() {
+        users.insert(s.user.clone(), s.caller.uid == 0);
+    }
+    // Not under the lock: a directory service may be slow.
+    users
+        .iter_mut()
+        .for_each(|(u, admin)| *admin |= is_admin(u));
+    for s in SESSIONS.lock().unwrap().values_mut() {
+        s.caller.admin = *users.get(&s.user).unwrap_or(&s.caller.admin);
+    }
 }
 
 fn session(s: &Sess, token: Option<&str>) -> Json<Value> {
@@ -311,11 +327,19 @@ async fn usage(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
 
 async fn drain(State(d): App, who: Who, Path(gpu): Path<String>, Json(b): Json<Value>) -> Out {
     let why = b["reason"].as_str().unwrap_or_default();
-    done(d.set_drain(&who.0.caller, &gpu, Some(why.into())))
+    let preempt = b["preempt"] == true;
+    let left = d.set_drain(&who.0.caller, &gpu, Some(why.into()), preempt)?;
+    let left = left.into_iter();
+    let left =
+        left.map(|(id, user, name)| json!({ "id": id.to_string(), "user": user, "name": name }));
+    Ok(Json(match preempt {
+        true => json!({ "left": left.collect::<Vec<_>>() }),
+        false => json!({}),
+    }))
 }
 
 async fn resume(State(d): App, who: Who, Path(gpu): Path<String>) -> Out {
-    done(d.set_drain(&who.0.caller, &gpu, None))
+    done(d.set_drain(&who.0.caller, &gpu, None, false).map(drop))
 }
 
 /// The three embedded files, under their fixed names.
@@ -350,7 +374,7 @@ fn host_ok(c: &crate::config::Daemon, host: &str) -> bool {
 /// Refuse foreign hosts (DNS rebinding) and set the headers every answer needs.
 async fn guard(State(d): App, req: Request, next: Next) -> Response {
     let host = req.headers().get("host").and_then(|h| h.to_str().ok());
-    let mut res = match host.is_some_and(|h| host_ok(&d.config.daemon, h)) {
+    let mut res = match host.is_some_and(|h| host_ok(&d.config().daemon, h)) {
         true => next.run(req).await,
         false => StatusCode::FORBIDDEN.into_response(),
     };
@@ -573,6 +597,22 @@ mod tests {
         assert!(kept(&hash_key(&token)) && !kept(&token));
         // A session token is no login code.
         assert!(login(&token).await.is_err());
+    }
+
+    #[test]
+    fn a_session_is_an_admins_only_while_its_user_is_one() {
+        let add = |user: &str, uid| {
+            let mut s = sess(now() + 60);
+            (s.user, s.caller.uid) = (user.into(), uid);
+            SESSIONS.lock().unwrap().insert(format!("of {user}"), s);
+        };
+        let admin = |user: &str| SESSIONS.lock().unwrap()[&format!("of {user}")].caller.admin;
+        add("anne", 11);
+        add("root", 0);
+        regroup(|user| user == "anne");
+        assert!(admin("anne") && admin("root"));
+        regroup(|_| false);
+        assert!(!admin("anne") && admin("root"));
     }
 
     #[test]

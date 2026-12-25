@@ -28,6 +28,15 @@ pub struct Handle {
     in_flight: AtomicUsize,
     waiting: AtomicUsize,
     last_active: Mutex<Instant>,
+    timeouts: Mutex<Timeouts>,
+}
+
+/// What the gate goes by for each new request.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timeouts {
+    pub max_hold: Duration,
+    /// Longest wait for the server to begin its answer.
+    pub response: Duration,
 }
 
 /// One forwarded request. Keep it alive until the response body ends.
@@ -57,7 +66,16 @@ impl Handle {
             in_flight: AtomicUsize::new(0),
             waiting: AtomicUsize::new(0),
             last_active: Mutex::new(Instant::now()),
+            timeouts: Mutex::default(),
         })
+    }
+
+    pub fn timeouts(&self) -> Timeouts {
+        *self.timeouts.lock().expect("lock")
+    }
+
+    pub fn set_timeouts(&self, new: Timeouts) {
+        *self.timeouts.lock().expect("lock") = new;
     }
 
     pub fn state(&self) -> State {

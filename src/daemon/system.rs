@@ -245,7 +245,7 @@ mod tests {
         let id = inner.store.insert(&new).unwrap()[0];
         let rec = inner.store.job(id).unwrap().unwrap();
         inner.jobs.insert(id, Job::new(rec, None));
-        let limits = daemon.config.limits.resolve("u", &[]);
+        let limits = daemon.config().limits.resolve("u", &[]);
         inner.limits.insert(1000, limits);
         assert_eq!(daemon.waiters(&inner, &HashMap::new()).len(), 1);
         // A tick's unit list may no longer name it while a second reap runs.

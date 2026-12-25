@@ -234,13 +234,17 @@ async fn drains(State(d): App, who: Caller) -> Response {
     reply(d.drains(&who))
 }
 
-/// `[card, reason]`.
-async fn drain(State(d): App, who: Caller, Json((gpu, why)): Json<(String, String)>) -> Response {
-    reply(d.set_drain(&who, &gpu, Some(why)))
+/// `[card, reason, preempt]`; answers with the jobs that `preempt` left there.
+async fn drain(
+    State(d): App,
+    who: Caller,
+    Json((gpu, why, preempt)): Json<(String, String, bool)>,
+) -> Response {
+    reply(d.set_drain(&who, &gpu, Some(why), preempt))
 }
 
 async fn undrain(State(d): App, who: Caller, UrlPath(gpu): UrlPath<String>) -> Response {
-    reply(d.set_drain(&who, &gpu, None))
+    reply(d.set_drain(&who, &gpu, None, false))
 }
 
 #[derive(serde::Deserialize)]
@@ -250,6 +254,15 @@ struct Backup {
 
 async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response {
     done(d.backup(&who, &to.path))
+}
+
+async fn reload(State(d): App, who: Caller) -> Response {
+    if !who.admin {
+        return refuse(anyhow::anyhow!("only an admin may do that"));
+    }
+    // It asks a directory service about every user.
+    let result = tokio::task::spawn_blocking(move || d.reload()).await;
+    done(result.unwrap_or_else(|e| Err(e.into())))
 }
 
 async fn key_new(State(d): App, who: Caller) -> Response {
@@ -394,6 +407,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/status", get(status))
         .route("/v1/history", get(history))
         .route("/v1/admin/backup", post(backup))
+        .route("/v1/admin/reload", post(reload))
         .route("/v1/jobs", post(submit))
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
@@ -457,8 +471,12 @@ where
     });
 }
 
-/// Bind everything, then schedule until SIGINT or SIGTERM.
+/// Bind everything, then schedule until SIGINT or SIGTERM. SIGHUP reloads the
+/// configuration.
 pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    // From here on it no longer ends us.
+    let mut hangup = signal(SignalKind::hangup())?;
     if UnixStream::connect(socket).await.is_ok() {
         bail!("another vramd is listening on {}", socket.display());
     }
@@ -470,7 +488,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         std::fs::set_permissions(socket, std::fs::Permissions::from_mode(mode))?;
     }
 
-    let addr = daemon.config.daemon.dashboard.clone();
+    let addr = daemon.config().daemon.dashboard.clone();
     if !addr.is_empty() {
         let app = crate::web::router(daemon.clone());
         listen(&daemon, addr, |tcp| axum::serve(tcp, app)).await;
@@ -488,16 +506,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             .filter_map(|h| h.path_prefix())
             .collect();
         listen(&daemon, cfg.listen, move |tcp| {
-            crate::gate::serve(
-                tcp,
-                cfg.backend,
-                handle,
-                cfg.health_path,
-                reserved,
-                Duration::from_secs(cfg.max_hold_s),
-                Duration::from_secs(cfg.response_timeout_s),
-                access,
-            )
+            crate::gate::serve(tcp, cfg.backend, handle, cfg.health_path, reserved, access)
         })
         .await;
     }
@@ -518,10 +527,16 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     eprintln!("vramd: {version}, control socket {}", socket.display());
     crate::daemon::notify("READY=1");
 
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+    let mut term = signal(SignalKind::terminate())?;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = term.recv() => break,
+            _ = hangup.recv() => {
+                let daemon = daemon.clone();
+                tokio::task::spawn_blocking(move || daemon.reload());
+            }
+        }
     }
     eprintln!("vramd: stopping; jobs keep running");
     daemon.close();
