@@ -1,6 +1,6 @@
 //! The web interface (`/api`, the embedded page) and Prometheus metrics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -12,6 +12,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 
+use crate::daemon::meter::{Held, OTHER};
 use crate::daemon::{now, user_name, Caller, Daemon, CHUNK};
 use crate::gate::hash_key;
 use crate::probe::GpuInfo;
@@ -227,6 +228,7 @@ struct Q {
     limit: Option<u32>,
     offset: Option<u64>,
     days: Option<u64>,
+    hours: Option<u64>,
     array: Option<bool>,
 }
 
@@ -241,7 +243,12 @@ async fn jobs(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
     let mut rows = d.records(&who.0.caller, f)?;
     let next = (rows.len() > n).then(|| rows[n - 1].id.to_string());
     rows.truncate(n);
-    let jobs: Vec<_> = rows.iter().map(job).collect();
+    let peaked = |r: &store::Job| {
+        let mut v = job(r);
+        v["peak"] = json!(d.peak(r.id));
+        v
+    };
+    let jobs: Vec<_> = rows.iter().map(peaked).collect();
     Ok(Json(json!({ "jobs": jobs, "next_before": next })))
 }
 
@@ -255,6 +262,7 @@ async fn detail(State(d): App, who: Who, Path(id): Path<u64>) -> Out {
     let r = rows.iter().find(|r| r.id == id).context("no such job")?;
     let mut v = job(r);
     (v["cmd"], v["cwd"]) = (json!(r.ask.cmd), json!(r.ask.cwd));
+    v["peak"] = json!(d.peak(id));
     Ok(Json(v))
 }
 
@@ -323,6 +331,84 @@ async fn usage(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
         json!({ "user": user, "gpu_hours": h(*gpu_s), "cpu_hours": h(*cpu_s), "share": share, "fair_factor": fair })
     }).collect();
     Ok(Json(json!({ "days": days, "users": users })))
+}
+
+/// What every program held over the last hours, in steps, and holds now. Only an
+/// admin is told of programs that are neither services nor the caller's jobs:
+/// for others they are one, without a name.
+async fn timeline(State(d): App, who: Who, Query(q): Query<Q>) -> Out {
+    let c = &who.0.caller;
+    let (hours, step) = match q.hours {
+        Some(6) => (6, 120),
+        Some(168) => (168, 1800),
+        _ => (24, 300),
+    };
+    let steps = (hours * 3600 / step) as usize;
+    // On whole steps, so that a measurement never moves from one to another.
+    let since = (now() / step + 1 - steps as u64) * step;
+    let shown = |kind: &str, uid: i64| {
+        c.admin || kind == "service" || kind == "job" && uid == i64::from(c.uid)
+    };
+    let (daemon, empty) = (d.clone(), vec![Value::Null; steps]);
+    let samples = tokio::task::spawn_blocking(move || daemon.samples(since, step)).await;
+    let samples = samples.context("read the samples")??;
+    let measured: BTreeSet<u64> = samples.iter().map(|s| s.0).collect();
+    let mut all = BTreeMap::<(&str, &str), BTreeMap<&str, Vec<u64>>>::new();
+    for (at, (kind, name, uid, what, n)) in &samples {
+        let key = match shown(kind, *uid) {
+            true => (kind.as_str(), name.as_str()),
+            false => ("other", OTHER),
+        };
+        let line = all.entry(key).or_default().entry(what);
+        if let Some(sum) = line.or_insert(vec![0; steps]).get_mut(*at as usize) {
+            *sum += n;
+        }
+    }
+    let line = |values: &Vec<u64>| {
+        let mut line = empty.clone();
+        for i in measured.iter().filter(|i| **i < steps as u64) {
+            line[*i as usize] = json!(values[*i as usize]);
+        }
+        line
+    };
+    let programs: Vec<Value> = all.iter().map(|((kind, name), lines)| {
+        let mut lines: BTreeMap<_, _> = lines.iter().map(|(what, v)| (*what, line(v))).collect();
+        let (ram, cpu) = (lines.remove("ram"), lines.remove("cpu"));
+        json!({ "kind": kind, "name": name, "vram_mib": lines, "ram_mib": ram, "cpu_milli": cpu })
+    }).collect();
+    let (at, held) = d.held();
+    let mut known: Vec<Held> = Vec::new();
+    let mut rest = Held {
+        kind: "other",
+        name: OTHER.into(),
+        ..Held::default()
+    };
+    for h in held {
+        let uid = h.job.as_ref().map_or(-1, |j| j.uid.into());
+        if h.kind != "other" && shown(h.kind, uid) {
+            known.push(h);
+            continue;
+        }
+        rest.ram_mib += h.ram_mib;
+        rest.cpu_milli += h.cpu_milli;
+        for (g, mib) in h.vram {
+            *rest.vram.entry(g).or_default() += mib;
+        }
+    }
+    known.push(rest);
+    let now: Vec<Value> = known
+        .iter()
+        .map(|h| {
+            json!({
+                "kind": h.kind, "name": h.name, "job": h.job.as_ref().map(job),
+                "vram_mib": h.vram, "ram_mib": h.ram_mib, "cpu_milli": h.cpu_milli,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "since": since, "step": step, "steps": steps, "programs": programs,
+        "measured_at": at, "now": now,
+    })))
 }
 
 async fn drain(State(d): App, who: Who, Path(gpu): Path<String>, Json(b): Json<Value>) -> Out {
@@ -408,6 +494,7 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .route("/api/jobs/{id}/cancel", post(cancel))
         .route("/api/jobs/{id}/log", get(log))
         .route("/api/usage", get(usage))
+        .route("/api/timeline", get(timeline))
         .route("/api/gpus/{gpu}/drain", post(drain))
         .route("/api/gpus/{gpu}/resume", post(resume))
         .fallback(assets)

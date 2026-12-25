@@ -1,6 +1,7 @@
 import { Component, createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { api } from './api.js'
-import { clockTime, fullTime, relativeTime, size } from './format.js'
+import { clockTime, fullTime, relativeTime } from './format.js'
+import { Button } from './shadcn.jsx'
 
 const THEME_KEY = 'vramd-theme'
 const THEMES = ['system', 'light', 'dark']
@@ -27,13 +28,11 @@ export function initTheme() {
 
 export function Logo() {
   return (
-    <span className="brand">
-      <svg className="logo-mark" width="22" height="16" viewBox="0 0 22 16" aria-hidden="true">
-        <rect x="0" y="1" width="22" height="6" rx="1.5" fill="currentColor" />
-        <rect x="0" y="9" width="12" height="6" rx="1.5" className="logo-accent" />
-        <rect x="14" y="9" width="8" height="6" rx="1.5" fill="currentColor" opacity="0.45" />
+    <span className="inline-flex items-center gap-2.5 text-base font-semibold">
+      <svg width="24" height="18" viewBox="0 0 26 20" aria-hidden="true" fill="currentColor">
+        <rect width="26" height="5" rx="1" /><rect y="7.5" width="17" height="5" rx="1" /><rect y="15" width="9" height="5" rx="1" />
       </svg>
-      <span>vramd</span>
+      vramd
     </span>
   )
 }
@@ -51,11 +50,11 @@ export class ErrorBoundary extends Component {
   render() {
     if (!this.state.error) return this.props.children
     return (
-      <main className="signed-out">
-        <div role="alert">
+      <main className="mx-auto mt-12 max-w-md p-4">
+        <div role="alert" className="grid justify-items-start gap-3">
           <h1>Something went wrong</h1>
           <p className="muted wrap">{this.state.error.message || 'An unexpected error occurred.'}</p>
-          <button type="button" onClick={() => location.reload()}>Reload</button>
+          <Button onClick={() => location.reload()}>Reload</Button>
         </div>
       </main>
     )
@@ -89,11 +88,11 @@ export function ToastProvider({ children }) {
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      <div className="toasts" role="status" aria-live="polite" aria-atomic="false">
+      <div className="fixed right-4 bottom-4 z-40 grid max-w-[min(360px,calc(100vw-32px))] gap-2" role="status" aria-live="polite" aria-atomic="false">
         {items.map((t) => (
-          <div key={t.id} className={`toast toast-${t.tone}`}>
+          <div key={t.id} className={`flex items-center justify-between gap-3 rounded-lg border bg-card py-2 pr-2 pl-4 shadow-lg ${t.tone === 'danger' ? 'text-destructive' : ''}`}>
             <span className="wrap">{t.text}</span>
-            <button type="button" className="toast-close" aria-label="Dismiss notification" onClick={() => dismiss(t.id)}>×</button>
+            <Button variant="ghost" size="icon" aria-label="Dismiss notification" onClick={() => dismiss(t.id)}>×</Button>
           </div>
         ))}
       </div>
@@ -102,7 +101,7 @@ export function ToastProvider({ children }) {
 }
 
 const NowCtx = createContext(Math.floor(Date.now() / 1000))
-const useNow = () => useContext(NowCtx)
+export const useNow = () => useContext(NowCtx)
 
 let secNow = Math.floor(Date.now() / 1000)
 let secTimer = null
@@ -152,8 +151,6 @@ export function RelativeTime({ ts }) {
   return <time dateTime={new Date(ts * 1000).toISOString()} title={fullTime(ts)}>{relativeTime(ts, nowSec)}</time>
 }
 
-export const Badge = ({ state, label = state }) => <span className={`badge badge-${state}`}>{label}</span>
-
 export const Alert = ({ children }) => (children ? <p className="alert" role="alert">{children}</p> : null)
 
 export function ConnectionBanner({ poll }) {
@@ -164,28 +161,20 @@ export function ConnectionBanner({ poll }) {
       {poll.error.network
         ? 'Connection lost, showing data from '
         : `${poll.error.message} — showing data from `}
-      <span className="mono">{clockTime(poll.updatedAt)}</span>{tail}
+      <span>{clockTime(poll.updatedAt)}</span>{tail}
     </p>
   )
 }
 
-function Skeleton({ cards = 0, rows = 4 }) {
-  return (
-    <div className="skel-wrap" aria-busy="true">
-      <span className="sr-only">Loading…</span>
-      {cards > 0 ? (
-        <div className="cards">
-          {Array.from({ length: cards }, (_, i) => (
-            <div key={i} className="card skel-card"><div className="skel skel-title" /><div className="skel skel-line" /></div>
-          ))}
-        </div>
-      ) : Array.from({ length: rows }, (_, i) => <div key={i} className="skel skel-row" />)}
-    </div>
-  )
-}
+const Skeleton = () => (
+  <div className="grid gap-4" aria-busy="true">
+    <span className="sr-only">Loading…</span>
+    <div className="skel h-64" /><div className="skel h-32" />
+  </div>
+)
 
 // Loading and error states shared by every polled view.
-export function Loaded({ poll, cards = 0, rows = 4, hideBanner = false, children }) {
+export function Loaded({ poll, hideBanner = false, children }) {
   if (poll.data) {
     return (
       <>
@@ -196,29 +185,25 @@ export function Loaded({ poll, cards = 0, rows = 4, hideBanner = false, children
   }
   if (poll.error) {
     return (
-      <div className="load-error">
+      <div className="grid justify-items-start gap-2">
         <Alert>{poll.error.message}</Alert>
-        <button type="button" onClick={poll.refresh}>Retry</button>
+        <Button onClick={poll.refresh}>Retry</Button>
       </div>
     )
   }
-  return <Skeleton cards={cards} rows={rows} />
+  return <Skeleton />
 }
 
 export function Meter({ label, value, max, text, tone }) {
   const id = useId()
   const cls = tone ? `meter-${tone}` : undefined
   return (
-    <div className="meter">
-      <div className="meter-head"><label htmlFor={id}>{label}</label><span className="mono">{text}</span></div>
+    <div className="mt-4">
+      <div className="mb-1.5 flex flex-wrap justify-between gap-2 text-[13px]"><label htmlFor={id}>{label}</label><span>{text}</span></div>
       <progress id={id} className={cls} value={Math.min(value, max)} max={max || 1}>{text}</progress>
     </div>
   )
 }
-
-export const MemoryMeter = ({ label, used, total }) => (
-  <Meter label={label} value={used} max={total} text={`${size(used)} of ${size(total)}`} />
-)
 
 export function CopyButton({ text, label = 'Copy', toast: toastMsg, disabled = false }) {
   const [copied, setCopied] = useState(false)
@@ -238,9 +223,7 @@ export function CopyButton({ text, label = 'Copy', toast: toastMsg, disabled = f
     })
   }
   return (
-    <button type="button" className="btn-sm" disabled={disabled} onClick={onCopy}>
-      {copied ? 'Copied' : label}
-    </button>
+    <Button size="sm" disabled={disabled} onClick={onCopy}>{copied ? 'Copied' : label}</Button>
   )
 }
 
@@ -251,10 +234,10 @@ export function Confirm({ title, action, tone = 'danger', onConfirm, onClose, ch
   return (
     <dialog ref={ref} aria-labelledby={titleId} onClose={onClose}>
       <h2 id={titleId}>{title}</h2>
-      <div>{children}</div>
-      <div className="actions">
-        <button type="button" autoFocus onClick={() => ref.current.close()}>Back</button>
-        <button type="button" className={tone === 'danger' ? 'danger' : 'primary'} onClick={() => { ref.current.close(); onConfirm() }}>{action}</button>
+      <div className="mt-3 grid gap-2">{children}</div>
+      <div className="mt-5 flex flex-wrap justify-end gap-2">
+        <Button autoFocus onClick={() => ref.current.close()}>Back</Button>
+        <Button variant={tone === 'danger' ? 'destructive' : 'default'} onClick={() => { ref.current.close(); onConfirm() }}>{action}</Button>
       </div>
     </dialog>
   )
@@ -290,8 +273,8 @@ export function CancelButton({ job, action, array = false }) {
   const label = action.busy ? 'Cancelling…' : (array ? 'Cancel array' : 'Cancel')
   return (
     <>
-      <button type="button" className="danger btn-sm" disabled={action.busy} aria-busy={action.busy || undefined}
-        onClick={() => setAsking(true)} aria-label={`Cancel ${what}`}>{label}</button>
+      <Button variant="destructive" size="sm" disabled={action.busy} aria-busy={action.busy || undefined}
+        onClick={() => setAsking(true)} aria-label={`Cancel ${what}`}>{label}</Button>
       {asking && (
         <Confirm title={`Cancel ${what}?`} action={array ? 'Cancel all tasks' : 'Cancel job'} onClose={() => setAsking(false)}
           onConfirm={() => action.run(

@@ -1,6 +1,6 @@
 // In-memory mock of site/src/content/docs/web-api.md for `npm run dev` and `vite preview`. Never part of the build.
 // Login codes: "admin" (admin user) and "alice" (non-admin); anything else is rejected.
-// Test hook: GET /api/_mock accepts reset, error, revoke, fail, no_gpus, no_services, no_jobs, no_usage,
+// Test hook: GET /api/_mock accepts reset, error, revoke, fail, no_gpus, no_services, no_jobs, no_usage, unmeasured,
 // unknown_vram, whole_card, long_log (1 | 200k | utf8 | 0), extra_queued, extra_running.
 
 const now = () => Math.floor(Date.now() / 1000)
@@ -27,6 +27,7 @@ function initialState() {
     noServices: false,
     noJobs: false,
     noUsage: false,
+    unmeasured: false,
     unknownVram: 320,
     wholeCard: false,
     longLog: null,
@@ -66,6 +67,7 @@ export function createMock() {
       if (sp.has('no_services')) st.noServices = sp.get('no_services') === '1'
       if (sp.has('no_jobs')) st.noJobs = sp.get('no_jobs') === '1'
       if (sp.has('no_usage')) st.noUsage = sp.get('no_usage') === '1'
+      if (sp.has('unmeasured')) st.unmeasured = sp.get('unmeasured') === '1'
       if (sp.has('unknown_vram')) st.unknownVram = Math.max(0, Number(sp.get('unknown_vram')) || 0)
       if (sp.has('whole_card')) {
         st.wholeCard = sp.get('whole_card') === '1'
@@ -131,6 +133,7 @@ export function createMock() {
       return send(200, me)
     }
     if (path[0] === 'status') return send(200, buildStatus(me, st))
+    if (path[0] === 'timeline') return send(200, buildTimeline(me, st, Number(url.searchParams.get('hours'))))
     if (path[0] === 'usage') return send(200, buildUsage(me, Number(url.searchParams.get('days')) || 30, st.noUsage))
 
     if (path[0] === 'gpus' && req.method === 'POST') {
@@ -235,8 +238,12 @@ export function mockPlugin() {
   }
 }
 
-const brief = ({ cmd, cwd, preemptible, ...job }) => job
-const fullJob = ({ preemptible, ...job }) => job
+const peak = (job) => (job.started_at && Number(job.id) > 90 ? {
+  peak_vram_mib: job.gpus.length ? job.vram_mib : 0, peak_ram_mib: Math.round(job.ram_mib * 0.8),
+  cpu_ms: Math.round(((job.ended_at ?? now()) - job.started_at) * job.cpus * 600),
+} : null)
+const brief = ({ cmd, cwd, preemptible, ...job }) => ({ ...job, peak: peak(job) })
+const fullJob = ({ preemptible, ...job }) => ({ ...job, peak: peak(job) })
 
 function makeServices() {
   const service = (name, state, gpuList, vram_mib, port, extra) => ({
@@ -315,6 +322,66 @@ function buildStatus(me, st) {
     version: '2.0.0', error: st.statusError, cpus: 48, cpus_reserved: 6,
     ram_total_mib: 257559, ram_available_mib: 187520, gpus, services: activeServices,
   }
+}
+
+// What the mock's jobs, services and a few programs outside vramd would have measured.
+function buildTimeline(me, st, asked) {
+  const hours = [6, 168].includes(asked) ? asked : 24
+  const step = { 6: 120, 24: 300, 168: 1800 }[hours]
+  const steps = hours * 3600 / step
+  const since = (Math.floor(now() / step) + 1 - steps) * step
+  const found = new Map()
+  const put = (kind, name, what, at) => {
+    const shown = me.admin || kind === 'service' || (kind === 'job' && name.own)
+    const [k, n] = shown ? [kind, name.text ?? name] : ['other', 'Other programs']
+    const key = `${k} ${n}`
+    if (!found.has(key)) found.set(key, { kind: k, name: n, vram_mib: {}, ram_mib: null, cpu_milli: null })
+    const p = found.get(key)
+    const line = Array.from({ length: steps }, (_, i) => (since + i * step > now() ? null : Math.round(at(since + i * step, i))))
+    const sum = (old) => (old ? old.map((v, i) => (v == null ? v : v + line[i])) : line)
+    if (what === 'ram' || what === 'cpu') p[`${what}_${what === 'ram' ? 'mib' : 'milli'}`] = sum(p[`${what}_${what === 'ram' ? 'mib' : 'milli'}`])
+    else p.vram_mib[what] = sum(p.vram_mib[what])
+  }
+  const wave = (i, n) => 0.9 + 0.1 * Math.sin(i / 7 + n)
+  const current = []
+  const jobs = st.noJobs ? [] : st.jobs.filter((j) => j.started_at)
+  for (const j of jobs) {
+    const on = (t) => t + step > j.started_at && t < (j.ended_at ?? Infinity)
+    const name = { text: j.name, own: j.user === me.user }
+    for (const g of j.gpus) put('job', name, g, (t, i) => (on(t) ? j.vram_mib * wave(i, 1) : 0))
+    put('job', name, 'ram', (t, i) => (on(t) ? j.ram_mib * 0.8 * wave(i, 2) : 0))
+    put('job', name, 'cpu', (t, i) => (on(t) ? j.cpus * 600 * wave(i, 3) : 0))
+    if (!ENDED.includes(j.state) && (me.admin || name.own)) {
+      current.push({
+        kind: 'job', name: j.name, job: brief(j), vram_mib: Object.fromEntries(j.gpus.map((g) => [g, j.vram_mib])),
+        ram_mib: Math.round(j.ram_mib * 0.8), cpu_milli: j.cpus * 600,
+      })
+    }
+  }
+  for (const s of st.noServices ? [] : st.services) {
+    const live = s.state !== 'stopped'
+    const from = now() - 5 * 3600
+    const to = live ? Infinity : now() - 2 * 3600
+    const on = (t) => t >= from && t < to
+    for (const g of live ? s.gpus : [1]) put('service', s.name, g, (t) => (on(t) ? s.current_mib || s.vram_mib : 0))
+    put('service', s.name, 'ram', (t, i) => (on(t) ? s.vram_mib * 2 * wave(i, 4) : 0))
+    put('service', s.name, 'cpu', (t, i) => (on(t) ? 900 * wave(i, 5) : 0))
+    if (live) {
+      current.push({ kind: 'service', name: s.name, job: null, vram_mib: Object.fromEntries(s.gpus.map((g) => [g, s.current_mib])), ram_mib: s.vram_mib * 2, cpu_milli: 900 })
+    }
+  }
+  const outside = [['firefox', 5600, 900, {}], ['blender', 4100, 2400, st.unknownVram > 1024 ? { 0: st.unknownVram } : {}], ['java', 3100, 300, {}]]
+  for (const [name, ram, cpu, cards] of outside) {
+    for (const [g, mib] of Object.entries(cards)) put('outside', name, g, () => mib)
+    put('outside', name, 'ram', (t, i) => ram * wave(i, 6))
+    put('outside', name, 'cpu', (t, i) => cpu * wave(i, 7))
+    if (me.admin) current.push({ kind: 'outside', name, job: null, vram_mib: cards, ram_mib: ram, cpu_milli: cpu })
+  }
+  put('other', 'Other programs', 'ram', () => 9000)
+  put('other', 'Other programs', 'cpu', () => 500)
+  current.push({ kind: 'other', name: 'Other programs', job: null, vram_mib: st.noGpus ? {} : { 0: 320, 1: 320 }, ram_mib: 9000, cpu_milli: 500 })
+  if (st.unmeasured) return { since, step, steps, programs: [], measured_at: 0, now: [] }
+  return { since, step, steps, programs: [...found.values()], measured_at: now() - 20, now: current }
 }
 
 function buildUsage(me, days, noUsage) {

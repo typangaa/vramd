@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
+import { BookOpen, ChartNoAxesColumn, LayoutDashboard, List, Monitor, Moon, Shield, Sun } from 'lucide-react'
 import {
   api, hasToken, login, logout, restoreReturnRoute, saveReturnRoute, setSignedOutHandler, takeLoginCode, usePoll,
 } from './api.js'
@@ -8,6 +9,7 @@ import JobDetail from './JobDetail.jsx'
 import Usage from './Usage.jsx'
 import Admin from './Admin.jsx'
 import Docs, { docTitle } from './Docs.jsx'
+import { Button, Card, Choice } from './shadcn.jsx'
 import {
   Alert, ConnectionBanner, CopyButton, ErrorBoundary, Logo, NowProvider, ToastProvider, applyTheme, getTheme,
 } from './ui.jsx'
@@ -72,7 +74,7 @@ export default function App() {
       <ToastProvider>
         <NowProvider>
           {!auth ? (
-            <main className="signed-out">
+            <main className="mx-auto mt-12 grid max-w-md gap-3 p-4">
               <Logo />
               <p className="muted" role="status">Signing in…</p>
             </main>
@@ -89,21 +91,23 @@ export default function App() {
   )
 }
 
-const PAGES = { overview: 'Overview', jobs: 'Jobs', usage: 'Usage', admin: 'Admin', docs: 'Docs' }
+const PAGES = { overview: 'Overview', usage: 'Usage', jobs: 'Jobs', admin: 'Admin', docs: 'Docs' }
+const ICONS = { overview: LayoutDashboard, usage: ChartNoAxesColumn, jobs: List, admin: Shield, docs: BookOpen }
+const THEMES = [['system', 'Same theme as the system', Monitor], ['light', 'Light', Sun], ['dark', 'Dark', Moon]]
 const LOGIN_CMD = 'vramd web'
 const SSH_CMD = 'ssh -L 8787:127.0.0.1:8787 host'
 
 function SignedOut({ error }) {
   return (
-    <section className="signed-out card">
-      <h1>Sign in to vramd</h1>
+    <Card className="mx-auto mt-4 max-w-lg p-6 lg:mt-12">
+      <h1 className="mb-4">Sign in to vramd</h1>
       <Alert>{error}</Alert>
       <p>Run this command on the machine hosting vramd to print a login link:</p>
       <div className="cmd-box">
         <code>{LOGIN_CMD}</code>
         <CopyButton text={LOGIN_CMD} toast="Copied command" />
       </div>
-      <p className="muted">
+      <p className="muted mb-4">
         Each link works once within 5 minutes and opens a 12-hour session in this browser tab.
       </p>
       <p>Connecting from another machine? Forward the port over SSH first:</p>
@@ -111,10 +115,10 @@ function SignedOut({ error }) {
         <code>{SSH_CMD}</code>
         <CopyButton text={SSH_CMD} toast="Copied SSH command" />
       </div>
-      <p className="signed-out-docs">
+      <p>
         New here? <a href="#/docs">Read the documentation</a>.
       </p>
-    </section>
+    </Card>
   )
 }
 
@@ -145,7 +149,7 @@ function Shell({ session, error, signOut }) {
     }
   }, [route.page, route.id, before, navKey])
 
-  const changeTheme = (e) => setTheme(applyTheme(e.target.value))
+  const changeTheme = (mode) => setTheme(applyTheme(mode))
 
   let view = <p>Page not found. <a href="#/">Go to the overview</a>.</p>
   if (route.page === 'docs') view = <Docs id={route.id} section={route.section} />
@@ -155,41 +159,41 @@ function Shell({ session, error, signOut }) {
     view = /^\d+$/.test(route.id)
       ? <JobDetail key={route.id} id={route.id} hideBanner={shellBanner} />
       : <Jobs query={route.query} admin={session.admin} hideBanner={shellBanner} />
-  } else if (route.page === 'usage') view = <Usage admin={session.admin} query={route.query} hideBanner={shellBanner} />
+  } else if (route.page === 'usage') view = <Usage admin={session.admin} query={route.query} hideBanner={shellBanner} status={status} />
   else if (route.page === 'admin') view = session.admin ? <Admin status={status} /> : <p>Admins only.</p>
 
   return (
-    <>
-      <button type="button" className="skip" onClick={() => main.current?.focus()}>Skip to content</button>
-      <header className="site-header">
-        <a href="#/" className="brand-link" aria-label="vramd home"><Logo /></a>
-        <nav className="main-nav" aria-label="Main">
-          {pages.map(([key, label]) => (
-            <a key={key} href={`#/${key}`} aria-current={route.page === key ? 'page' : undefined}>{label}</a>
-          ))}
+    <div className="lg:flex">
+      <Button className="absolute top-2 -left-[9999px] z-50 focus:left-2" onClick={() => main.current?.focus()}>Skip to content</Button>
+      <header className="site-header flex flex-wrap items-center gap-x-3 gap-y-2 border-b px-4 py-2.5 lg:sticky lg:top-0 lg:h-screen lg:w-52 lg:shrink-0 lg:flex-col lg:flex-nowrap lg:items-stretch lg:gap-5 lg:border-r lg:border-b-0 lg:px-3 lg:py-5">
+        <a href="#/" className="brand-link inline-flex min-h-8 items-center no-underline lg:px-2.5" aria-label="vramd home"><Logo /></a>
+        <nav className="main-nav order-last -mx-2 flex w-full gap-0.5 lg:order-none lg:mx-0 lg:flex-col" aria-label="Main">
+          {pages.map(([key, label]) => {
+            const Icon = ICONS[key]
+            return (
+              <a key={key} href={`#/${key}`} aria-current={route.page === key ? 'page' : undefined}
+                className="flex min-h-9 items-center gap-2.5 rounded-md px-2 font-medium no-underline hover:bg-muted aria-[current=page]:bg-muted sm:px-2.5 lg:min-h-10">
+                <Icon aria-hidden="true" className="hidden size-4 sm:block" />{label}
+              </a>
+            )
+          })}
         </nav>
-        <div className="header-tools">
-          <select className="theme-select" aria-label="Theme" value={theme} onChange={changeTheme}>
-            <option value="system">System</option>
-            <option value="light">Light</option>
-            <option value="dark">Dark</option>
-          </select>
+        <div className="header-tools ml-auto flex min-w-0 items-center gap-2 lg:mt-auto lg:ml-0 lg:flex-col lg:items-start lg:gap-3 lg:px-2.5">
           {session && (
-            <span className="who">
-              <span className="who-name">{session.user}{session.admin ? ' (admin)' : ''}</span>
-              <button type="button" className="btn-sm" onClick={signOut}>Log out</button>
-            </span>
+            <div className="flex min-w-0 items-center gap-2 lg:w-full lg:flex-wrap lg:justify-between">
+              <span className="hidden truncate text-[13px] text-muted-foreground sm:block">{session.user}{session.admin ? ' (admin)' : ''}</span>
+              <Button size="sm" onClick={signOut}>Log out</Button>
+            </div>
           )}
+          <Choice value={theme} onChange={changeTheme} options={THEMES} aria-label="Theme" />
+          <span className="hidden text-[13px] text-muted-foreground lg:block">{status.data ? `vramd ${status.data.version}` : 'vramd'}</span>
         </div>
       </header>
-      <main ref={main} tabIndex={-1}>
+      <main ref={main} tabIndex={-1} className="mx-auto w-full max-w-[1440px] min-w-0 flex-1 px-4 py-5 lg:px-7">
         {session && <ConnectionBanner poll={status} />}
         <Alert>{status.data?.error && `vramd reports: ${status.data.error}`}</Alert>
         {view}
       </main>
-      <footer className="site-footer muted">
-        {status.data ? `vramd ${status.data.version}` : 'vramd'}
-      </footer>
-    </>
+    </div>
   )
 }

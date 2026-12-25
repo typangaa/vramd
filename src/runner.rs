@@ -37,6 +37,8 @@ pub struct Limits {
 pub struct Usage {
     pub alive: bool,
     pub ram_mib: u64,
+    /// CPU time used so far.
+    pub cpu_ms: u64,
     /// The rest is known from the helper only: how large the log is, and how a
     /// finished unit ended (exit code, 128 + signal for a killed one).
     pub log_bytes: u64,
@@ -417,6 +419,7 @@ fn unit_usage(u: &helper::Unit) -> Usage {
         // A finished service stays `active` until reaped, so ask `SubState`.
         alive: !matches!(u.sub.as_str(), "exited" | "failed" | "dead"),
         ram_mib: cgroup_mib(&u.cgroup),
+        cpu_ms: cgroup_cpu_ms(&u.cgroup),
         log_bytes: u.log_bytes,
         exit: match u.code {
             1 => Some(u.status),
@@ -427,12 +430,21 @@ fn unit_usage(u: &helper::Unit) -> Usage {
     }
 }
 
-fn cgroup_mib(group: &str) -> u64 {
+fn cgroup_file(group: &str, file: &str) -> String {
     if group.is_empty() {
-        return 0;
+        return String::new();
     }
-    std::fs::read_to_string(format!("/sys/fs/cgroup{group}/memory.stat"))
-        .map_or(0, |t| resident_mib(&t))
+    std::fs::read_to_string(format!("/sys/fs/cgroup{group}/{file}")).unwrap_or_default()
+}
+
+fn cgroup_mib(group: &str) -> u64 {
+    resident_mib(&cgroup_file(group, "memory.stat"))
+}
+
+fn cgroup_cpu_ms(group: &str) -> u64 {
+    let text = cgroup_file(group, "cpu.stat");
+    let used = text.lines().find_map(|l| l.strip_prefix("usage_usec "));
+    used.and_then(|n| n.parse::<u64>().ok()).unwrap_or(0) / 1000
 }
 
 fn pid_of(dir: &Path, unit: &str) -> Option<i32> {
@@ -466,6 +478,7 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
             let usage = Usage {
                 alive: up(state)?,
                 ram_mib: get("ControlGroup=").map_or(0, cgroup_mib),
+                cpu_ms: get("ControlGroup=").map_or(0, cgroup_cpu_ms),
                 ..Usage::default()
             };
             Some((get("Id=")?.to_string(), usage))

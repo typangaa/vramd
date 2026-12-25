@@ -4,6 +4,7 @@
 mod access;
 mod jobs;
 mod limits;
+pub mod meter;
 mod reconcile;
 mod reload;
 mod servers;
@@ -97,6 +98,7 @@ struct Inner {
     drained: BTreeSet<String>,
     /// Per uid: submits still allowed, and as of when.
     buckets: BTreeMap<u32, (f64, Instant)>,
+    meter: meter::Meter,
 }
 
 /// What `Config::parse` cannot know: the mode and the groups of this machine.
@@ -288,6 +290,7 @@ impl Daemon {
             refused: BTreeSet::new(),
             drained,
             buckets: BTreeMap::new(),
+            meter: Default::default(),
         };
         inner.sync();
         Ok(Arc::new(Self {
@@ -404,8 +407,9 @@ impl Daemon {
         loop {
             // The watchdog is fed only from here, after each step that ended:
             // a stuck step stops it.
-            self.tick().await;
+            let usage = self.tick().await;
             notify("WATCHDOG=1");
+            self.measure(&usage).await;
             self.sync_devices().await;
             notify("WATCHDOG=1");
             let pause = if self.lock().idle() { IDLE_TICK } else { TICK };
@@ -416,7 +420,8 @@ impl Daemon {
         }
     }
 
-    pub async fn tick(self: &Arc<Self>) {
+    /// Returns what the units were found to use.
+    async fn tick(self: &Arc<Self>) -> HashMap<String, Usage> {
         let probed_at = Instant::now();
         // What became ready while the probe ran is not in it.
         for s in &mut self.lock().servers {
@@ -503,6 +508,7 @@ impl Daemon {
                 job.rec.estimated_start = None;
             }
         }
+        self.note_peaks(&mut inner, &usage);
         if self.system && !degraded {
             self.sweep(&mut inner, &usage);
         }
@@ -510,6 +516,7 @@ impl Daemon {
         if !degraded {
             self.prune(&mut inner);
         }
+        usage
     }
 
     /// A reboot is noted only once what it did to the jobs is on disk.

@@ -12,6 +12,20 @@ see and cancel your jobs, and read their logs and usage; admins see all jobs and
 drain or resume cards. Jobs cannot be submitted from the web. The API is in
 [Web API](web-api.md).
 
+**Overview** shows each card, RAM and CPU over the last 6 or 24 hours: what ran,
+and to the right of the line for now, until when it may run and what is expected
+next. Pick a block to see what that program holds. **Usage** shows VRAM, RAM and
+CPU by program over up to 7 days, what every program uses now, a log of what ran
+with its peaks, and hours per day. The sun and moon switch between light and
+dark; the screen follows the system until you choose.
+
+vramd measures once a minute: jobs, LLM servers that are systemd units, and the
+largest programs it did not start (such as a browser). Of the last it records only
+the name of the program's file, never its arguments or owner, and shows it to
+admins only; others see one sum. Measurements are deleted after 7 days, a job's
+peak together with the job (`history_days`). A program that starts and ends
+between two measurements is not seen unless it is a job.
+
 Its **Docs** pages are this documentation, as of the installed version, with a
 step-by-step view of how cards are shared. They need no login:
 `http://127.0.0.1:8787/#/docs`.

@@ -5,6 +5,8 @@ const SCREENS = [
   ['jobs', '/#/jobs', 'Jobs'],
   ['job-detail', '/#/jobs/135', /Job 135/],
   ['usage', '/#/usage', 'Usage'],
+  ['history', '/#/usage?hours=168&tab=log', 'Usage'],
+  ['per-day', '/#/usage?days=30', 'Usage'],
   ['admin', '/#/admin', 'Admin'],
   ['docs', '/#/docs', 'How it works'],
 ]
@@ -38,7 +40,7 @@ test('keyboard path works across skip link, nav, job detail, and cancel dialog e
 for (const theme of ['light', 'dark']) {
   test(`no serious/critical axe violations on every screen (${theme})`, async ({ page }) => {
     await page.goto('/')
-    await page.getByLabel('Theme').selectOption(theme)
+    await page.getByRole('radio', { name: theme === 'dark' ? 'Dark' : 'Light' }).click()
     await expect(page.getByRole('heading', { name: 'Sign in to vramd' })).toBeVisible()
     await checkAxe(page, `signed-out (${theme})`)
 
@@ -46,6 +48,7 @@ for (const theme of ['light', 'dark']) {
     for (const [name, hash, heading] of SCREENS) {
       await page.goto(hash)
       await expect(page.getByRole('heading', { name: heading })).toBeVisible()
+      await expect(page.locator('[aria-busy]')).toHaveCount(0)
       await checkAxe(page, `${name} (${theme})`)
     }
   })
@@ -62,6 +65,7 @@ for (const width of [360, 768, 1440]) {
     for (const [, hash, heading] of SCREENS) {
       await page.goto(hash)
       await expect(page.getByRole('heading', { name: heading })).toBeVisible()
+      await expect(page.locator('[aria-busy]')).toHaveCount(0)
       await checkNoOverflow(page, width)
     }
   })

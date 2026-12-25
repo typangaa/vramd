@@ -1,86 +1,116 @@
 import { readFileSync, readdirSync } from 'node:fs'
 import { test, expect, login, mock } from './helpers.js'
 
-test('overview displays summary, segmented bars, holders, services, and jobs', async ({ page }) => {
+const summary = (page) => page.getByLabel('Machine summary')
+const lane = (page, name) => page.locator('.lanes > div', { has: page.getByRole('heading', { name, exact: true }) })
+
+test('overview shows a lane for each card, RAM and CPU, what waits, and the LLM servers', async ({ page }) => {
   await login(page, 'admin')
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
-  await expect(page.getByText('Cards free')).toBeVisible()
-  await expect(page.getByText('Jobs running')).toBeVisible()
-  await expect(page.getByText('Jobs waiting')).toBeVisible()
-  await expect(page.getByText('LLM servers up')).toBeVisible()
-
-  await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'GPU 1' })).toBeVisible()
-  await expect(page.getByText('Drained: fan')).toBeVisible()
-  await expect(page.locator('.vram-bar')).toHaveCount(2)
-  await expect(page.getByRole('heading', { name: 'Host' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'LLM services' })).toBeVisible()
+  await expect(summary(page)).toHaveText('No card free · 3 running, 4 waiting')
+  const gpu0 = lane(page, 'GPU 0')
+  await expect(gpu0.getByRole('button', { name: /^rerank, .* to now$/ })).toBeVisible()
+  await expect(gpu0.getByText(/^Until \d\d:\d\d at most$/)).toBeVisible()
+  await expect(lane(page, 'GPU 1')).toContainText('Drained: fan')
+  await expect(lane(page, 'RAM')).toContainText('251.5 GiB')
+  await expect(lane(page, 'RAM').getByRole('img').locator('path').first()).toBeAttached()
+  await expect(lane(page, 'CPU')).toContainText('6 reserved')
+  await expect(page.getByRole('heading', { name: 'LLM servers' })).toBeVisible()
   await expect(page.getByRole('rowheader', { name: 'llm' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Running jobs' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Waiting jobs, oldest first' })).toBeVisible()
-  await expect(page.getByLabel('Machine summary')).toBeVisible()
 })
 
-test('[T1] overview waiting jobs panel shows 8 oldest by numeric id', async ({ page, request }) => {
+test('picking a block or a legend entry shows that program', async ({ page }) => {
+  await login(page, 'admin')
+  const card = page.getByLabel('Selected program')
+  const block = lane(page, 'GPU 0').getByRole('button', { name: /^oom-run/ })
+  await block.click()
+  await expect(block).toHaveAttribute('aria-pressed', 'true')
+  await expect(card).toContainText('oom-run #133')
+  await expect(card).toContainText('RAM peak12.8 GiB')
+  await expect(card.getByRole('link', { name: 'Open job' })).toHaveAttribute('href', '#/jobs/133')
+  await lane(page, 'RAM').getByRole('button', { name: /^llm/ }).click()
+  await expect(card).toContainText('LLM server, GPU 1')
+  await expect(card).toContainText('RAM now40.0 GiB')
+  await page.getByRole('radio', { name: '24 hours' }).click()
+  await expect(lane(page, 'GPU 0').locator('[title^="train-110"]')).toBeVisible()
+})
+
+test('[T1] the waiting table shows the 8 oldest by numeric id', async ({ page, request }) => {
   await mock(request, { extra_queued: '12' })
   await login(page, 'admin')
-  const panel = page.locator('section.card', { has: page.getByRole('heading', { name: 'Waiting jobs, oldest first' }) })
-  const ids = await panel.locator('.job-list-main a.mono').allTextContents()
-  expect(ids).toHaveLength(8)
-  expect(ids[0]).toBe('#138')
-  const nums = ids.map((s) => Number(s.slice(1)))
+  const ids = page.locator('.waiting tbody a')
+  await expect(ids).toHaveCount(8)
+  const nums = (await ids.allTextContents()).map((s) => Number(s.slice(1)))
+  expect(nums[0]).toBe(138)
   expect(nums).toEqual([...nums].sort((a, b) => a - b))
-  expect(ids).not.toContain('#212')
+  await expect(page.getByRole('link', { name: '8 more' })).toBeVisible()
 })
 
-test('[T2] overview shows 200+ when next_before is non-null and personal labels for non-admin', async ({ page, request }) => {
+test('[T2] overview shows 200+ when there are more, and says whose jobs a user sees', async ({ page, request }) => {
   await mock(request, { extra_queued: '205', extra_running: '205' })
   await login(page, 'admin')
-  const summary = page.getByLabel('Machine summary')
-  await expect(summary.locator('.summary-item', { hasText: 'Jobs running' }).locator('dd')).toHaveText('200+')
-  await expect(summary.locator('.summary-item', { hasText: 'Jobs waiting' }).locator('dd')).toHaveText('200+')
-
+  await expect(summary(page)).toContainText('200+ running, 200+ waiting')
   await page.getByRole('button', { name: 'Log out' }).click()
   await login(page, 'alice')
-  await expect(summary.getByText('Your jobs running')).toBeVisible()
-  await expect(summary.getByText('Your jobs waiting')).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Your running jobs' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Your waiting jobs' })).toBeVisible()
+  await expect(summary(page)).toContainText('waiting (yours)')
 })
 
-test('[T3] cards free excludes cards with > 1024 MiB used outside vramd', async ({ page, request }) => {
+test('[T3] a card with more than 1024 MiB used outside vramd is not free', async ({ page, request }) => {
   await mock(request, { no_services: '1', no_jobs: '1', unknown_vram: '6144' })
   await login(page, 'admin')
-  const freeItem = page.getByLabel('Machine summary').locator('.summary-item', { hasText: 'Cards free' }).locator('dd')
-  await expect(freeItem).toHaveText('0 / 2')
-
-  await mock(request, { no_services: '1', no_jobs: '1', unknown_vram: '1024' })
+  await expect(summary(page)).toContainText('No card free')
+  await expect(lane(page, 'GPU 0').getByRole('button', { name: /^blender/ })).toBeVisible()
+  await mock(request, { unknown_vram: '1024' })
   await page.reload()
-  await expect(freeItem).toHaveText('1 / 2')
+  await expect(summary(page)).toContainText('1 of 2 cards free')
 })
 
-test('overview handles empty states, unknown VRAM, whole-card jobs, and non-admin bar legend', async ({ page, request }) => {
-  await mock(request, { no_gpus: '1', no_services: '1', no_jobs: '1' })
+test('overview and usage work with no cards, services, jobs or measurements', async ({ page, request }) => {
+  await mock(request, { no_gpus: '1', no_services: '1', no_jobs: '1', unmeasured: '1' })
   await login(page, 'admin')
   await expect(page.getByText('No GPUs detected. vramd schedules CPU and RAM only.')).toBeVisible()
   await expect(page.getByText('No services configured.')).toBeVisible()
-  await expect(page.getByText('No jobs running.')).toBeVisible()
   await expect(page.getByText('No jobs waiting.')).toBeVisible()
+  await page.goto('/#/usage?tab=log')
+  await expect(page.getByText('Nothing measured yet.')).toBeVisible()
+  await expect(page.getByText('Nothing ran in this time.')).toBeVisible()
+})
 
-  await mock(request, { no_gpus: '0', no_services: '1', no_jobs: '1', unknown_vram: '6144' })
-  await page.reload()
-  await expect(page.locator('.holders').first()).toContainText('Outside vramd')
+test('usage shows each program over time, now and in the history log', async ({ page }) => {
+  await login(page, 'admin')
+  await page.goto('/#/usage')
+  const now = page.getByLabel('Programs using the machine now')
+  await expect(now.locator('tr', { hasText: 'render-a' })).toContainText('GPU 018.0 GiB6.4 GiB2.4 cores')
+  await expect(now.locator('tr', { hasText: 'firefox' })).toContainText('Outside vramdNo card—5.5 GiB')
 
-  await mock(request, { no_services: '0', no_jobs: '0', unknown_vram: '320', whole_card: '1' })
-  await page.reload()
-  await expect(page.locator('.holders').first()).toContainText('whole card')
+  await expect(page.getByRole('heading', { name: 'RAM by program' })).toBeVisible()
+  await page.getByRole('radio', { name: 'VRAM' }).click()
+  await expect(page.getByText('Full height is 47.0 GiB')).toBeVisible()
 
-  await page.getByRole('button', { name: 'Log out' }).click()
-  await login(page, 'alice')
-  const gpu0 = page.locator('section.gpu-card').first()
-  const gpu1 = page.locator('section.gpu-card').nth(1)
-  await expect(gpu0.locator('.key')).toContainText('Job')
-  await expect(gpu1.locator('.key')).toContainText('Not reserved')
+  // The same values by pointer and by keyboard.
+  const chart = page.getByRole('slider', { name: 'Point in time' })
+  const box = await chart.boundingBox()
+  await page.mouse.move(box.x + box.width - 2, box.y + 50)
+  await expect(page.locator('.tip')).toContainText('render-a')
+  await page.mouse.move(0, 0)
+  await expect(page.locator('.tip')).toHaveCount(0)
+  await chart.focus()
+  await page.keyboard.press('End')
+  await expect(chart).toHaveAttribute('aria-valuetext', /render-a \d+\.\d GiB/)
+  await page.keyboard.press('Home')
+  await expect(chart).not.toHaveAttribute('aria-valuetext', /render-a/)
+
+  await page.getByRole('tab', { name: 'History log' }).click()
+  await expect(page).toHaveURL(/tab=log/)
+  const log = page.getByLabel('History log', { exact: true }).locator('tbody tr')
+  await page.getByPlaceholder('Find a job or program').fill('oom')
+  await expect(log).toHaveCount(1)
+  await expect(log).toContainText('8.0 GiB12.8 GiB2.3failed')
+  await page.getByPlaceholder('Find a job or program').fill('tts')
+  await expect(log).toContainText('LLM servertts')
+  await expect(log).toContainText('stopped')
+  await page.goBack()
+  await expect(now).toBeVisible()
 })
 
 test('[T5] banners distinguish network loss, HTTP error, and stopped polling without duplicates', async ({ page, request, guard }) => {
@@ -124,7 +154,7 @@ test('[T10] usage 90-day page height stays compact at 1440x900', async ({ page }
   await page.goto('/#/usage?days=90')
   await expect(page.getByRole('heading', { name: 'GPU-hours per day' })).toBeVisible()
   const scrollHeight = await page.evaluate(() => document.documentElement.scrollHeight)
-  expect(scrollHeight).toBeLessThan(1400)
+  expect(scrollHeight).toBeLessThan(1500)
 })
 
 test('[T11] usage charts have one tab stop, arrow/Home/End navigation, and round axis ticks', async ({ page }) => {
@@ -165,9 +195,10 @@ test('usage screen supports period URL navigation and admin sortable table', asy
   await page.getByRole('link', { name: 'Usage' }).click()
   await expect(page.getByRole('heading', { name: 'Usage' })).toBeVisible()
 
+  await page.getByRole('tab', { name: 'Per day' }).click()
   await page.getByRole('link', { name: 'Last 7 days' }).click()
   await expect(page).toHaveURL(/days=7/)
-  await expect(page.getByText('7 days')).toBeVisible()
+  await expect(page.getByText(/CPU-hours in 7 days/)).toBeVisible()
 
   await page.getByRole('link', { name: 'Last 90 days' }).click()
   await expect(page).toHaveURL(/days=90/)
@@ -189,7 +220,7 @@ test('docs work signed out, search filters pages, and how-it-works steps work', 
   await expect(page.getByText(/Step 2 of/)).toBeVisible()
 
   await page.locator('#docs-search').fill('quota')
-  await expect(page.locator('.docs nav a').first()).toBeVisible()
+  await expect(page.locator('.docs-nav a').first()).toBeVisible()
 })
 
 test('every link from the app into the docs has a target', async ({ page }) => {

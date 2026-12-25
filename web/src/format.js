@@ -19,6 +19,19 @@ export const clockTime = (ms) => new Date(ms).toLocaleTimeString(undefined, {
   hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
 })
 
+// The time of day, with the day where it is not today's.
+export function hm(s) {
+  const at = new Date(s * 1000)
+  const text = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+  return at.toDateString() === new Date().toDateString() || Math.abs(Date.now() - at) < 43200000
+    ? text
+    : `${at.toLocaleDateString(undefined, { weekday: 'short' })} ${text}`
+}
+
+// Nothing measured is not zero.
+export const held = (mib) => (mib ? size(mib) : '—')
+export const cores = (n) => (n == null ? '—' : `${n.toFixed(1)} cores`)
+
 export function relativeTime(s, nowSec = Math.floor(Date.now() / 1000)) {
   if (s == null) return '—'
   const diff = Math.round(nowSec - s)

@@ -77,15 +77,20 @@ test('job detail renders untrusted HTML names strictly as text', async ({ page }
 test('non-admin sees no admin page, no user column, and no foreign names', async ({ page }) => {
   await login(page, 'alice')
   await expect(page.getByRole('link', { name: 'Admin' })).toHaveCount(0)
-  const holdersText = (await page.locator('.holders').allTextContents()).join(' ')
-  expect(holdersText).not.toContain('bob')
-  expect(holdersText).not.toContain('carol')
+  await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
+  const seen = async () => (await page.locator('main').innerHTML()).toLowerCase()
+  for (const secret of ['bob', 'carol', 'notebook', 'firefox']) expect(await seen()).not.toContain(secret)
 
   await page.getByRole('link', { name: 'Jobs' }).click()
+  await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
   await expect(page.getByRole('columnheader', { name: 'User' })).toHaveCount(0)
   await expect(page.locator('tbody')).not.toContainText('bob')
   await expect(page.locator('tbody')).not.toContainText('carol')
 
   await page.getByRole('link', { name: 'Usage' }).click()
+  await expect(page.getByText('Everything that is not yours')).toBeVisible()
+  for (const secret of ['bob', 'carol', 'notebook', 'firefox']) expect(await seen()).not.toContain(secret)
+  await page.getByRole('tab', { name: 'Per day' }).click()
+  await expect(page.getByRole('heading', { name: 'GPU-hours per day' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'Per user' })).toHaveCount(0)
 })

@@ -153,6 +153,58 @@ pub(crate) fn cgroup_of(pid: u32) -> String {
         .unwrap_or_default()
 }
 
+/// A running program, by what anyone may read of it.
+pub struct Proc {
+    pub pid: u32,
+    /// The file name it was started by; never its arguments.
+    pub name: String,
+    pub cgroup: String,
+    /// Since boot; with the pid it names this process and no later one.
+    pub start: u64,
+    pub cpu_ms: u64,
+    /// What only it holds, so that nothing is counted twice.
+    pub ram_kib: u64,
+}
+
+pub fn processes() -> Vec<Proc> {
+    let dir = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    dir.filter_map(|e| process(e.file_name().to_str()?.parse().ok()?))
+        .collect()
+}
+
+fn process(pid: u32) -> Option<Proc> {
+    let read = |file: &str| std::fs::read(format!("/proc/{pid}/{file}")).ok();
+    let text = |file: &str| Some(String::from_utf8_lossy(&read(file)?).into_owned());
+    // SAFETY: sysconf() takes a constant and touches no memory of ours.
+    let conf = |name| unsafe { libc::sysconf(name) }.max(1) as u64;
+    let (statm, stat) = (text("statm")?, text("stat")?);
+    let mut pages = statm
+        .split(' ')
+        .map(|n| n.trim().parse::<u64>().unwrap_or(0));
+    let (resident, shared) = (pages.nth(1)?, pages.next()?);
+    // The name in brackets may hold anything, brackets too.
+    let (head, tail) = stat.rsplit_once(") ")?;
+    let field = |n: usize| tail.split(' ').nth(n)?.parse::<u64>().ok();
+    Some(Proc {
+        pid,
+        name: program(&text("cmdline")?, head.split_once('(')?.1),
+        cgroup: cgroup_of(pid),
+        start: field(19)?,
+        cpu_ms: (field(11)? + field(12)?) * 1000 / conf(libc::_SC_CLK_TCK),
+        ram_kib: resident.saturating_sub(shared) * (conf(libc::_SC_PAGESIZE) / 1024),
+    })
+}
+
+/// The file name in a command line, or `comm` where there is none. Some
+/// programs write their whole command line into the first argument.
+fn program(cmdline: &str, comm: &str) -> String {
+    let path = cmdline.split(['\0', ' ']).next().unwrap_or_default();
+    let name = path.rsplit('/').next().unwrap_or_default();
+    let name = name.trim_start_matches('-').trim_end_matches(':');
+    let name = if name.is_empty() { comm } else { name };
+    (name.chars().filter(|c| !c.is_control()).take(40)).collect()
+}
+
 fn meminfo_mib(text: &str, key: &str) -> Result<u64> {
     text.lines()
         .find_map(|l| l.strip_prefix(key))
@@ -187,6 +239,21 @@ mod tests {
             parse_gpus("0, GPU-a, x, [N/A], [N/A], 0, 40, 9\n1, GPU-b, x, 0, 9, 0, 40, 9\n");
         assert_eq!((g.len(), g[0].index), (1, 1));
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn a_program_is_named_without_its_arguments() {
+        for (cmdline, name) in [
+            ("/usr/bin/python3\0train.py\0--key=secret\0", "python3"),
+            ("/opt/chrome/chrome --type=renderer", "chrome"),
+            ("postgres: writer", "postgres"),
+            ("-zsh\0", "zsh"),
+            ("", "kworker"),
+        ] {
+            assert_eq!(program(cmdline, "kworker"), name);
+        }
+        let me = process(std::process::id()).unwrap();
+        assert!(me.ram_kib > 0 && me.start > 0 && me.name.starts_with("vramd"));
     }
 
     #[test]

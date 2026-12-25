@@ -1,20 +1,21 @@
 import { useState } from 'react'
-import { Alert, Badge, Confirm, Loaded, RelativeTime, useAction } from './ui.jsx'
+import { Badge, Button, Card } from './shadcn.jsx'
+import { Alert, Confirm, Loaded, RelativeTime, useAction } from './ui.jsx'
 
 export default function Admin({ status }) {
   return (
     <>
       <h1>Admin</h1>
-      <p className="muted">
+      <p className="muted mt-1 mb-4">
         A drained GPU takes no new jobs until it is resumed.{' '}
         <a href="#/docs/draining-a-card">About draining</a>
       </p>
-      <Loaded poll={status} cards={2} hideBanner>
+      <Loaded poll={status} hideBanner>
         {(s) => (
           !s.gpus.length ? (
             <p className="muted">No GPUs detected. vramd schedules CPU and RAM only.</p>
           ) : (
-            <div className="cards">
+            <div className="grid items-start gap-4 lg:grid-cols-2">
               {s.gpus.map((gpu) => (
                 <GpuControl key={gpu.index} gpu={gpu} services={s.services} refresh={status.refresh} />
               ))}
@@ -60,37 +61,37 @@ function GpuControl({ gpu, services, refresh }) {
   }
 
   return (
-    <section className="card">
-      <div className="card-head">
+    <Card>
+      <div className="flex items-center justify-between gap-2">
         <h2>GPU {gpu.index}</h2>
-        <Badge state={gpu.drained ? 'drained' : 'accepts-jobs'} label={gpu.drained ? 'drained' : 'accepts jobs'} />
+        <Badge state={gpu.drained ? 'drained' : 'accepts jobs'} />
       </div>
-      <p className="muted gpu-name">
+      <p className="muted mt-1 mb-4">
         {gpu.name} · {holderCount ? `${holderCount} active holder${holderCount === 1 ? '' : 's'}` : 'no active holders'}
       </p>
       <Alert>{action.error}</Alert>
 
       {gpu.drained ? (
-        <div className="admin-drained">
+        <div>
           <p className="notice wrap">
             Reason: {gpu.drained.reason} (by {gpu.drained.by}, <RelativeTime ts={gpu.drained.at} />)
           </p>
-          <div className="admin-buttons">
-            <button type="button" disabled={action.busy} aria-busy={action.busy || undefined}
+          <div className="flex flex-wrap gap-2">
+            <Button disabled={action.busy} aria-busy={action.busy || undefined}
               onClick={() => setConfirmMode('resume')}>
               {action.busy ? 'Working…' : `Resume GPU ${gpu.index}`}
-            </button>
+            </Button>
             {holderCount > 0 && (
-              <button type="button" className="danger" disabled={action.busy} aria-busy={action.busy || undefined}
+              <Button variant="destructive" disabled={action.busy} aria-busy={action.busy || undefined}
                 onClick={() => setConfirmMode('preempt')}>
                 Preempt running work
-              </button>
+              </Button>
             )}
           </div>
         </div>
       ) : (
         <form onSubmit={submit}>
-          <label className="field">
+          <label className="mb-3 grid gap-1.5 font-medium">
             Reason
             <input
               value={reason}
@@ -101,28 +102,28 @@ function GpuControl({ gpu, services, refresh }) {
               placeholder="e.g. fan replacement"
             />
           </label>
-          <label className="check-row">
-            <input type="checkbox" checked={preempt} onChange={(e) => setPreempt(e.target.checked)} />
+          <label className="flex min-h-8 cursor-pointer items-center gap-2">
+            <input type="checkbox" className="size-4 accent-primary" checked={preempt} onChange={(e) => setPreempt(e.target.checked)} />
             <span>Also stop its LLM servers and preemptible jobs</span>
           </label>
-          <p className="muted admin-note">
+          <p className="muted mt-1 mb-4 text-[13px]">
             LLM servers stop once in-flight requests finish; <code className="nowrap">--preemptible</code> jobs are stopped and <code className="nowrap">--requeue</code> jobs queue again; other jobs continue.
           </p>
-          <button type="submit" className="danger" disabled={action.busy} aria-busy={action.busy || undefined}>
+          <Button type="submit" variant="destructive" disabled={action.busy} aria-busy={action.busy || undefined}>
             {action.busy ? 'Draining…' : `Drain GPU ${gpu.index}`}
-          </button>
+          </Button>
         </form>
       )}
 
       {left !== null && (
-        <div className="left-jobs">
+        <div className="mt-4 border-t pt-4">
           <h3>Jobs remaining on GPU {gpu.index}</h3>
           {left.length ? (
-            <ul className="holders">
+            <ul className="mt-2 grid gap-2">
               {left.map((j) => (
-                <li key={j.id}>
+                <li key={j.id} className="flex justify-between gap-2">
                   <span className="wrap">
-                    <a className="mono" href={`#/jobs/${encodeURIComponent(j.id)}`}>Job {j.id}</a> {j.name}
+                    <a href={`#/jobs/${encodeURIComponent(j.id)}`}>Job {j.id}</a> {j.name}
                   </span>
                   <span className="muted">{j.user}</span>
                 </li>
@@ -156,6 +157,6 @@ function GpuControl({ gpu, services, refresh }) {
           <p>GPU {gpu.index} will accept new jobs again.</p>
         </Confirm>
       )}
-    </section>
+    </Card>
   )
 }
