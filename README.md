@@ -319,7 +319,8 @@ wants only one, and grows back when all have room. A hook gets one number for
 all cards: `{target_mib}` is what the server should use on each, `{free_mib}`
 what it should leave free on each. The latter is counted on the card with the
 most room, so that no card is left with less than was planned; where something
-else is on a card, the server ends up smaller there.
+else is on a card, the server ends up smaller there. If it cannot get that small
+and refuses, it is stopped instead; a hook with `{target_mib}` avoids this.
 
 ### Gate keys
 

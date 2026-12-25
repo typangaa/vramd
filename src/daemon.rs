@@ -420,7 +420,7 @@ impl Daemon {
         let probed_at = Instant::now();
         // What became ready while the probe ran is not in it.
         for s in &mut self.lock().servers {
-            s.settled = s.handle.state() == Svc::Running;
+            s.before_probe();
         }
         let probed = probe::snapshot().await;
         let units: Vec<String> = {

@@ -30,8 +30,8 @@ pub(super) struct Server {
     pub known: bool,
     /// The size it was last told to have on each card; also on disk.
     pub shrunk: Option<u64>,
-    /// Not measured since we started. It may have restarted meanwhile, at full
-    /// size, and still be loading.
+    /// Not measured since we started, or since it last failed a health check. It
+    /// may have restarted meanwhile, at full size, and still be loading.
     pub unsure: bool,
     /// The size a resize under way is heading for; `vram` restores.
     pub resizing: Option<u64>,
@@ -53,6 +53,12 @@ impl Server {
 
     pub fn measure(&self, snap: &Snapshot) -> Option<Measured> {
         elastic::measure(snap, self.unit()?, &self.cfg.gpus)
+    }
+
+    /// A probe is about to start: is it up from here on?
+    pub fn before_probe(&mut self) {
+        let sick = self.unsure && self.failed_checks > 0;
+        self.settled = self.handle.state() == Svc::Running && !sick;
     }
 
     /// Its size is known once it was up for a whole probe that found it.
@@ -416,6 +422,7 @@ impl Daemon {
                 continue;
             }
             s.failed_checks = if ok { 0 } else { s.failed_checks + 1 };
+            s.unsure |= !ok && s.shrunk.is_some();
             let dead =
                 alive == Some(false) || (s.failed_checks >= UNHEALTHY && s.handle.in_flight() == 0);
             if dead && s.handle.state() == Svc::Running {
@@ -704,6 +711,37 @@ mod tests {
         m.healthy.store(false, Ordering::SeqCst);
         m.until((false, Svc::Stopped)).await;
         assert_eq!(m.count(&m.controlled), 1);
+    }
+
+    #[tokio::test]
+    async fn a_shrunk_server_that_fails_a_check_counts_at_full_size_until_measured_again() {
+        let m = machine("active").await;
+        m.healthy.store(true, Ordering::SeqCst);
+        m.daemon.check_servers(true).await;
+        m.until((true, Svc::Running)).await;
+        let snap: Snapshot = serde_json::from_str(
+            r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":18000}],
+                "processes":[{"pid":1,"uuid":"a","used_mib":6000,"cgroup":"/x/unit0.service"}],
+                "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
+        )
+        .unwrap();
+        // As seen by a probe that starts now.
+        let size = || {
+            let s = &mut m.daemon.lock().servers[0];
+            s.before_probe();
+            s.look(&snap);
+            s.size(&snap)
+        };
+        m.daemon.lock().servers[0].shrunk = Some(6000);
+        assert_eq!(size(), 6000);
+        // systemd may be starting it again, still small on the card.
+        m.healthy.store(false, Ordering::SeqCst);
+        m.daemon.check_servers(false).await;
+        assert_eq!(size(), 20_000);
+        assert_eq!(size(), 20_000);
+        m.healthy.store(true, Ordering::SeqCst);
+        m.daemon.check_servers(false).await;
+        assert_eq!(size(), 6000);
     }
 
     #[tokio::test]
