@@ -5,6 +5,7 @@ import Jobs from './Jobs.jsx'
 import JobDetail from './JobDetail.jsx'
 import Usage from './Usage.jsx'
 import Admin from './Admin.jsx'
+import Docs, { docTitle } from './Docs.jsx'
 import { Alert } from './ui.jsx'
 
 // Module level, so the one-time code is exchanged exactly once.
@@ -31,8 +32,8 @@ function useRoute() {
     return () => window.removeEventListener('hashchange', change)
   }, [])
   const [path, query = ''] = hash.replace(/^#\/?/, '').split('?')
-  const [page = '', id] = path.split('/')
-  return { hash, page: page || 'overview', id, query: new URLSearchParams(query) }
+  const [page = '', id, section] = path.split('/')
+  return { hash, page: page || 'overview', id: id || undefined, section, query: new URLSearchParams(query) }
 }
 
 export default function App() {
@@ -51,46 +52,49 @@ export default function App() {
   }, [])
 
   if (!auth) return <p className="signed-out" role="status">Signing in…</p>
-  if (!auth.session) {
-    return (
-      <main className="signed-out">
-        <h1>vramd</h1>
-        <Alert>{auth.error}</Alert>
-        <p>Run <code>vramd web</code> to get a login link.</p>
-      </main>
-    )
-  }
   const signOut = () => logout().then(() => setAuth({ session: null }))
-  return <Shell session={auth.session} signOut={signOut} />
+  return <Shell session={auth.session} error={auth.error} signOut={signOut} />
 }
 
-const PAGES = { overview: 'Overview', jobs: 'Jobs', usage: 'Usage', admin: 'Admin' }
+const PAGES = { overview: 'Overview', jobs: 'Jobs', usage: 'Usage', admin: 'Admin', docs: 'Docs' }
 
-function Shell({ session, signOut }) {
+const SignedOut = ({ error }) => (
+  <div className="signed-out">
+    <h1>vramd</h1>
+    <Alert>{error}</Alert>
+    <p>Run <code>vramd web</code> to get a login link.</p>
+    <p>New here? <a href="#/docs">Read how vramd works</a>.</p>
+  </div>
+)
+
+// Only the docs can be read without a session.
+function Shell({ session, error, signOut }) {
   const route = useRoute()
   const main = useRef(null)
   const first = useRef(route.page + route.id)
-  const status = usePoll('status', 2000)
-  const pages = Object.entries(PAGES).filter(([key]) => key !== 'admin' || session.admin)
+  const status = usePoll(session && 'status', 2000)
+  const pages = Object.entries(PAGES).filter(([key]) => key === 'docs' || (session && (key !== 'admin' || session.admin)))
 
   useEffect(() => {
-    document.title = `${route.id ? `Job ${route.id}` : PAGES[route.page] ?? 'Not found'} · vramd`
+    const job = route.page === 'jobs' && route.id
+    document.title = `${route.page === 'docs' ? docTitle(route.id) : job ? `Job ${job}` : PAGES[route.page] ?? 'Not found'} · vramd`
     // Move focus to the content after navigating, but not on first load.
     if (first.current !== route.page + route.id) {
       first.current = null
-      main.current.focus()
+      main.current.focus({ preventScroll: route.page === 'docs' })
     }
   }, [route.page, route.id])
 
   let view = <p>Page not found. <a href="#/">Go to the overview</a>.</p>
-  if (route.page === 'overview') view = <Overview status={status} />
-  if (route.page === 'jobs') {
+  if (route.page === 'docs') view = <Docs id={route.id} section={route.section} />
+  else if (!session) view = <SignedOut error={error} />
+  else if (route.page === 'overview') view = <Overview status={status} />
+  else if (route.page === 'jobs') {
     view = /^\d+$/.test(route.id)
       ? <JobDetail key={route.id} id={route.id} />
       : <Jobs key={route.hash} query={route.query} />
-  }
-  if (route.page === 'usage') view = <Usage admin={session.admin} />
-  if (route.page === 'admin') view = session.admin ? <Admin status={status} /> : <p>Admins only.</p>
+  } else if (route.page === 'usage') view = <Usage admin={session.admin} />
+  else if (route.page === 'admin') view = session.admin ? <Admin status={status} /> : <p>Admins only.</p>
 
   return (
     <>
@@ -102,10 +106,12 @@ function Shell({ session, signOut }) {
             <a key={key} href={`#/${key}`} aria-current={route.page === key ? 'page' : undefined}>{label}</a>
           ))}
         </nav>
-        <span className="who">
-          {session.user}{session.admin && ' (admin)'}
-          <button type="button" onClick={signOut}>Log out</button>
-        </span>
+        {session && (
+          <span className="who">
+            {session.user}{session.admin && ' (admin)'}
+            <button type="button" onClick={signOut}>Log out</button>
+          </span>
+        )}
       </header>
       <main ref={main} tabIndex={-1}>
         <Alert>{status.data?.error && `vramd reports: ${status.data.error}`}</Alert>

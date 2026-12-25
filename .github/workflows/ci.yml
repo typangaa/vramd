@@ -27,3 +27,15 @@ jobs:
       - run: cargo test --all-targets --locked
       - run: cargo build --release --locked
       - run: scripts/line-budget.sh
+  # web/dist is committed, and its docs are made from the Markdown files.
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: web/dist is up to date (else run `npm run build` in web/ and commit it)
+        run: git diff --exit-code --stat web/dist

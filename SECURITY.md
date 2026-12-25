@@ -70,4 +70,5 @@ Known limits:
 Login is by a one-time code from `vramd web`, which gives a bearer token valid
 for 12 hours; there are no cookies. It listens on loopback unless configured
 otherwise, checks `Host`, and sends a strict Content-Security-Policy. `/metrics`
-needs no login and shows machine totals to any local user.
+needs no login and shows machine totals to any local user. Nor do the page itself
+and its docs, which hold nothing about the machine.

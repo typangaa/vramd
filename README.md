@@ -366,6 +366,10 @@ see and cancel your jobs, and read their logs and usage; admins see all jobs and
 drain or resume cards. Jobs cannot be submitted from the web. The API is in
 [docs/web-api.md](docs/web-api.md).
 
+Its **Docs** pages are this documentation, as of the installed version, with a
+step-by-step view of how cards are shared. They need no login:
+`http://127.0.0.1:8787/#/docs`.
+
 Cards also show temperature and power draw where the driver reports them
 (`temp_c` and `power_w` in `status --json`; `vramd_gpu_temperature_celsius` and
 `vramd_gpu_power_watts`).
@@ -516,7 +520,11 @@ Other agents: point them at that file from `AGENTS.md`.
 cargo test                # no GPU needed
 tests/vm/run.sh           # in a VM: systemd, several users, reboot, the .deb
 scripts/line-budget.sh
+(cd web && npm ci && npm run build)   # after a change in web/ or to these docs
 ```
+
+`web/dist` is committed, and CI checks that it is up to date. A new section of
+this file has to be listed in `web/build/docs.js`.
 
 Environment: `VRAMD_CONFIG`, `VRAMD_STATE_DIR`, `VRAMD_SOCKET`; for tests
 `VRAMD_NO_SYSTEMD=1` (plain processes, no limits), `VRAMD_FAKE_PROBE=file.json`

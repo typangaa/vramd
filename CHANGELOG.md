@@ -30,7 +30,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   shrunk for a job instead of stopped.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,
   `backend_key_file`, `response_timeout_s` (`504`).
-- Web interface with one-time login (`vramd web`), `public_url`.
+- Web interface with one-time login (`vramd web`), `public_url`. It also holds the
+  documentation of the installed version, readable without a login.
 - `vramd history` and `vramd admin backup`; `history_days`, `max_log`.
 - The expected start of a queued job (`vramd why`, `status --json`, web), where
   the jobs in its way have time limits.
