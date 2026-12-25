@@ -178,6 +178,8 @@ pub fn schedule_elastic(
             || waiters.iter().any(|w| w.time_s.is_some()),
         elastic: elastic.clone(),
     };
+    // Should have left by now: when it does is anyone's guess.
+    let overdue = holders.iter().any(|h| h.ends_s == Some(0));
     // Cards a blocked waiter is after: nothing grows there.
     let mut wanted: BTreeSet<u32> = BTreeSet::new();
     // Waiters with a claim or reservation, which count towards their quota.
@@ -263,7 +265,9 @@ pub fn schedule_elastic(
                 Some(Some((at, gpus))) => {
                     let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
                     plan.booked.push((at, granted(w, &gpus, ends)));
-                    out.eta_s.insert(w.id, at);
+                    if !overdue {
+                        out.eta_s.insert(w.id, at);
+                    }
                     None
                 }
                 Some(None) => Some(likely_cards(host, room, &now, &w.req)),
@@ -1181,6 +1185,10 @@ mod tests {
         long.time_s = None;
         let d = run(&h, &held, &[long, whole(2, None)]);
         assert_eq!(d.eta_s, BTreeMap::from([(1, 100)]), "{d:?}");
+
+        // Nobody knows when one leaves that should have left already.
+        let stuck = [holder(100, 0, Some(0)), holder(101, 1, Some(50))];
+        assert!(run(&h, &stuck, &[any(1)]).eta_s.is_empty());
 
         // Held back by something else: no guess.
         let mut dependent = any(1);

@@ -389,13 +389,16 @@ fn with_server(backend: &str, listen: &str) -> String {
     )
 }
 
-/// Never the same one twice: a config that listens on one address twice is refused.
+/// Never the same one twice: a config that listens on one address twice is
+/// refused. Below the range the kernel takes ports from for connections, or one
+/// of those may have it before the daemon does.
 fn free_port() -> String {
-    static GIVEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    static GIVEN: AtomicUsize = AtomicUsize::new(0);
     loop {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap().to_string();
-        if GIVEN.lock().unwrap().insert(addr.clone()) {
+        // Another test process starts elsewhere.
+        let next = std::process::id() as usize * 101 + GIVEN.fetch_add(1, SeqCst);
+        let addr = format!("127.0.0.1:{}", 20_000 + next % 12_000);
+        if std::net::TcpListener::bind(&addr).is_ok() {
             return addr;
         }
     }
@@ -2031,6 +2034,12 @@ fn a_queued_job_shows_when_it_is_expected_to_start() {
     let listed = site.get(&site.login(0), "/api/jobs?state=queued").1;
     let listed: Value = serde_json::from_str(&listed).unwrap();
     assert!(listed["jobs"][0]["estimated_start_at"].is_u64(), "{listed}");
+    // On a drained card nobody knows, though it still waits.
+    d.output(&["drain", "0"]);
+    let gone = |s: &Value| job(s, next)["estimated_start_at"].is_null();
+    let s = d.until("no estimate", gone);
+    assert_eq!(job(&s, next)["state"], "queued");
+    d.output(&["undrain", "0"]);
     // Its blocker gone, it runs and the estimate is over.
     d.output(&["cancel", &limited.to_string()]);
     let s = d.job_state(next, "running");
