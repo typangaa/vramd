@@ -80,7 +80,10 @@ is expected to start (`estimated_start_at` in `status --json`; `null` means unkn
 vramd cancel "$id"
 ```
 
-Cancel only jobs you submitted, unless the user asks for another one.
+Cancel only jobs you submitted, unless the user asks for another one. The same
+goes for a queued job you want to change: `vramd edit "$id" --vram 12G --time 3h`
+keeps its place (do not cancel and submit again), and `vramd park "$id"` keeps it
+from starting until `vramd unpark "$id"`.
 
 ## If your own model is served through vramd
 

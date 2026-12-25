@@ -17,6 +17,8 @@ vramd logs 12 -f                                    # submitted jobs only
 vramd wait 12 --timeout 2h                          # silent until it ends; --array
 vramd cancel 12
 vramd cancel --array 20      # every unfinished task of the array
+vramd park 12                                       # keep it from starting; unpark
+vramd edit 12 --vram 12G --time 3h                  # change a job that waits
 vramd history --state failed                        # --before ID: next page
 vramd usage --days 30                               # GPU-hours and CPU-hours
 ```
@@ -52,6 +54,22 @@ never fit on this machine or under your limits is refused at once.
 line on stderr. It exits 0 if the job is done, else with the job's exit code (1
 if it has none), and 2 if vramd failed or `--timeout` passed. `--array` waits for
 every task of the job's array.
+
+## Changing a queued job
+
+`park` keeps a queued job from starting until `unpark`. While parked it claims
+nothing, so others pass it, but its waiting time counts on and it keeps its
+place. A job that an admin parked can be unparked only by an admin. (`hold` is
+something else: it takes a card for a person.)
+
+`edit` changes `--vram` (0: whole cards), `--gpu` or `--gpus`, `--cpus`, `--ram`,
+`--time` and `--priority` of a queued job, under the same rules as `submit`. What
+is refused changes nothing. The command, its environment and dependencies cannot
+change: cancel the job and submit another.
+
+Both work on `run` and `hold` while they wait, and with `--array` on every queued
+task of an array. A job that has started cannot be changed or suspended: stopped
+processes would keep their VRAM. Use `--requeue` with checkpoints instead.
 
 ## VRAM is not enforced
 

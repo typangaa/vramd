@@ -27,7 +27,7 @@ use crate::helper;
 use crate::model::{Class, GpuSelect, Request};
 use crate::policy;
 use crate::probe::{self, Snapshot};
-use crate::proto::{Ask, Event, Kind};
+use crate::proto::{Ask, Edit, Event, Kind};
 use crate::runner::{disk_full, unreachable, JobSpec, Limits, Runner, Usage};
 use crate::sched::{self, Elastic, Gpu, Holder, Host, Waiter};
 use crate::service::{Handle, State as Svc};
@@ -686,9 +686,11 @@ impl Daemon {
                 quota: inner.limits[&j.rec.uid].quota.clone(),
                 array: j.rec.array.map(|a| (a.id, a.limit)),
                 // Nothing starts before its dependencies are met.
-                held: match j.rec.eligible {
-                    None => Some(j.rec.detail.clone()),
-                    Some(_) => limits::hours_block(inner, &j.rec).or(allowed.err()),
+                held: match (j.rec.parked, j.rec.eligible) {
+                    (Some(by), _) if by == j.rec.uid => Some("parked until `vramd unpark`".into()),
+                    (Some(_), _) => Some("parked by an admin".into()),
+                    (_, None) => Some(j.rec.detail.clone()),
+                    _ => limits::hours_block(inner, &j.rec).or(allowed.err()),
                 },
             }
         };

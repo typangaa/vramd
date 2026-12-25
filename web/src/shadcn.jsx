@@ -39,7 +39,7 @@ const TONES = {
 }
 const STATE_TONES = {
   running: 'ok', 'accepts jobs': 'ok', failed: 'bad', timeout: 'bad', unavailable: 'bad',
-  stopping: 'warn', draining: 'warn', drained: 'warn', starting: 'warn', resizing: 'warn',
+  stopping: 'warn', draining: 'warn', drained: 'warn', parked: 'warn', starting: 'warn', resizing: 'warn',
 }
 
 export const Badge = ({ state, className }) => (

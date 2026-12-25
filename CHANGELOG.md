@@ -26,6 +26,9 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - `run --grace` and `submit --grace`: how long one job has between SIGTERM and
   SIGKILL, up to `[limits] max_grace` (10 minutes by default, at most 1 hour).
 - `vramd cancel --array` cancels a whole job array, also from the web interface.
+- `vramd park` and `unpark` keep a queued job from starting, `vramd edit` changes
+  what it asks for, its time limit or priority, without losing its place; for one
+  job or a whole array, also from the web interface.
 - Elastic LLM servers (`min_vram`, `resize`, `restore`), on one or more cards:
   shrunk for a job instead of stopped.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,

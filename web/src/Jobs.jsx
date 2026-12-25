@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { usePoll } from './api.js'
+import { ParkButton } from './EditJob.jsx'
 import { STATES, canCancel, duration, vram } from './format.js'
 import { Badge, Button, Card } from './shadcn.jsx'
 import { Alert, CancelButton, Loaded, RelativeTime, useAction, useSecond } from './ui.jsx'
@@ -102,7 +103,7 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                         </td>
                         <td data-label="Name" className="wrap">{job.name}</td>
                         {admin && <td data-label="User">{job.user}</td>}
-                        <td data-label="State"><Badge state={job.state} /></td>
+                        <td data-label="State"><Badge state={job.parked ? 'parked' : job.state} /></td>
                         <td data-label="Cards" className="nowrap">{job.gpus.join(', ') || '—'}</td>
                         <td data-label="VRAM" className="nowrap">{vram(job)}</td>
                         <td data-label="Submitted" className="nowrap"><RelativeTime ts={job.submitted_at} /></td>
@@ -115,7 +116,14 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                             )}
                           </span>
                         </td>
-                        <td>{canCancel(job) && <CancelButton job={job} action={action} />}</td>
+                        <td>
+                          {canCancel(job) && (
+                            <div className="flex justify-end gap-1.5">
+                              {job.state === 'queued' && <ParkButton job={job} action={action} />}
+                              <CancelButton job={job} action={action} />
+                            </div>
+                          )}
+                        </td>
                       </tr>
                     ))}
                   </tbody>

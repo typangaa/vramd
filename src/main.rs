@@ -8,7 +8,7 @@ use serde_json::Value;
 use vramd::config::{parse_array, parse_duration, parse_mib, Config};
 use vramd::model::{Class, GpuSelect, Request};
 use vramd::policy;
-use vramd::proto::{Ask, Kind};
+use vramd::proto::{Ask, Edit, Kind};
 use vramd::status::{Past, Status, Why};
 use vramd::store::DayUsage;
 use vramd::{
@@ -87,6 +87,46 @@ enum Cmd {
         /// Cancel every unfinished task of the array that ID leads or is in.
         #[arg(long)]
         array: bool,
+    },
+    /// Keep a queued job from starting until `unpark`; it keeps its place.
+    Park {
+        id: u64,
+        /// Every queued task of the array that ID leads or is in.
+        #[arg(long)]
+        array: bool,
+    },
+    /// Let a parked job start again.
+    Unpark {
+        id: u64,
+        /// Every queued task of the array that ID leads or is in.
+        #[arg(long)]
+        array: bool,
+    },
+    /// Change what a queued job asks for; it keeps its place.
+    #[command(group = clap::ArgGroup::new("change").required(true).multiple(true))]
+    Edit {
+        id: u64,
+        /// Every queued task of the array that ID leads or is in.
+        #[arg(long)]
+        array: bool,
+        /// VRAM per card; 0 for whole cards.
+        #[arg(long, group = "change", value_parser = parse_mib)]
+        vram: Option<u64>,
+        /// Use exactly these cards.
+        #[arg(long, group = "change", value_delimiter = ',', conflicts_with = "gpus")]
+        gpu: Vec<u32>,
+        /// Use this many cards.
+        #[arg(long, group = "change")]
+        gpus: Option<u32>,
+        #[arg(long, group = "change")]
+        cpus: Option<u32>,
+        #[arg(long, group = "change", value_parser = parse_mib)]
+        ram: Option<u64>,
+        /// Longest it may run, e.g. 2h.
+        #[arg(long, group = "change", value_parser = parse_duration)]
+        time: Option<u64>,
+        #[arg(long, group = "change", allow_hyphen_values = true)]
+        priority: Option<i32>,
     },
     /// Block until a job has ended; exits with its code (1 if it has none).
     Wait {
@@ -332,6 +372,12 @@ fn print_status(s: &Status) {
     }
 }
 
+async fn edit(socket: &Path, id: u64, array: bool, change: Edit) -> Result<()> {
+    let path = format!("/v1/jobs/{id}/edit?array={array}");
+    let body = serde_json::to_vec(&change)?;
+    client::call(socket, "POST", &path, body).await.map(drop)
+}
+
 async fn dispatch(cli: Cli) -> Result<i32> {
     let socket = cli.socket.clone().unwrap_or_else(paths::client_socket);
     match cli.command {
@@ -410,6 +456,57 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         Cmd::Cancel { id, array } => {
             let path = format!("/v1/jobs/{id}?array={array}");
             client::call(&socket, "DELETE", &path, Vec::new()).await?;
+        }
+        Cmd::Park { id, array } => {
+            let parked = Some(true);
+            edit(
+                &socket,
+                id,
+                array,
+                Edit {
+                    parked,
+                    ..Edit::default()
+                },
+            )
+            .await?;
+        }
+        Cmd::Unpark { id, array } => {
+            let parked = Some(false);
+            edit(
+                &socket,
+                id,
+                array,
+                Edit {
+                    parked,
+                    ..Edit::default()
+                },
+            )
+            .await?;
+        }
+        Cmd::Edit {
+            id,
+            array,
+            vram,
+            gpu,
+            gpus,
+            cpus,
+            ram,
+            time,
+            priority,
+        } => {
+            let change = Edit {
+                parked: None,
+                gpus: match gpu.is_empty() {
+                    true => gpus.map(GpuSelect::Any),
+                    false => Some(GpuSelect::Pinned(gpu)),
+                },
+                vram_mib: vram,
+                ram_mib: ram,
+                cpus,
+                time_s: time,
+                priority,
+            };
+            edit(&socket, id, array, change).await?;
         }
         Cmd::Wait { id, timeout, array } => {
             return client::wait(&socket, id, array, timeout).await;

@@ -16,6 +16,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
+use crate::model::Request;
 use crate::policy::{After, Outcome};
 use crate::proto::Ask;
 use crate::runner::Limits;
@@ -195,6 +196,8 @@ pub struct Job {
     pub detail: String,
     /// Cancellation was asked for, so do not requeue.
     pub cancelled: bool,
+    /// Who keeps this queued job from starting.
+    pub parked: Option<u32>,
     pub time_limit_s: Option<u64>,
     pub array: Option<ArrayTask>,
     pub created: u64,
@@ -217,6 +220,15 @@ impl Job {
     pub fn estimated_start_at(&self) -> Option<u64> {
         self.estimated_start.filter(|_| self.state == State::Queued)
     }
+}
+
+/// What can change of a job while it is queued.
+#[derive(Debug, Clone)]
+pub struct Terms {
+    pub request: Request,
+    pub priority: i32,
+    pub time_limit_s: Option<u64>,
+    pub parked: Option<u32>,
 }
 
 /// A state transition. `gpus`, `gpu_uuids`, `limits`, `cost_rate` and
@@ -288,7 +300,7 @@ pub struct Drain {
 /// What the `request` column holds.
 #[derive(Serialize, Deserialize)]
 struct Wanted {
-    request: crate::model::Request,
+    request: Request,
     preemptible: bool,
     requeue: bool,
     limits: Limits,
@@ -297,6 +309,8 @@ struct Wanted {
     /// Not a column, so that databases without it stay readable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grace_s: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parked: Option<u32>,
 }
 
 pub struct Store {
@@ -363,6 +377,7 @@ impl Store {
             limits: new.limits.clone(),
             gpus: Vec::new(),
             grace_s: ask.grace_s,
+            parked: None,
         })?;
         let client = new.client.as_ref().map(json).transpose()?;
         let tx = self.conn.transaction()?;
@@ -439,6 +454,24 @@ impl Store {
                     tx.execute("UPDATE job SET cancelled = 1 WHERE id = ?1", [id])?;
                 }
             }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Change queued jobs: all of them or none. Fsyncs once.
+    pub fn edit(&mut self, jobs: &[(u64, Terms)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (id, new) in jobs {
+            let sql = "SELECT request FROM job WHERE id = ?1 AND state = 'queued'";
+            let wanted: Option<String> = tx.query_row(sql, [id], |r| r.get(0)).optional()?;
+            let wanted = wanted.with_context(|| format!("job {id} is not queued"))?;
+            let mut wanted: Wanted = serde_json::from_str(&wanted)?;
+            (wanted.request, wanted.parked) = (new.request.clone(), new.parked);
+            tx.execute(
+                "UPDATE job SET request = ?2, nice = ?3, time_limit_s = ?4 WHERE id = ?1",
+                params![id, json(&wanted)?, new.priority, new.time_limit_s],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1017,6 +1050,7 @@ fn read_job(r: &Row) -> Result<Job> {
         state,
         detail: text("detail")?,
         cancelled: r.get("cancelled")?,
+        parked: wanted.parked,
         time_limit_s: r.get("time_limit_s")?,
         array,
         created: r.get("created")?,

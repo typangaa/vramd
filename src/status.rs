@@ -41,6 +41,9 @@ pub struct Job {
     /// Unix seconds; only for a queued job whose start can be foreseen.
     #[serde(default)]
     pub estimated_start_at: Option<u64>,
+    /// Queued, and kept from starting.
+    #[serde(default)]
+    pub parked: bool,
 }
 
 /// `GET /v1/jobs/{id}/why`.

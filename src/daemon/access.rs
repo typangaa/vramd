@@ -235,6 +235,7 @@ impl Daemon {
             age_s: now().saturating_sub(r.created),
             log: path.then(|| self.log_path(r.id, r.uid).display().to_string()),
             estimated_start_at: r.estimated_start_at(),
+            parked: r.parked.is_some(),
         }
     }
 

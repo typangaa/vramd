@@ -3656,3 +3656,145 @@ fn an_admin_may_clear_a_card_from_the_web() {
         (&"1".into(), &"stays".into())
     );
 }
+
+#[test]
+fn a_parked_job_waits_also_over_a_restart_and_lets_others_pass() {
+    let mut d = Daemon::start(PLAIN);
+    let busy = d.submit(&["--gpu", "0"], "sleep 2");
+    d.job_state(busy, "running");
+    let parked = d.submit(&["--gpu", "0"], "true").to_string();
+    assert_eq!(d.output(&["park", &parked]).0, 0);
+    let behind = d.submit(&["--gpu", "0"], "true");
+    // The card it asks for goes to the one behind it.
+    let s = d.job_state(behind, "done");
+    let shown = job(&s, parked.parse().unwrap());
+    assert_eq!(shown["state"], "queued", "{shown}");
+    assert_eq!(shown["parked"], true, "{shown}");
+    assert!(
+        shown["detail"].as_str().unwrap().starts_with("parked"),
+        "{shown}"
+    );
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    d.child = spawn(d.dir.path());
+    d.until("back, and still parked", |s| {
+        job(s, parked.parse().unwrap())["detail"]
+            .as_str()
+            .is_some_and(|t| t.starts_with("parked"))
+    });
+    pause(1000);
+    assert_eq!(state(&d, parked.parse().unwrap()), "queued");
+    assert_eq!(d.output(&["unpark", &parked]).0, 0);
+    d.job_state(parked.parse().unwrap(), "done");
+    assert_ne!(d.output(&["park", &parked]).0, 0, "it has ended");
+}
+
+#[test]
+fn a_queued_job_can_be_changed_and_a_running_one_cannot() {
+    let mut d = Daemon::start(PLAIN);
+    let busy = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(busy, "running");
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 30");
+    let args = |id: u64, change: &[&str]| {
+        let id = id.to_string();
+        d.output(&[&["edit", &id], change].concat()).0
+    };
+    assert_ne!(args(id, &[]), 0, "nothing to change");
+    assert_ne!(args(id, &["--vram", "900G"]), 0, "never fits");
+    assert_ne!(args(id, &["--cpus", "0"]), 0);
+    assert_ne!(args(busy, &["--vram", "1G"]), 0, "it runs");
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, id)["vram_mib"], 8192, "{s}");
+    assert_eq!(
+        args(id, &["--vram", "2G", "--cpus", "3", "--priority", "-4"]),
+        0
+    );
+    assert_eq!(args(id, &["--time", "1s"]), 0);
+    d.child.kill().unwrap();
+    d.child.wait().unwrap();
+    d.child = spawn(d.dir.path());
+    let s = d.until("back", |s| job(s, id)["state"] == "queued");
+    assert_eq!(job(&s, id)["vram_mib"], 2048, "{s}");
+    assert_eq!(job(&s, id)["cpus"], 3, "{s}");
+    // To a card that is free, where the new time limit ends it.
+    assert_eq!(d.output(&["edit", &id.to_string(), "--gpu", "1"]).0, 0);
+    let s = d.job_state(id, "running");
+    assert_eq!(job(&s, id)["gpus"], serde_json::json!([1]), "{s}");
+    let s = d.job_state(id, "failed");
+    assert!(
+        job(&s, id)["detail"]
+            .as_str()
+            .unwrap()
+            .contains("time limit"),
+        "{s}"
+    );
+}
+
+#[test]
+fn an_array_is_parked_and_changed_as_one() {
+    let d = Daemon::start(PLAIN);
+    let first = d.submit(&["--no-gpu", "--array", "0-3%1"], "sleep 1");
+    d.job_state(first, "running");
+    let last = (first + 3).to_string();
+    assert_eq!(d.output(&["park", "--array", &last]).0, 0);
+    assert_eq!(d.output(&["edit", "--array", &last, "--cpus", "2"]).0, 0);
+    d.job_state(first, "done");
+    pause(700);
+    let s = d.status().unwrap();
+    for id in first + 1..first + 4 {
+        assert_eq!(job(&s, id)["state"], "queued", "{s}");
+        assert_eq!(job(&s, id)["cpus"], 2, "{s}");
+    }
+    assert_eq!(d.output(&["unpark", &last]).0, 0);
+    d.job_state(first + 3, "done");
+    assert_eq!(state(&d, first + 1), "queued");
+    assert_eq!(d.output(&["unpark", "--array", &last]).0, 0);
+    d.job_state(first + 2, "done");
+}
+
+#[test]
+fn users_change_only_their_own_jobs_within_their_limits() {
+    let site = Site::with("[limits]\nmax_cpus = 4\nmax_time = '1h'\n");
+    let d = &site.d;
+    let busy = d.submit(&["--gpu", "0"], "sleep 30");
+    d.job_state(busy, "running");
+    submit_as(d, ALICE, "a", "true");
+    let id = busy + 1;
+    let edit = |uid, body: &str| request(d, uid, "POST", &format!("/v1/jobs/{id}/edit"), body);
+    let park = r#"{"parked":true}"#;
+    let unpark = r#"{"parked":false}"#;
+    assert!(edit(BOB, park).contains("no such job"));
+    for refused in [
+        r#"{"cpus":5}"#,
+        r#"{"time_s":7200}"#,
+        r#"{"priority":1}"#,
+        r#"{"gpus":{"pinned":[0,0]}}"#,
+        r#"{"gpus":"none","vram_mib":5}"#,
+    ] {
+        let said = edit(ALICE, refused);
+        assert!(said.starts_with("HTTP/1.1 400"), "{refused}: {said}");
+    }
+    assert!(edit(ALICE, r#"{"class":"interactive"}"#).starts_with("HTTP/1.1 422"));
+    assert!(edit(ALICE, park).starts_with("HTTP/1.1 204"));
+    assert!(edit(ALICE, unpark).starts_with("HTTP/1.1 204"));
+
+    // What an admin parks stays parked, whatever its owner says.
+    assert!(edit(0, park).starts_with("HTTP/1.1 204"));
+    assert!(edit(ALICE, park).starts_with("HTTP/1.1 204"));
+    assert!(edit(ALICE, unpark).contains("only an admin"));
+    d.until("told why", |s| job(s, id)["detail"] == "parked by an admin");
+    let (alice, bob) = (site.login(ALICE), site.login(BOB));
+    let path = format!("/api/jobs/{id}/edit");
+    assert_eq!(status_of(&site.post(&bob, &path, unpark)), "404");
+    assert_eq!(status_of(&site.post(&alice, &path, unpark)), "403");
+    assert_eq!(status_of(&site.post(&alice, &path, r#"{"cpus":2}"#)), "200");
+    let shown: Value =
+        serde_json::from_str(&site.get(&alice, &format!("/api/jobs/{id}")).1).unwrap();
+    assert_eq!(shown["parked"], true, "{shown}");
+    assert_eq!(shown["cpus"], 2, "{shown}");
+    let admin = site.login(0);
+    assert_eq!(status_of(&site.post(&admin, &path, unpark)), "200");
+    d.output(&["cancel", &busy.to_string()]);
+    d.job_state(id, "done");
+    assert_eq!(status_of(&site.post(&alice, &path, park)), "409");
+}

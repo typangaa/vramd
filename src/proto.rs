@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Class, Request};
+use crate::model::{Class, GpuSelect, Request};
 use crate::policy::After;
 use crate::runner::Limits;
 
@@ -52,6 +52,21 @@ pub struct Ask {
     pub cwd: String,
     #[serde(default)]
     pub env: Vec<(String, String)>,
+}
+
+/// What to change of a queued job; what is left out stays.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Edit {
+    /// Whether it is kept from starting.
+    pub parked: Option<bool>,
+    pub gpus: Option<GpuSelect>,
+    /// Per card; 0 for whole cards.
+    pub vram_mib: Option<u64>,
+    pub ram_mib: Option<u64>,
+    pub cpus: Option<u32>,
+    pub time_s: Option<u64>,
+    pub priority: Option<i32>,
 }
 
 /// What a granted client runs its command with.

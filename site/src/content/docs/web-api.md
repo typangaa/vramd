@@ -121,6 +121,9 @@ List jobs, newest first. `limit` defaults to `50` and is clamped to `1..=200`.
       "vram_mib": 18432,
       "ram_mib": 8192,
       "cpus": 4,
+      "priority": 0,
+      "parked": false,
+      "uses_gpu": true,
       "detail": "",
       "submitted_at": 1796990000,
       "started_at": 1796990010,
@@ -143,6 +146,7 @@ List jobs, newest first. `limit` defaults to `50` and is clamped to `1..=200`.
 - `class`: `interactive`, `batch`.
 - `state`: `queued`, `running`, `stopping`, `done`, `failed`, `cancelled`, `timeout`.
 - `vram_mib` is `0` for jobs given whole cards.
+- `parked`: a queued job that is kept from starting. `priority`: its order within its class. `uses_gpu`: whether it asked for cards.
 - `detail`: why a job waits (`waiting for GPU memory`, `quota: max_gpus`, `dependency`) or how it ended (`exit 3`). A running job has none unless it holds clearly more VRAM than declared (`using 14200 MiB of 8192 MiB declared`).
 - `estimated_start_at` (Unix seconds) is set only for a queued job whose start can be foreseen (everything it waits for has a time limit). It is `null` otherwise (no limit, drained card, dependency, quota, array limit).
 
@@ -155,6 +159,20 @@ Takes a numeric job id. Returns one job object plus `"cmd": ["python", "x.py"]` 
 Cancels job `{id}` and returns `{}`. Returns `409` if the job has already ended and `404` for unknown ids or another user's job.
 
 With `array=true` (optional), cancels every unfinished task of the array that `{id}` leads or belongs to; returns `400` if `{id}` is not part of an array.
+
+### `POST /api/jobs/{id}/edit?array=true`
+
+Changes queued job `{id}` and returns `{}`. The body names what to change; what is left out stays:
+
+```json
+{"parked": true, "gpus": {"any": 1}, "vram_mib": 12288, "ram_mib": 32768, "cpus": 8, "time_s": 10800, "priority": -1}
+```
+
+- `parked`: `true` keeps it from starting, `false` lets it go (`403` if an admin parked it and you are none).
+- `gpus`: `{"any": 2}`, `{"pinned": [0, 1]}` or `"none"`. `vram_mib` is per card; `0` asks for whole cards.
+- Returns `400` with the reason for what the machine or the owner's limits do not allow, `409` if the job has started or ended, `404` for unknown ids or another user's job.
+
+With `array=true` (optional), changes every queued task of its array, or none if one is refused.
 
 ### `GET /api/jobs/{id}/log?offset=<bytes>`
 

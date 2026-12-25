@@ -1,4 +1,4 @@
-import { test, expect, login } from './helpers.js'
+import { test, expect, login, checkAxe, checkNoOverflow } from './helpers.js'
 
 test('state filter, paging via URL, back button, and text filter work', async ({ page }) => {
   await login(page, 'admin')
@@ -38,6 +38,40 @@ test('cancel single job and cancel array from detail show toasts', async ({ page
   await expect(page.getByRole('dialog')).toContainText('Cancel array 141?')
   await page.getByRole('button', { name: 'Cancel all tasks' }).click()
   await expect(page.getByText('Cancelled array 141')).toBeVisible()
+})
+
+test('a queued job is parked, let go and changed; a refusal keeps the form', async ({ page, guard }) => {
+  await login(page, 'admin')
+  await page.goto('/#/jobs')
+  await page.getByRole('button', { name: 'Park job 140', exact: true }).click()
+  await expect(page.getByText('Parked job 140')).toBeVisible()
+  const row = page.locator('tbody tr', { has: page.getByRole('link', { name: 'Job 140' }) })
+  await expect(row.locator('.badge')).toHaveText('parked')
+  await expect(page.getByRole('button', { name: /^Park job 135/ })).toHaveCount(0)
+
+  await page.goto('/#/jobs/140')
+  await expect(page.getByText('parked until `vramd unpark`')).toBeVisible()
+  await page.getByRole('button', { name: 'Unpark job 140' }).click()
+  await expect(page.getByRole('button', { name: 'Park job 140', exact: true })).toBeVisible()
+
+  await page.getByRole('button', { name: 'Edit job 140' }).click()
+  const dialog = page.getByRole('dialog')
+  await expect(dialog.getByLabel('VRAM per card')).toHaveValue('8')
+  await dialog.getByLabel('VRAM per card').fill('12.5')
+  await dialog.getByLabel('Time limit').fill('90')
+  await dialog.getByLabel('RAM (GiB)', { exact: true }).fill('999')
+  guard.allowHttp(400)
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await expect(dialog.getByRole('alert')).toContainText('never fits')
+  await expect(dialog.getByLabel('VRAM per card')).toHaveValue('12.5')
+  await checkAxe(page, 'edit dialog')
+  await checkNoOverflow(page, 360)
+  await dialog.getByLabel('RAM (GiB)', { exact: true }).fill('32')
+  await dialog.getByRole('button', { name: 'Save' }).click()
+  await expect(dialog).toHaveCount(0)
+  await expect(page.locator('.facts')).toContainText('12.5 GiB')
+  await expect(page.locator('.facts')).toContainText('32.0 GiB')
+  await expect(page.locator('.timeline-card')).toContainText('Time limit 1h 30m')
 })
 
 test('[T12] following Older scrolls to top and focuses main', async ({ page }) => {
