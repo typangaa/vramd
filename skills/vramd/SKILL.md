@@ -37,7 +37,8 @@ queued and running (`detail` says why a job waits or how it ended).
   must be that card.
 - `--after ok:ID` (submit) waits for a job of yours; `--array 0-9%2` runs tasks
   (`$VRAMD_ARRAY_INDEX`) two at a time. Each task is a job of its own, with ids
-  counting up from the one printed; `cancel` ends one task.
+  counting up from the one printed; `cancel` ends one task, `wait --array`
+  waits for all.
 - `--time 2h` sets a time limit; the job is stopped when it ends (state
   `timeout`). A user's limits may refuse a request: read the message.
 - `--requeue` (submit) for work that can restart from a checkpoint.
@@ -51,14 +52,24 @@ the request: ask for less, do not retry as is.
 ## Follow a submitted job
 
 ```sh
-vramd logs "$id" -f      # blocks until the job ends
-vramd status --json | jq ".jobs[] | select(.id == $id) | {state, detail}"
+vramd wait "$id"                 # silent until the job ends; one line on stderr
+vramd wait "$id" --timeout 9m    # give up before your tool timeout does
+vramd wait "$id" --array         # every task of its array
 ```
 
-`logs` works for submitted jobs only. `logs -f` exits 0 even when the job failed: always check `state` (`done` or
-`failed`) before reporting success. `status` keeps the last 100 ended jobs; for
-older ones use `vramd history --json` (`--state`, `--before ID` for the next
-page), where a cancelled job is `cancelled` rather than `failed`.
+`wait` exits 0 only when the job (with `--array`: every task) is done; else
+with the job's own exit code, or 1 when it has none (killed, cancelled before
+it ran). Exit 2 with a `vramd:` message means the wait timed out ("has not ended
+yet") or vramd failed: the job may still be running, so do not report an end.
+
+Read the log only when you need what the job printed, and only as much as you
+need: `vramd logs "$id" | tail -n 50` (submitted jobs only). `logs -f` streams
+all of it and exits 0 even when the job failed.
+
+`status` keeps the last 100 ended jobs; for older ones use `vramd history --json`
+(`--state`, `--before ID` for the next page), where a cancelled job is
+`cancelled` rather than `failed`. A running job whose `detail` says `using N MiB
+of M MiB declared` needs a larger `--vram` next time.
 
 `vramd why "$id"` says why a job waits, and its fair-share score.
 
@@ -75,7 +86,7 @@ after the server has been quiet for `idle_yield_s`.
 
 - Do not poll `status` in a loop: every turn is a new request and resets the
   idle timer, so your job may never start.
-- Submit, then either end your turn or block in one `vramd logs -f` call.
+- Submit, then either end your turn or block in one `vramd wait "$id"` call.
 - While the job holds the card your next request waits, and gets `503` after
   `max_hold_s`. For longer jobs, submit and end your turn.
 - Never stop or restart the LLM server yourself; vramd does it.

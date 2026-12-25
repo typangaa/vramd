@@ -118,6 +118,7 @@ impl Daemon {
     /// Stop the command of a client that is gone.
     pub(super) fn abandon(&self, job: &mut Job) {
         job.rec.state = State::Stopping;
+        job.rec.detail.clear();
         job.stop_since = Some(Instant::now());
         self.stop_unit(job, false);
     }

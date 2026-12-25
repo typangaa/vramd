@@ -193,6 +193,21 @@ async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response 
 }
 
 #[derive(serde::Deserialize)]
+struct Wait {
+    array: bool,
+}
+
+/// Answers at once: the client asks again.
+async fn wait(
+    State(d): App,
+    who: Caller,
+    UrlPath(id): UrlPath<u64>,
+    Query(q): Query<Wait>,
+) -> Response {
+    reply(d.ended(&who, id, q.array))
+}
+
+#[derive(serde::Deserialize)]
 struct Since {
     since: u64,
 }
@@ -369,6 +384,7 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/jobs/{id}", delete(cancel))
         .route("/v1/jobs/{id}/exit", post(exit))
         .route("/v1/jobs/{id}/why", get(why))
+        .route("/v1/jobs/{id}/wait", get(wait))
         .route("/v1/usage", get(usage))
         .route("/v1/drains", get(drains).post(drain))
         .route("/v1/drains/{gpu}", delete(undrain))

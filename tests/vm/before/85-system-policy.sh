@@ -51,6 +51,9 @@ swait "$ended" done
 same_as_none bob why "$hers"
 same_as_none bob why "$ended"
 same_as_none bob logs "$ended"
+same_as_none bob wait "$hers"
+same_as_none bob wait "$ended"
+timeout 30 runuser -u alice -- /usr/local/bin/vramd wait "$ended" || fail "alice cannot wait for her job"
 # Nor can he wait for it, which would tell him how it ends.
 for on in "$hers" "$ended" 99999; do
     out=$(ssubmit bob --no-gpu --after "ok:$on" -- true 2>&1) && fail "bob waits for job $on"

@@ -83,6 +83,16 @@ enum Cmd {
     },
     /// Stop a job.
     Cancel { id: u64 },
+    /// Block until a job has ended; exits with its code (1 if it has none).
+    Wait {
+        id: u64,
+        /// Give up after this long, e.g. 2h (exit 2).
+        #[arg(long, value_parser = parse_duration)]
+        timeout: Option<u64>,
+        /// Wait for every task of the array that ID leads or belongs to.
+        #[arg(long)]
+        array: bool,
+    },
     /// Jobs, newest first, including ended ones.
     History {
         #[arg(long, value_parser = ["queued", "running", "stopping", "done", "failed", "cancelled", "timeout"])]
@@ -383,6 +393,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Cmd::Cancel { id } => {
             client::call(&socket, "DELETE", &format!("/v1/jobs/{id}"), Vec::new()).await?;
+        }
+        Cmd::Wait { id, timeout, array } => {
+            return client::wait(&socket, id, array, timeout).await;
         }
         Cmd::History {
             state,
