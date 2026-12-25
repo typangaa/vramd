@@ -15,6 +15,11 @@ pub struct GpuInfo {
     pub free_mib: u64,
     #[serde(default)]
     pub util_pct: u32,
+    /// Absent when the card or its driver does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_w: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,8 +56,8 @@ pub async fn snapshot() -> Result<Snapshot> {
         error = error.take().or(failed);
         out
     };
-    let csv =
-        read(smi("--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu").await);
+    let query = "--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw";
+    let csv = read(smi(query).await);
     // Graphics programs do not show up here; their memory still counts as not free.
     let mut processes = parse_processes(&read(
         smi("--query-compute-apps=gpu_uuid,pid,used_memory").await,
@@ -106,7 +111,7 @@ fn parse_gpus(csv: &str) -> (Vec<GpuInfo>, Option<String>) {
 
 fn parse_gpu(line: &str) -> Option<GpuInfo> {
     let f: Vec<&str> = line.split(',').map(str::trim).collect();
-    let [index, uuid, name, used, free, util] = f[..] else {
+    let [index, uuid, name, used, free, util, temp, power] = f[..] else {
         return None;
     };
     let (used, free): (u64, u64) = (used.parse().ok()?, free.parse().ok()?);
@@ -118,6 +123,9 @@ fn parse_gpu(line: &str) -> Option<GpuInfo> {
         total_mib: used.checked_add(free)?,
         free_mib: free,
         util_pct: util.parse().unwrap_or(0),
+        // "[N/A]" or "[Not Supported]" where there is no sensor.
+        temp_c: temp.parse().ok(),
+        power_w: power.parse::<f64>().ok().map(|w| w.round() as u32),
     })
 }
 
@@ -160,14 +168,23 @@ mod tests {
 
     #[test]
     fn parses_nvidia_smi() {
-        let (g, _) = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 23011, 1071, 28\n");
+        let (g, _) = parse_gpus("0, GPU-a, NVIDIA GeForce RTX 4090, 23011, 1071, 28, 61, 250.63\n");
         assert_eq!(
             (g[0].total_mib, g[0].free_mib, g[0].util_pct),
             (24082, 1071, 28)
         );
+        assert_eq!((g[0].temp_c, g[0].power_w), (Some(61), Some(251)));
+        let (g, error) = parse_gpus("0, GPU-a, x, 0, 9, 0, [N/A], [Not Supported]\n");
+        assert_eq!((g[0].temp_c, g[0].power_w, error), (None, None, None));
+        let json = serde_json::to_string(&g[0]).unwrap();
+        assert!(
+            !json.contains("temp_c") && !json.contains("power_w"),
+            "{json}"
+        );
         let p = parse_processes("GPU-a, 42, 23326\n");
         assert_eq!((p[0].pid, p[0].used_mib), (42, 23326));
-        let (g, error) = parse_gpus("0, GPU-a, x, [N/A], [N/A], 0\n1, GPU-b, x, 0, 9, 0\n");
+        let (g, error) =
+            parse_gpus("0, GPU-a, x, [N/A], [N/A], 0, 40, 9\n1, GPU-b, x, 0, 9, 0, 40, 9\n");
         assert_eq!((g.len(), g[0].index), (1, 1));
         assert!(error.is_some());
     }

@@ -481,6 +481,11 @@ impl Daemon {
             self.release_ready(&mut inner);
             self.schedule(&mut inner, &usage);
             inner.sync();
+        } else if !stale {
+            // Nothing starts, so no start can be foreseen.
+            for job in inner.jobs.values_mut() {
+                job.rec.estimated_start = None;
+            }
         }
         if self.system && !degraded {
             self.sweep(&mut inner, &usage);
@@ -770,6 +775,11 @@ impl Daemon {
         }
 
         inner.refused = decision.refused;
+        let at = now();
+        for job in inner.jobs.values_mut() {
+            let eta = decision.eta_s.get(&job.rec.id);
+            job.rec.estimated_start = eta.map(|s| at.saturating_add(*s));
+        }
         for (id, mut reason) in decision.blocked {
             // A card never read is not proof that it is missing.
             if snap_failed && reason.contains("cards of that size") {

@@ -71,7 +71,8 @@ all of it and exits 0 even when the job failed.
 `cancelled` rather than `failed`. A running job whose `detail` says `using N MiB
 of M MiB declared` needs a larger `--vram` next time.
 
-`vramd why "$id"` says why a job waits, and its fair-share score.
+`vramd why "$id"` says why a job waits, its fair-share score and, if the jobs in its way have time limits, when it
+is expected to start (`estimated_start_at` in `status --json`; `null` means unknown, not soon).
 
 ```sh
 vramd cancel "$id"

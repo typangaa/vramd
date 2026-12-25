@@ -471,6 +471,7 @@ mod tests {
             total_mib,
             free_mib: 0,
             util_pct: 0,
+            ..Default::default()
         };
         let cards = [card(0, 24_000), card(1, 16_000)];
         let wrong: Vec<String> = misfits(&config.services[0], &cards).collect();

@@ -189,6 +189,16 @@ pub struct Job {
     pub exit: Option<i32>,
     pub gpu_uuids: Vec<String>,
     pub cost_rate: f64,
+    /// When a queued job is expected to start (Unix seconds). In memory only:
+    /// the last scheduling pass says.
+    pub estimated_start: Option<u64>,
+}
+
+impl Job {
+    /// The estimate means nothing once the job no longer waits.
+    pub fn estimated_start_at(&self) -> Option<u64> {
+        self.estimated_start.filter(|_| self.state == State::Queued)
+    }
 }
 
 /// A state transition. `gpus`, `gpu_uuids`, `limits` and `cost_rate` count only
@@ -860,6 +870,7 @@ fn read_job(r: &Row) -> Result<Job> {
     let state: State = parse(&text("state")?)?;
     let client: Option<String> = r.get("client")?;
     Ok(Job {
+        estimated_start: None,
         id: r.get("id")?,
         uid: r.get("uid")?,
         gid: r.get("gid")?,

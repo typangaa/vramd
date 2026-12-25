@@ -4,7 +4,8 @@ Status: implemented by `src/web.rs`. If a shape has to change, change this file 
 
 Where the daemon differs from the draft below:
 - Array tasks have plain numeric ids (`"12"`), not `"12_7"`; `GET /api/jobs/{id}` takes that number.
-- `estimated_start_at` is always `null`. A job's `user` is its owner's name.
+- `estimated_start_at` (Unix seconds) is set only for a queued job whose start can be foreseen: everything it
+  waits for has a time limit. It is `null` otherwise (no limit, drained card, dependency, quota, array limit). A job's `user` is its owner's name.
 - A `GET .../log` without `offset` returns the last 64 KiB, starting on a character boundary. A job that has not started has `{"data": "", "next_offset": 0, "eof": false}`.
 - Users are those with usage in the window. `share` is the configured weight; `fair_factor` is the one `vramd why`
   uses (usage decayed with a 7-day half-life, whatever `days` says).
@@ -40,7 +41,7 @@ Where the daemon differs from the draft below:
 
 ## Screens
 
-1. **Overview**: each GPU (used and total VRAM, utilisation, what holds it, drained state and reason), RAM, CPUs,
+1. **Overview**: each GPU (used and total VRAM, utilisation, temperature and power draw, what holds it, drained state and reason), RAM, CPUs,
    LLM services.
 2. **Jobs**: list with state filter and paging; cancel (with confirm); detail with resources, times and the reason it
    waits or ended; live log tail.
@@ -72,10 +73,10 @@ A job that belongs to someone else returns 404.
   "ram_total_mib": 257559, "ram_available_mib": 187520,
   "gpus": [
     {"index": 0, "name": "NVIDIA GeForce RTX 4090", "total_mib": 24084, "free_mib": 603, "util_pct": 0,
-     "drained": null,
+     "temp_c": 62, "power_w": 285, "drained": null,
      "allocations": [{"job_id": "12", "user": "alice", "label": "render-a", "vram_mib": 18432}]},
     {"index": 1, "name": "NVIDIA GeForce RTX 4090", "total_mib": 24067, "free_mib": 22609, "util_pct": 4,
-     "drained": {"reason": "fan", "by": "root", "at": 1796990000}, "allocations": []}
+     "temp_c": null, "power_w": null, "drained": {"reason": "fan", "by": "root", "at": 1796990000}, "allocations": []}
   ],
   "services": [
     {"name": "llm", "state": "running", "gpus": [0], "vram_mib": 20480, "current_mib": 7168, "in_flight": 1, "waiting": 0,
@@ -83,6 +84,7 @@ A job that belongs to someone else returns 404.
   ]
 }
 ```
+`temp_c` (degrees Celsius) and `power_w` (watts) are `null` when the card or its driver does not report them.
 Service states: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`.
 `vram_mib` is what the service is configured to use per card; `current_mib` is what it holds now, lower while an elastic
 service is shrunk and 0 when stopped.
