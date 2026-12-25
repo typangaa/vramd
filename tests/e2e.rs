@@ -727,8 +727,8 @@ fn a_second_daemon_on_the_same_state_is_refused() {
 #[test]
 fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
     let smi = "#!/bin/sh\ncase $1 in --query-gpu=*)\n\
-        echo '0, GPU-0, fake, [N/A], [N/A], 0'\n\
-        echo '1, GPU-1, fake, 0, 24000, 0' ;;\nesac\n";
+        echo '0, GPU-0, fake, [N/A], [N/A], 0, [N/A], [N/A]'\n\
+        echo '1, GPU-1, fake, 0, 24000, 0, [N/A], [Not Supported]' ;;\nesac\n";
     let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
     let cpu = d.submit(&["--no-gpu"], "true");
     d.job_state(cpu, "done");
@@ -1227,11 +1227,14 @@ fn a_cancel_that_a_full_disk_kept_from_being_recorded_is_lost_with_the_daemon() 
 #[test]
 fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
     let mut d = start_limitable();
-    let running = d.submit(&["--gpu", "0"], "echo up; exec sleep 30");
+    let running = d.submit(&["--gpu", "0", "--time", "1h"], "echo up; exec sleep 30");
     let queued = d.submit(&["--gpu", "0"], "true");
     d.job_state(running, "running");
     d.until("started", |_| {
         d.output(&["logs", &running.to_string()]).1.contains("up")
+    });
+    d.until("estimate", |s| {
+        job(s, queued)["estimated_start_at"].is_u64()
     });
 
     file_limit(&d, 0);
@@ -1249,6 +1252,8 @@ fn a_full_disk_refuses_new_work_keeps_killing_and_recovers() {
     pause(1500);
     let s = d.status().unwrap();
     assert_eq!(job(&s, queued)["state"], "queued", "{s}");
+    // Nothing starts, so no start is foreseen.
+    assert!(job(&s, queued)["estimated_start_at"].is_null(), "{s}");
     assert!(!d.path(&format!("state/jobs/{queued}.log")).exists());
     assert_eq!(jobs(&s), 2, "{s}");
 
@@ -1889,6 +1894,66 @@ fn why_and_usage_are_for_your_own_jobs() {
     for uid in [ALICE, 0] {
         assert!(rows(uid).contains("\"uid\":2001"), "{}", rows(uid));
     }
+}
+
+#[test]
+fn temperature_and_power_show_only_where_a_card_reports_them() {
+    let site = Site::start();
+    let d = &site.d;
+    let sensors = probe([24000, 24000]).replacen(
+        r#""free_mib""#,
+        r#""temp_c":61,"power_w":250,"free_mib""#,
+        1,
+    );
+    std::fs::write(d.path("probe.new"), sensors).unwrap();
+    std::fs::rename(d.path("probe.new"), d.path("probe.json")).unwrap();
+    // An idle daemon looks again only when something happens.
+    d.submit(&["--no-gpu"], "true");
+    let s = d.until("sensors", |s| s["gpus"][0]["temp_c"] == 61);
+    assert_eq!(s["gpus"][0]["power_w"], 250);
+    assert!(s["gpus"][1].get("temp_c").is_none(), "{s}");
+    let api = site.get(&site.login(0), "/api/status").1;
+    let api: Value = serde_json::from_str(&api).unwrap();
+    assert_eq!(api["gpus"][0]["temp_c"], 61, "{api}");
+    assert_eq!(api["gpus"][0]["power_w"], 250, "{api}");
+    assert!(api["gpus"][1]["power_w"].is_null(), "{api}");
+    let metrics = site.get("", "/metrics").1;
+    assert!(
+        metrics.contains("vramd_gpu_power_watts{gpu=\"0\"} 250"),
+        "{metrics}"
+    );
+    assert!(!metrics.contains("celsius{gpu=\"1\"}"), "{metrics}");
+}
+
+#[test]
+fn a_queued_job_shows_when_it_is_expected_to_start() {
+    let site = Site::start();
+    let d = &site.d;
+    let flags = ["--gpu", "0", "--vram", "20G"];
+    let limited = d.submit(&[&flags[..], &["--time", "1h"]].concat(), "sleep 60");
+    d.job_state(limited, "running");
+    let next = d.submit(&flags, "sleep 60");
+    let s = d.until("estimate", |s| job(s, next)["estimated_start_at"].is_u64());
+    let at = job(&s, next)["estimated_start_at"].as_u64().unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let left = at - now.unwrap().as_secs();
+    assert!((3500..=3605).contains(&left), "{left}");
+    assert!(job(&s, limited)["estimated_start_at"].is_null(), "{s}");
+    let why = d.output(&["why", &next.to_string()]).1;
+    assert!(why.contains("expected to start in "), "{why}");
+    let listed = site.get(&site.login(0), "/api/jobs?state=queued").1;
+    let listed: Value = serde_json::from_str(&listed).unwrap();
+    assert!(listed["jobs"][0]["estimated_start_at"].is_u64(), "{listed}");
+    // Its blocker gone, it runs and the estimate is over.
+    d.output(&["cancel", &limited.to_string()]);
+    let s = d.job_state(next, "running");
+    assert!(job(&s, next)["estimated_start_at"].is_null(), "{s}");
+    // Behind a job with no limit nobody knows.
+    let last = d.submit(&flags, "true");
+    let s = d.until("waiting", |s| {
+        job(s, last)["detail"].as_str().unwrap().contains("waiting")
+    });
+    assert!(job(&s, last)["estimated_start_at"].is_null(), "{s}");
 }
 
 #[test]

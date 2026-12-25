@@ -38,6 +38,7 @@ function Gpu({ gpu, services }) {
       )}
       <MemoryMeter label="VRAM used" used={used} total={gpu.total_mib} />
       <Meter label="Utilisation" value={gpu.util_pct} max={100} text={`${gpu.util_pct}%`} />
+      <Sensors gpu={gpu} />
       <h3>Held by</h3>
       <ul className="holders">
         {gpu.allocations.map((a, i) => (
@@ -62,6 +63,14 @@ function Gpu({ gpu, services }) {
       </ul>
     </section>
   )
+}
+
+function Sensors({ gpu }) {
+  const read = [
+    gpu.temp_c != null && `Temperature ${gpu.temp_c} °C`,
+    gpu.power_w != null && `Power ${gpu.power_w} W`,
+  ].filter(Boolean)
+  return read.length > 0 && <p className="muted">{read.join(' · ')}</p>
 }
 
 function Services({ services }) {

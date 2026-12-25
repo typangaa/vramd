@@ -53,7 +53,10 @@ export default function Jobs({ query }) {
                       <td data-label="GPUs">{job.gpus.join(', ') || '—'}</td>
                       <td data-label="VRAM">{vram(job)}</td>
                       <td data-label="Submitted">{time(job.submitted_at)}</td>
-                      <td data-label="Detail">{job.detail || '—'}</td>
+                      <td data-label="Detail">
+                        {job.detail || '—'}
+                        {job.estimated_start_at && <span className="muted"> (expected start {time(job.estimated_start_at)})</span>}
+                      </td>
                       <td>{canCancel(job) && <CancelButton job={job} action={action} />}</td>
                     </tr>
                   ))}

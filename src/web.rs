@@ -181,7 +181,8 @@ async fn status(State(d): App, who: Who) -> Out {
         let drained = drains.iter().find(|x| x.gpu_uuid == g.uuid);
         let drained = drained.map(|x| json!({ "reason": x.reason, "by": x.by_uid.map_or("an admin".into(), user_name), "at": x.since }));
         json!({ "index": g.index, "name": g.name, "total_mib": g.total_mib, "free_mib": g.free_mib,
-                "util_pct": g.util_pct, "drained": drained, "allocations": allocations })
+                "util_pct": g.util_pct, "temp_c": g.temp_c, "power_w": g.power_w,
+                "drained": drained, "allocations": allocations })
     }).collect();
     Ok(Json(json!({
         "version": s.version, "error": s.error, "cpus": s.cpus, "cpus_reserved": s.cpus_reserved,
@@ -197,7 +198,7 @@ fn job(r: &store::Job) -> Value {
         "class": format!("{:?}", ask.class).to_lowercase(), "state": format!("{:?}", r.state).to_lowercase(),
         "gpus": r.gpus, "vram_mib": q.vram_mib, "ram_mib": q.ram_mib, "cpus": q.cpus, "detail": r.detail,
         "submitted_at": r.created, "started_at": r.started, "ended_at": r.ended,
-        "time_limit_s": r.time_limit_s, "estimated_start_at": null,
+        "time_limit_s": r.time_limit_s, "estimated_start_at": r.estimated_start_at(),
     })
 }
 
@@ -410,6 +411,8 @@ pub fn metrics(s: &Status) -> String {
     let mut out = String::new();
     let gpu = |f: fn(&GpuInfo) -> u64| s.gpus.iter().map(|g| (g.index.to_string(), f(g))).collect();
     let svc = |f: fn(&ServiceStatus) -> u64| s.services.iter().map(|v| (v.name.clone(), f(v))).collect();
+    // A card that does not report a value has no sample.
+    let some = |f: fn(&GpuInfo) -> Option<u32>| s.gpus.iter().filter_map(|g| Some((g.index.to_string(), f(g)?.into()))).collect();
     let one = |v: u64| vec![(String::new(), v)];
     let count = |state: &str| s.jobs.iter().filter(|j| j.state == state).count() as u64;
     let jobs = ["queued", "running", "stopping"].map(|n| (n.to_string(), count(n)));
@@ -417,6 +420,8 @@ pub fn metrics(s: &Status) -> String {
     family(o, "vramd_gpu_memory_total_mib", "Total GPU memory.", "gpu", gpu(|g| g.total_mib));
     family(o, "vramd_gpu_memory_free_mib", "Free GPU memory.", "gpu", gpu(|g| g.free_mib));
     family(o, "vramd_gpu_utilization_percent", "GPU utilization.", "gpu", gpu(|g| g.util_pct.into()));
+    family(o, "vramd_gpu_temperature_celsius", "GPU temperature.", "gpu", some(|g| g.temp_c));
+    family(o, "vramd_gpu_power_watts", "GPU power draw.", "gpu", some(|g| g.power_w));
     family(o, "vramd_ram_total_mib", "Total RAM.", "", one(s.ram_total_mib));
     family(o, "vramd_ram_available_mib", "Available RAM.", "", one(s.ram_available_mib));
     family(o, "vramd_cpus", "CPU threads.", "", one(s.cpus.into()));
@@ -443,6 +448,8 @@ mod tests {
                 total_mib: 24576,
                 free_mib: 1024,
                 util_pct: 42,
+                temp_c: Some(61),
+                power_w: None,
             }],
             ram_total_mib: 65536,
             ram_available_mib: 32768,
@@ -462,6 +469,7 @@ mod tests {
                 detail: String::new(),
                 age_s: 5,
                 log: None,
+                estimated_start_at: None,
             }],
             services: vec![ServiceStatus {
                 name: "web\n\"svc\"".into(),
@@ -484,6 +492,8 @@ mod tests {
         assert!(m.contains("vramd_gpu_memory_total_mib{gpu=\"0\"} 24576"));
         assert!(m.contains("vramd_gpu_memory_free_mib{gpu=\"0\"} 1024"));
         assert!(m.contains("vramd_gpu_utilization_percent{gpu=\"0\"} 42"));
+        assert!(m.contains("vramd_gpu_temperature_celsius{gpu=\"0\"} 61"));
+        assert!(!m.contains("vramd_gpu_power_watts{"));
         assert!(m.contains("# TYPE vramd_ram_total_mib gauge\n"));
         assert!(m.contains("vramd_ram_available_mib 32768"));
         assert!(m.contains("vramd_cpus 16"));

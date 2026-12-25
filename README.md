@@ -185,6 +185,9 @@ its claim, so smaller ones do not starve it (only the first 64 waiting requests
 are reserved for, so one queued behind that many can still be passed); when
 the jobs in its way have time limits, shorter jobs that fit in front of it may run first (backfill). Setting
 `--time` therefore helps your own jobs start sooner.
+When everything a queued job waits for has a time limit, `vramd why`, `status
+--json` and the web interface show when it is expected to start
+(`estimated_start_at`). Without that there is no estimate.
 
 | Holder | Gives way to interactive | to batch | to another server |
 |---|---|---|---|
@@ -336,6 +339,10 @@ see and cancel your jobs, and read their logs and usage; admins see all jobs and
 drain or resume cards. Jobs cannot be submitted from the web. The API is in
 [docs/web-api.md](docs/web-api.md).
 
+Cards also show temperature and power draw where the driver reports them
+(`temp_c` and `power_w` in `status --json`; `vramd_gpu_temperature_celsius` and
+`vramd_gpu_power_watts`).
+
 `[daemon] dashboard` is the listen address (`""` turns web and metrics off).
 `/metrics` has machine totals without names and answers only to a loopback
 `Host`. From another machine use `ssh -L 8787:127.0.0.1:8787`; a non-loopback
@@ -428,7 +435,6 @@ nothing.
   numeric ids.
 - Draining never stops running jobs (there is no `drain --now`).
 - No config reload: restart the daemon.
-- No estimated start time for a waiting job.
 
 ## Compared with Slurm
 

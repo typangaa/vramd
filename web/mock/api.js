@@ -156,7 +156,9 @@ function status(me, jobs, drained, error) {
     const used = 320 + service + allocations.reduce((n, a) => n + a.vram_mib, 0)
     return {
       index, name: 'NVIDIA GeForce RTX 4090', total_mib, free_mib: Math.max(total_mib - used, 0),
-      util_pct: allocations.length ? 60 + (now() % 35) : 0, drained: drained[index], allocations,
+      util_pct: allocations.length ? 60 + (now() % 35) : 0,
+      temp_c: allocations.length ? 68 : 34, power_w: allocations.length ? 320 : 22,
+      drained: drained[index], allocations,
     }
   })
   const service = (name, state, gpuList, vram_mib, port, extra) => ({

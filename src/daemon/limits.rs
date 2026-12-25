@@ -124,6 +124,7 @@ impl Daemon {
             state: format!("{:?}", rec.state).to_lowercase(),
             detail: rec.detail.clone(),
             score: (rec.state == State::Queued).then(|| scorer(&inner)(&rec)),
+            estimated_start_at: rec.estimated_start_at(),
         })
     }
 

@@ -38,6 +38,9 @@ pub struct Job {
     pub detail: String,
     pub age_s: u64,
     pub log: Option<String>,
+    /// Unix seconds; only for a queued job whose start can be foreseen.
+    #[serde(default)]
+    pub estimated_start_at: Option<u64>,
 }
 
 /// `GET /v1/jobs/{id}/why`.
@@ -46,6 +49,8 @@ pub struct Why {
     pub state: String,
     pub detail: String,
     pub score: Option<Score>,
+    #[serde(default)]
+    pub estimated_start_at: Option<u64>,
 }
 
 /// `GET /v1/jobs/{id}/wait`, once there is nothing left to wait for.

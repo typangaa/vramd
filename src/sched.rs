@@ -126,6 +126,9 @@ pub struct Decision {
     pub preempt: Vec<(u64, u64)>,
     /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
+    /// Seconds until a blocked waiter is expected to start, only where every
+    /// end it waits for is known.
+    pub eta_s: BTreeMap<u64, u64>,
     /// The blocked waiters that could not start even on an idle machine: they
     /// claim nothing of it.
     pub refused: BTreeSet<u64>,
@@ -260,6 +263,7 @@ pub fn schedule_elastic(
                 Some(Some((at, gpus))) => {
                     let ends = w.time_s.map(|t| at.saturating_add(t.max(1)));
                     plan.booked.push((at, granted(w, &gpus, ends)));
+                    out.eta_s.insert(w.id, at);
                     None
                 }
                 Some(None) => Some(likely_cards(host, room, &now, &w.req)),
@@ -1091,5 +1095,54 @@ mod tests {
         );
         assert_eq!(d.grants.len(), 1);
         assert!(d.blocked[0].1.starts_with("never fits"));
+    }
+
+    #[test]
+    fn a_start_is_estimated_only_from_known_ends() {
+        // Both cards are full: card 0 until 100 s, card 1 with no end.
+        let mut h = host();
+        h.gpus[0].free_mib = 1_000;
+        h.gpus[1].free_mib = 1_000;
+        let holder = |id, card: u32, ends_s| Holder {
+            id,
+            class: Class::Batch,
+            gpus: vec![card],
+            vram_used: BTreeMap::from([(card, 23_000)]),
+            yields_to_higher: false,
+            yields_to_lower: false,
+            ends_s,
+            ..llm(false)
+        };
+        let held = [holder(100, 0, Some(100)), holder(101, 1, None)];
+        let on = |id, gpus| waiter(id, Class::Batch, req(gpus, 8_000));
+        let any = |id| on(id, GpuSelect::Any(1));
+        let d = run(&h, &held, &[any(1), on(2, GpuSelect::Pinned(vec![1]))]);
+        assert_eq!(d.eta_s, BTreeMap::from([(1, 100)]), "{d:?}");
+
+        // Behind a reservation: after it ends, or unknown if it never does.
+        let whole = |id, time_s| Waiter {
+            time_s,
+            ..on(id, GpuSelect::Pinned(vec![0]))
+        };
+        let mut long = whole(1, Some(50));
+        long.req.vram_mib = 23_000;
+        let d = run(&h, &held, &[long.clone(), whole(2, None), any(3)]);
+        assert_eq!((d.eta_s[&1], d.eta_s[&2]), (100, 150), "{d:?}");
+        long.time_s = None;
+        let d = run(&h, &held, &[long, whole(2, None)]);
+        assert_eq!(d.eta_s, BTreeMap::from([(1, 100)]), "{d:?}");
+
+        // Held back by something else: no guess.
+        let mut dependent = any(1);
+        dependent.held = Some("dependency".into());
+        let mut over = any(2);
+        over.quota.max_gpus = Some(0);
+        let mut task = any(3);
+        task.array = Some((1, 0));
+        let d = run(&h, &held, &[dependent, over, task]);
+        assert!(d.eta_s.is_empty(), "{d:?}");
+        h.gpus[0].drained = true;
+        let d = run(&h, &held, &[on(1, GpuSelect::Pinned(vec![0])), any(2)]);
+        assert!(d.eta_s.is_empty(), "{d:?}");
     }
 }

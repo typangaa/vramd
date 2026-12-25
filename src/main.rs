@@ -440,6 +440,16 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             let path = format!("/v1/jobs/{id}/why");
             let w: Why = client::json(&socket, "GET", &path, Vec::new()).await?;
             println!("job {id}: {}, {}", w.state, w.detail);
+            if let Some(at) = w.estimated_start_at {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+                let s = at.saturating_sub(now.as_secs());
+                println!(
+                    "expected to start in {}h {:02}m {:02}s",
+                    s / 3600,
+                    s / 60 % 60,
+                    s % 60
+                );
+            }
             if let Some(s) = w.score {
                 println!(
                     "score {:.2} (fair share {:.2}, waiting {:.2})",

@@ -51,6 +51,7 @@ function Facts({ job }) {
     ['RAM', size(job.ram_mib)],
     ['CPUs', job.cpus],
     ['Submitted', time(job.submitted_at)],
+    ...(job.estimated_start_at ? [['Expected start', time(job.estimated_start_at)]] : []),
     ['Started', time(job.started_at)],
     ['Ended', time(job.ended_at)],
     ['Run time', job.started_at ? duration(Math.max(end - job.started_at, 0)) : '—'],

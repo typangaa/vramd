@@ -72,6 +72,7 @@ fn anonymous(job: status::Job) -> status::Job {
         detail: String::new(),
         age_s: 0,
         log: None,
+        estimated_start_at: None,
         ..job
     }
 }
@@ -224,6 +225,7 @@ impl Daemon {
             detail: r.detail.clone(),
             age_s: now().saturating_sub(r.created),
             log: path.then(|| self.log_path(r.id, r.uid).display().to_string()),
+            estimated_start_at: r.estimated_start_at(),
         }
     }
 
