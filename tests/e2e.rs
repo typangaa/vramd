@@ -2359,6 +2359,48 @@ fn web_usage_shows_the_shares_and_factors_that_why_uses() {
 }
 
 #[test]
+fn the_timeline_names_programs_only_to_those_who_may_see_them() {
+    let mut site = Site::start();
+    let flags = ["--name", "render", "--gpu", "0", "--vram", "20G"];
+    let id = site.d.submit(&flags, "sleep 60");
+    site.d.job_state(id, "running");
+    submit_as(&site.d, ALICE, "alices", "true");
+    // What runs is measured at the start and then once a minute.
+    site.d.restart("-KILL");
+    let get = |uid, query: &str| -> Value {
+        let path = format!("/api/timeline{query}");
+        serde_json::from_str(&site.get(&site.login(uid), &path).1).unwrap()
+    };
+    let start = Instant::now();
+    let all = loop {
+        let all = get(0, "?hours=6");
+        if all["now"][0]["name"] == "render" {
+            break all;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{all}");
+        pause(200);
+    };
+    assert_eq!(all["now"][0]["job"]["id"], id.to_string(), "{all}");
+    // A granted card shows before the job has put anything on it.
+    assert_eq!(all["now"][0]["vram_mib"]["0"], 0, "{all}");
+    let programs = all["programs"].as_array().unwrap();
+    let render = programs.iter().find(|p| p["name"] == "render").unwrap();
+    let ram = render["ram_mib"].as_array().unwrap();
+    assert_eq!((ram.len(), all["steps"].as_u64()), (180, Some(180)));
+    assert!(ram[0].is_null() && ram.iter().any(|n| n.is_u64()), "{all}");
+    assert!(programs.iter().any(|p| p["kind"] == "outside"), "{all}");
+    // Others learn how much is taken, not by what.
+    let bob = get(BOB, "");
+    let names = |list: &Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.map(|p| p["name"].as_str().unwrap().into()).collect()
+    };
+    assert_eq!(names(&bob["now"]), ["Other programs"], "{bob}");
+    assert_eq!(names(&bob["programs"]), ["Other programs"], "{bob}");
+    assert_eq!(status_of(&site.get("", "/api/timeline")), "401");
+}
+
+#[test]
 fn web_sessions_see_only_their_own_jobs_and_only_admins_drain() {
     let site = Site::start();
     submit_as(

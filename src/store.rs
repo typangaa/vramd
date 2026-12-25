@@ -6,6 +6,7 @@
 //! on an I/O error: it returns it, nothing is half written, and the store stays
 //! usable. All times are Unix seconds, passed in by the caller.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -66,7 +67,24 @@ CREATE TABLE drain(gpu_uuid TEXT PRIMARY KEY, reason TEXT NOT NULL, by_uid INTEG
   since INTEGER NOT NULL);
 ";
 
+/// Added since the first database of this version, and unknown to the builds
+/// before: they leave these tables alone, so either build can open the file.
+const ADDED: &str = "
+CREATE TABLE IF NOT EXISTS sample(
+  at INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+  -- -1 if it is not a job.
+  uid INTEGER NOT NULL,
+  -- 'ram' (MiB), 'cpu' (thousandths of a core) or the index of a card (MiB).
+  what TEXT NOT NULL, n INTEGER NOT NULL,
+  PRIMARY KEY(at, kind, name, uid, what)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS peak(
+  job_id INTEGER PRIMARY KEY REFERENCES job(id) ON DELETE CASCADE,
+  vram_mib INTEGER NOT NULL, ram_mib INTEGER NOT NULL, cpu_ms INTEGER NOT NULL);
+";
+
 const DAY: u64 = 86_400;
+/// How long the samples of the timeline are kept.
+pub const SAMPLES_S: u64 = 7 * DAY;
 /// Rows removed by one `prune` call.
 pub(crate) const PRUNE_BATCH: u32 = 20;
 /// Jobs that unfinished ones depend on, and the condition that spares them.
@@ -239,6 +257,20 @@ pub struct DayUsage {
     pub gpu_s: u64,
     pub cpu_s: u64,
 }
+
+/// The most a job has held at once, over all its cards, and its CPU time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct Peak {
+    #[serde(rename = "peak_vram_mib")]
+    pub vram_mib: u64,
+    #[serde(rename = "peak_ram_mib")]
+    pub ram_mib: u64,
+    pub cpu_ms: u64,
+}
+
+/// Something measured of a program: kind, name, uid, what and how much. See
+/// the `sample` table.
+pub type Sample = (String, String, i64, String, u64);
 
 /// A run: uid, start, end, cards and charge rate.
 type RunRow = (u32, u64, Option<u64>, u32, f64);
@@ -594,6 +626,72 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Record what every program held at `at`, and forget what is too old. Fsyncs.
+    pub fn sample(&mut self, at: u64, rows: &[Sample]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (kind, name, uid, what, n) in rows {
+            tx.prepare_cached(
+                "INSERT INTO sample VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT DO UPDATE SET n = n + excluded.n",
+            )?
+            .execute(params![at, kind, name, uid, what, n])?;
+        }
+        tx.execute(
+            "DELETE FROM sample WHERE at < ?1",
+            [at.saturating_sub(SAMPLES_S)],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fsyncs.
+    pub fn set_peaks(&mut self, peaks: &BTreeMap<u64, Peak>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (id, p) in peaks {
+            tx.prepare_cached(
+                "INSERT INTO peak SELECT ?1, ?2, ?3, ?4 WHERE EXISTS \
+                 (SELECT 1 FROM job WHERE id = ?1) ON CONFLICT DO UPDATE SET \
+                 vram_mib = max(vram_mib, ?2), ram_mib = max(ram_mib, ?3), cpu_ms = max(cpu_ms, ?4)",
+            )?
+            .execute(params![id, p.vram_mib, p.ram_mib, p.cpu_ms])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn peak(&self, id: u64) -> Result<Option<Peak>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT vram_mib, ram_mib, cpu_ms FROM peak WHERE job_id = ?1")?;
+        let peak = stmt.query_row([id], |r| {
+            Ok(Peak {
+                vram_mib: r.get(0)?,
+                ram_mib: r.get(1)?,
+                cpu_ms: r.get(2)?,
+            })
+        });
+        Ok(peak.optional()?)
+    }
+
+    /// The samples since `since`, averaged over each `step` seconds: the number
+    /// of the step, then as recorded. On a connection of its own, as a week of
+    /// them takes longer to read than the scheduler should wait.
+    pub fn samples(path: &Path, since: u64, step: u64) -> Result<Vec<(u64, Sample)>> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let mut stmt = conn.prepare(
+            "WITH step AS (SELECT (at - ?1) / ?2 AS b, count(DISTINCT at) AS c FROM sample \
+               WHERE at >= ?1 GROUP BY 1) \
+             SELECT b, kind, name, uid, what, sum(n) / c FROM sample \
+             JOIN step ON b = (at - ?1) / ?2 WHERE at >= ?1 GROUP BY 1, 2, 3, 4, 5",
+        )?;
+        let rows = stmt.query_map([since, step], |r| {
+            let sample = (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?);
+            Ok((r.get(0)?, sample))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn runs(&self, since: u64) -> Result<Vec<RunRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT job.uid, run.started, ifnull(run.started + run.secs, run.ended), \
@@ -776,6 +874,7 @@ fn check(path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;",
     )?;
+    conn.execute_batch(ADDED)?;
     Ok(conn)
 }
 
@@ -1066,6 +1165,45 @@ mod tests {
         assert!(s.job(id).unwrap().unwrap().cancelled);
         assert!(s.transition(id, &to(State::Queued, 24)).is_err());
         assert!(s.transition(999, &to(State::Running, 1)).is_err());
+    }
+
+    #[test]
+    fn samples_are_averaged_by_step_and_forgotten_after_a_week() {
+        let (dir, mut s) = fresh();
+        let path = dir.path().join("vramd.db");
+        let row = |name: &str, n| ("job".into(), name.into(), 7, "ram".into(), n);
+        // Two jobs of one name are one program; "b" was not there at 160.
+        s.sample(100, &[row("a", 10), row("a", 20), row("b", 8)])
+            .unwrap();
+        s.sample(160, &[row("a", 50)]).unwrap();
+        s.sample(220, &[row("a", 1)]).unwrap();
+        let read = |since| Store::samples(&path, since, 120).unwrap();
+        let all = [(0, row("a", 40)), (0, row("b", 4)), (1, row("a", 1))];
+        assert_eq!(read(100), all);
+        s.sample(101 + SAMPLES_S, &[]).unwrap();
+        assert_eq!(read(0).len(), 1);
+    }
+
+    #[test]
+    fn a_peak_only_grows_and_goes_with_its_job() {
+        let (dir, mut s) = fresh();
+        let id = s.insert(&new_job("a")).unwrap()[0];
+        let peak = |vram_mib, ram_mib, cpu_ms| Peak {
+            vram_mib,
+            ram_mib,
+            cpu_ms,
+        };
+        assert_eq!(s.peak(id).unwrap(), None);
+        s.set_peaks(&[(id, peak(5, 9, 1)), (99, peak(1, 1, 1))].into())
+            .unwrap();
+        s.set_peaks(&[(id, peak(7, 2, 3))].into()).unwrap();
+        assert_eq!(s.peak(id).unwrap(), Some(peak(7, 9, 3)));
+        assert_eq!(s.peak(99).unwrap(), None);
+        s.transition(id, &to(State::Running, 20)).unwrap();
+        s.transition(id, &to(State::Done, 30)).unwrap();
+        let old = s.expired(31).unwrap();
+        s.prune(&old, dir.path()).unwrap();
+        assert_eq!(s.peak(id).unwrap(), None);
     }
 
     #[test]

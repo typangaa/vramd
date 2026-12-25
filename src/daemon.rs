@@ -4,6 +4,7 @@
 mod access;
 mod jobs;
 mod limits;
+pub mod meter;
 mod reconcile;
 mod reload;
 mod servers;
@@ -97,6 +98,7 @@ struct Inner {
     drained: BTreeSet<String>,
     /// Per uid: submits still allowed, and as of when.
     buckets: BTreeMap<u32, (f64, Instant)>,
+    meter: meter::Meter,
 }
 
 /// What `Config::parse` cannot know: the mode and the groups of this machine.
@@ -288,6 +290,7 @@ impl Daemon {
             refused: BTreeSet::new(),
             drained,
             buckets: BTreeMap::new(),
+            meter: Default::default(),
         };
         inner.sync();
         Ok(Arc::new(Self {
@@ -446,6 +449,8 @@ impl Daemon {
                 && !self.alive(j, usage.as_ref().ok())
         });
         let rebooting = ending && self.runner.shutting_down().await;
+        let due = self.lock().meter.due();
+        let procs = due.then(probe::processes);
 
         let mut inner = self.lock();
         // A failure costs only what depends on it: ending jobs, killing and
@@ -503,6 +508,7 @@ impl Daemon {
                 job.rec.estimated_start = None;
             }
         }
+        self.measure(&mut inner, &usage, procs);
         if self.system && !degraded {
             self.sweep(&mut inner, &usage);
         }
