@@ -1,16 +1,40 @@
-// In-memory mock of docs/web-api.md for `npm run dev`. Never part of the build.
+// In-memory mock of site/src/content/docs/web-api.md for `npm run dev` and `vite preview`. Never part of the build.
 // Login codes: "admin" (admin user) and "alice" (non-admin); anything else is rejected.
-// Test hook: GET /api/_mock?error=text sets status.error, /api/_mock?revoke drops all sessions.
+// Test hook: GET /api/_mock accepts reset, error, revoke, fail, no_gpus, no_services, no_jobs, no_usage,
+// unknown_vram, whole_card, long_log (1 | 200k | utf8 | 0), extra_queued, extra_running.
 
 const now = () => Math.floor(Date.now() / 1000)
 const USERS = { admin: { user: 'root', uid: 0, admin: true }, alice: { user: 'alice', uid: 1000, admin: false } }
 const ENDED = ['done', 'failed', 'cancelled', 'timeout']
+const CHUNK_200K = 61440
+
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+}
+
+function initialState() {
+  return {
+    sessions: new Map(),
+    drained: [null, { reason: 'fan', by: 'root', at: now() - 3600 }],
+    jobs: makeJobs(),
+    services: makeServices(),
+    statusError: null,
+    failMode: false,
+    noGpus: false,
+    noServices: false,
+    noJobs: false,
+    noUsage: false,
+    unknownVram: 320,
+    wholeCard: false,
+    longLog: null,
+  }
+}
 
 export function createMock() {
-  const sessions = new Map()
-  const drained = [null, { reason: 'fan', by: 'root', at: now() - 3600 }]
-  let statusError = null
-  const jobs = makeJobs()
+  let st = initialState()
 
   return async function handle(req, res, next) {
     const url = new URL(req.url, 'http://mock')
@@ -30,70 +54,167 @@ export function createMock() {
     }
 
     if (path[0] === '_mock') {
-      if (url.searchParams.has('error')) statusError = url.searchParams.get('error') || null
-      if (url.searchParams.has('revoke')) sessions.clear()
+      const sp = url.searchParams
+      if (sp.get('reset') === '1') {
+        st = initialState()
+        return send(200, {})
+      }
+      if (sp.has('error')) st.statusError = sp.get('error') || null
+      if (sp.has('revoke')) st.sessions.clear()
+      if (sp.has('fail')) st.failMode = sp.get('fail') === '1'
+      if (sp.has('no_gpus')) st.noGpus = sp.get('no_gpus') === '1'
+      if (sp.has('no_services')) st.noServices = sp.get('no_services') === '1'
+      if (sp.has('no_jobs')) st.noJobs = sp.get('no_jobs') === '1'
+      if (sp.has('no_usage')) st.noUsage = sp.get('no_usage') === '1'
+      if (sp.has('unknown_vram')) st.unknownVram = Math.max(0, Number(sp.get('unknown_vram')) || 0)
+      if (sp.has('whole_card')) {
+        st.wholeCard = sp.get('whole_card') === '1'
+        const target = st.jobs.find((j) => j.id === '135')
+        if (target) target.vram_mib = st.wholeCard ? 0 : 18432
+      }
+      if (sp.has('long_log')) {
+        const val = sp.get('long_log')
+        st.longLog = val === '0' || val === '' ? null : val
+      }
+      if (sp.has('extra_queued')) {
+        const n = Math.max(0, Number(sp.get('extra_queued')) || 0)
+        const t = now()
+        const extra = []
+        for (let i = n; i >= 1; i--) {
+          const id = String(200 + i)
+          extra.push({
+            id, user: 'alice', name: `queued-${id}`, kind: 'submit', class: 'batch', state: 'queued',
+            gpus: [], vram_mib: 4096, ram_mib: 8192, cpus: 2, detail: 'waiting for GPU memory',
+            submitted_at: t - 300 + i, started_at: null, ended_at: null, time_limit_s: 3600,
+            estimated_start_at: null, array_id: null, preemptible: false,
+            cmd: ['python', 'train.py'], cwd: '/home/alice/project',
+          })
+        }
+        st.jobs = [...extra, ...st.jobs.filter((j) => Number(j.id) <= 200 || Number(j.id) > 500)]
+      }
+      if (sp.has('extra_running')) {
+        const n = Math.max(0, Number(sp.get('extra_running')) || 0)
+        const t = now()
+        const extra = []
+        for (let i = n; i >= 1; i--) {
+          const id = String(500 + i)
+          extra.push({
+            id, user: 'alice', name: `running-${id}`, kind: 'submit', class: 'batch', state: 'running',
+            gpus: [], vram_mib: 0, ram_mib: 1024, cpus: 1, detail: '',
+            submitted_at: t - 600 + i, started_at: t - 300 + i, ended_at: null, time_limit_s: 3600,
+            estimated_start_at: null, array_id: null, preemptible: false,
+            cmd: ['python', 'run.py'], cwd: '/home/alice/project',
+          })
+        }
+        st.jobs = [...extra, ...st.jobs.filter((j) => Number(j.id) <= 500)]
+      }
       return send(200, {})
     }
+
+    if (st.failMode) return fail(503, 'Service temporarily unavailable.')
+
     const token = (req.headers.authorization || '').replace(/^Bearer /, '')
     if (path[0] === 'session' && req.method === 'POST') {
       const who = Object.hasOwn(USERS, body.code) && USERS[body.code]
       if (!who) return fail(401, 'login code is invalid or expired')
       const t = crypto.randomUUID()
       const session = { ...who, expires_at: now() + 12 * 3600 }
-      sessions.set(t, session)
+      st.sessions.set(t, session)
       return send(200, { token: t, ...session })
     }
-    const me = sessions.get(token)
+    const me = st.sessions.get(token)
     if (!me) return fail(401, 'not logged in')
     const mine = (j) => me.admin || j.user === me.user
 
     if (path[0] === 'session') {
-      if (req.method === 'DELETE') { sessions.delete(token); return send(200, {}) }
+      if (req.method === 'DELETE') { st.sessions.delete(token); return send(200, {}) }
       return send(200, me)
     }
-    if (path[0] === 'status') return send(200, status(me, jobs, drained, statusError))
-    if (path[0] === 'usage') return send(200, usage(me, Number(url.searchParams.get('days')) || 30))
+    if (path[0] === 'status') return send(200, buildStatus(me, st))
+    if (path[0] === 'usage') return send(200, buildUsage(me, Number(url.searchParams.get('days')) || 30, st.noUsage))
 
     if (path[0] === 'gpus' && req.method === 'POST') {
       if (!me.admin) return fail(403, 'admin only')
       const i = Number(path[1])
-      if (!(i in drained)) return fail(404, 'no such GPU')
+      if (st.noGpus || !(i in st.drained)) return fail(404, 'no such GPU')
       if (path[2] === 'resume') {
-        if (!drained[i]) return fail(409, `GPU ${i} is not drained`)
-        drained[i] = null
+        if (!st.drained[i]) return fail(409, `GPU ${i} is not drained`)
+        st.drained[i] = null
         return send(200, {})
       }
-      if (!body.reason?.trim()) return fail(400, 'reason is required')
-      drained[i] = { reason: body.reason.trim(), by: me.user, at: now() }
-      return send(200, {})
+      if (path[2] === 'drain') {
+        const trimmed = (body.reason || '').trim()
+        if (!trimmed && !st.drained[i]) return fail(400, 'reason is required')
+        const reason = trimmed || st.drained[i].reason
+        st.drained[i] = { reason, by: me.user, at: now() }
+        if (body.preempt === true) {
+          for (const svc of st.services) {
+            if (svc.state !== 'stopped' && svc.gpus.includes(i)) {
+              svc.state = 'stopped'
+              svc.current_mib = 0
+              svc.in_flight = 0
+              svc.waiting = 0
+              svc.detail = 'stopped by drain'
+            }
+          }
+          const left = []
+          for (const j of st.jobs) {
+            if (!['running', 'stopping'].includes(j.state) || !j.gpus.includes(i)) continue
+            if (j.preemptible) {
+              Object.assign(j, { state: 'queued', gpus: [], started_at: null, ended_at: null, detail: 'requeued by drain' })
+            } else {
+              left.push({ id: j.id, user: j.user, name: j.name })
+            }
+          }
+          return send(200, { left })
+        }
+        return send(200, {})
+      }
+      return fail(404, 'not found')
     }
 
     if (path[0] === 'jobs' && !path[1]) {
+      if (st.noJobs) return send(200, { jobs: [], next_before: null })
       const state = url.searchParams.get('state')
       const before = url.searchParams.get('before')
-      const limit = Math.min(Number(url.searchParams.get('limit')) || 50, 500)
-      let list = jobs.filter(mine)
-      if (before) list = list.slice(list.findIndex((j) => j.id === before) + 1)
+      const limit = Math.min(Number(url.searchParams.get('limit')) || 50, 200)
+      let list = st.jobs.filter(mine)
+      if (before) {
+        const idx = list.findIndex((j) => j.id === before)
+        list = idx >= 0 ? list.slice(idx + 1) : []
+      }
       if (state) list = list.filter((j) => j.state === state)
       const page = list.slice(0, limit)
       return send(200, { jobs: page.map(brief), next_before: list.length > limit ? page.at(-1).id : null })
     }
     if (path[0] === 'jobs') {
-      const job = jobs.find((j) => j.id === path[1])
+      const job = st.noJobs ? null : st.jobs.find((j) => j.id === path[1])
       if (!job || !mine(job)) return fail(404, 'no such job')
       if (path[2] === 'cancel') {
         if (ENDED.includes(job.state)) return fail(409, `job ${job.id} has already ended`)
-        const array = url.searchParams.get('array') === 'true' && job.array_id
-        for (const j of array ? jobs.filter((t) => t.array_id === array && !ENDED.includes(t.state)) : [job]) {
+        const wantArray = url.searchParams.get('array') === 'true'
+        if (wantArray && !job.array_id) return fail(400, `job ${job.id} is not part of an array`)
+        const targets = wantArray
+          ? st.jobs.filter((t) => t.array_id === job.array_id && !ENDED.includes(t.state))
+          : [job]
+        for (const j of targets) {
           Object.assign(j, { state: 'cancelled', ended_at: now(), detail: `cancelled by ${me.user}` })
         }
         return send(200, {})
       }
-      if (path[2] === 'log') return send(200, log(job, url.searchParams.get('offset')))
-      return send(200, job)
+      if (path[2] === 'log') {
+        if (job.kind !== 'submit') return fail(400, 'only submitted jobs have logs')
+        return send(200, buildLog(job, url.searchParams.get('offset'), st.longLog))
+      }
+      return send(200, fullJob(job))
     }
     fail(404, 'not found')
   }
+}
+
+function setSecurityHeaders(req, res, next) {
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v)
+  next()
 }
 
 export function mockPlugin() {
@@ -106,10 +227,28 @@ export function mockPlugin() {
         console.log(`\n  mock login (admin):     ${base}#code=admin\n  mock login (non-admin): ${base}#code=alice\n`)
       }, 100))
     },
+    configurePreviewServer(server) {
+      server.middlewares.use(setSecurityHeaders)
+      server.middlewares.use(createMock())
+    },
   }
 }
 
-const brief = ({ cmd, cwd, ...job }) => job
+const brief = ({ cmd, cwd, preemptible, ...job }) => job
+const fullJob = ({ preemptible, ...job }) => job
+
+function makeServices() {
+  const service = (name, state, gpuList, vram_mib, port, extra) => ({
+    name, state, gpus: gpuList, vram_mib, current_mib: state === 'stopped' ? 0 : vram_mib, in_flight: 0, waiting: 0, listen: `127.0.0.1:${port}`, detail: '', ...extra,
+  })
+  return [
+    service('llm', 'running', [1], 20480, 8090, { current_mib: 7168, in_flight: 1, waiting: 2 }),
+    service('embed', 'starting', [1], 2048, 8091),
+    service('rerank', 'draining', [0], 4096, 8092, { detail: 'evicting for job 140' }),
+    service('vision', 'stopping', [0], 6144, 8093),
+    service('tts', 'stopped', [], 3072, 8094, { detail: 'idle timeout' }),
+  ]
+}
 
 function makeJobs() {
   const t = now()
@@ -117,7 +256,7 @@ function makeJobs() {
     id: String(id), user: ['alice', 'bob', 'carol'][Number.parseInt(id) % 3], name: `train-${id}`,
     kind: 'submit', class: 'batch', state: 'done', gpus: [0], vram_mib: 8192, ram_mib: 16384, cpus: 4,
     detail: 'exit 0', submitted_at: t - 7200, started_at: t - 7100, ended_at: t - 3600,
-    time_limit_s: 14400, estimated_start_at: null,
+    time_limit_s: 14400, estimated_start_at: null, array_id: null, preemptible: false,
     cmd: ['python', 'train.py', '--config', 'configs/base.yaml'], cwd: '/home/alice/project', ...extra,
   })
   const queued = (detail, extra) => ({
@@ -126,7 +265,7 @@ function makeJobs() {
   const running = { state: 'running', detail: '', ended_at: null, started_at: t - 900 }
   const list = [
     job(142, { user: 'alice', name: 'sweep-lr', array_id: '141', ...queued('waiting for GPU memory') }),
-    job(141, { user: 'alice', name: 'sweep-lr', array_id: '141', ...running, gpus: [0], vram_mib: 2048 }),
+    job(141, { user: 'alice', name: 'sweep-lr', array_id: '141', preemptible: true, ...running, gpus: [0], vram_mib: 2048 }),
     job(140, { user: 'alice', name: '<img src=x onerror=alert(1)><b>bold</b>', ...queued('waiting for GPU memory', { estimated_start_at: t + 1800 }) }),
     job(139, { user: 'bob', ...queued('quota: max_gpus') }),
     job(138, { user: 'alice', name: 'eval-after-train', ...queued('dependency', { time_limit_s: null }) }),
@@ -141,45 +280,44 @@ function makeJobs() {
     const bad = id % 11 === 0
     list.push(job(id, {
       state: bad ? 'failed' : 'done', detail: bad ? 'exit 1' : 'exit 0',
+      vram_mib: id === 129 ? 0 : 8192,
+      name: id === 129 ? 'whole-card-bench' : `train-${id}`,
       submitted_at: t - (140 - id) * 1800, started_at: t - (140 - id) * 1800 + 30, ended_at: t - (140 - id) * 1800 + 1200,
     }))
   }
   return list
 }
 
-function status(me, jobs, drained, error) {
-  const gpus = [24084, 24067].map((total_mib, index) => {
-    const allocations = jobs
+function buildStatus(me, st) {
+  const activeServices = st.noServices ? [] : st.services
+  const gpus = st.noGpus ? [] : [24084, 24067].map((total_mib, index) => {
+    const allocations = st.noJobs ? [] : st.jobs
       .filter((j) => ['running', 'stopping'].includes(j.state) && j.gpus.includes(index))
       .map((j) => {
         const own = me.admin || j.user === me.user
         return { job_id: own ? j.id : null, user: own ? j.user : null, label: own ? j.name : null, vram_mib: j.vram_mib }
       })
-    const service = index === 0 ? 0 : 7168
-    const used = 320 + service + allocations.reduce((n, a) => n + a.vram_mib, 0)
+    const svcUsed = activeServices
+      .filter((s) => s.state !== 'stopped' && s.gpus.includes(index))
+      .reduce((n, s) => n + (s.current_mib || s.vram_mib), 0)
+    const allocUsed = allocations.reduce((n, a) => n + (a.vram_mib || (st.wholeCard ? 12000 : 0)), 0)
+    const unknown = index === 0 ? st.unknownVram : 320
+    const used = unknown + svcUsed + allocUsed
     return {
       index, name: 'NVIDIA GeForce RTX 4090', total_mib, free_mib: Math.max(total_mib - used, 0),
       util_pct: allocations.length ? 60 + (now() % 35) : 0,
       temp_c: allocations.length ? 68 : 34, power_w: allocations.length ? 320 : 22,
-      drained: drained[index], allocations,
+      drained: st.drained[index], allocations,
     }
   })
-  const service = (name, state, gpuList, vram_mib, port, extra) => ({
-    name, state, gpus: gpuList, vram_mib, current_mib: state === 'stopped' ? 0 : vram_mib, in_flight: 0, waiting: 0, listen: `127.0.0.1:${port}`, detail: '', ...extra,
-  })
   return {
-    version: '2.0.0', error, cpus: 48, cpus_reserved: 6, ram_total_mib: 257559, ram_available_mib: 187520, gpus,
-    services: [
-      service('llm', 'running', [1], 20480, 8090, { current_mib: 7168, in_flight: 1, waiting: 2 }),
-      service('embed', 'starting', [1], 2048, 8091),
-      service('rerank', 'draining', [0], 4096, 8092, { detail: 'evicting for job 140' }),
-      service('vision', 'stopping', [0], 6144, 8093),
-      service('tts', 'stopped', [], 3072, 8094, { detail: 'idle timeout' }),
-    ],
+    version: '2.0.0', error: st.statusError, cpus: 48, cpus_reserved: 6,
+    ram_total_mib: 257559, ram_available_mib: 187520, gpus, services: activeServices,
   }
 }
 
-function usage(me, days) {
+function buildUsage(me, days, noUsage) {
+  if (noUsage) return { days: [], users: [] }
   return {
     days: Array.from({ length: days }, (_, i) => ({
       date: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10),
@@ -193,9 +331,52 @@ function usage(me, days) {
   }
 }
 
-// Running jobs print one line every second since they started. Logs are ASCII, so chars equal bytes.
-function log(job, offset) {
+let cached100k = null
+function log100k() {
+  if (cached100k) return cached100k
+  const lines = ['step 0 init CHECKPOINT_ALPHA starting run\n']
+  for (let i = 1; lines.join('').length < 102000; i++) {
+    const marker = i === 1200 ? ' CHECKPOINT_ALPHA' : i === 2200 ? ' CHECKPOINT_OMEGA' : ''
+    lines.push(`step ${String(i).padStart(4, '0')} loss ${(2 / Math.sqrt(i)).toFixed(4)} grad 0.1234${marker} ok\n`)
+  }
+  lines.push('step final CHECKPOINT_OMEGA complete\n')
+  cached100k = lines.join('')
+  return cached100k
+}
+
+let cached220k = null
+function log220k() {
+  if (cached220k) return cached220k
+  const lines = []
+  let len = 0
+  for (let i = 1; len < 225000; i++) {
+    const marker = i % 900 === 0 ? ' CHECKPOINT_ALPHA' : i % 1500 === 0 ? ' CHECKPOINT_OMEGA' : ''
+    const line = `step ${String(i).padStart(5, '0')} loss ${(2 / Math.sqrt(i)).toFixed(4)} lr 0.0003${marker} ok\n`
+    lines.push(line)
+    len += line.length
+  }
+  cached220k = lines.join('')
+  return cached220k
+}
+
+// Running jobs print one line every second since they started.
+function buildLog(job, offset, longLog) {
   const ended = ENDED.includes(job.state)
+  if (longLog === 'utf8' && job.id === '135') {
+    const text = 'epoch 1 ██████████ 100% — done ✓\n'
+    return { data: text, next_offset: Buffer.byteLength(text, 'utf8'), eof: false }
+  }
+  if (longLog === '1' && job.id === '135') {
+    const text = log100k()
+    const from = offset === null ? Math.max(text.length - 65536, 0) : Number(offset)
+    return { data: text.slice(from), next_offset: text.length, eof: ended }
+  }
+  if (longLog === '200k' && job.id === '141') {
+    const text = log220k()
+    const from = offset === null ? 0 : Number(offset)
+    const end = Math.min(from + CHUNK_200K, text.length)
+    return { data: text.slice(from, end), next_offset: end, eof: end >= text.length }
+  }
   let text = ''
   if (job.started_at) {
     const lines = Math.min((job.ended_at ?? now()) - job.started_at, 5000)

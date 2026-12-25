@@ -3,6 +3,8 @@
 *.orig
 
 /web/node_modules
+/web/test-results
+/web/playwright-report
 /site/node_modules
 /site/dist
 /site/.astro
