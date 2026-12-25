@@ -79,3 +79,16 @@ eq "while the daemon is away" "$(probe alice)" "$card_a"
 systemctl start vramd
 wait_for "daemon" sys alice status
 now "after the daemon is back" alice "$closed"
+
+# A server of alice's would find its card closed, and doctor says so.
+sys_config <<'TOML'
+[[service]]
+name = "mine"
+gpus = [1]
+vram = "20000M"
+listen = "127.0.0.1:8810"
+backend = "127.0.0.1:8811"
+control = { systemd = "alice-llm.service", user = "alice" }
+TOML
+said=$(sys root doctor || true)
+grep -q 'warn .*"mine" runs as alice.*--always alice' <<<"$said" || fail "doctor: $said"

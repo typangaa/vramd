@@ -23,6 +23,8 @@ pub(super) struct Server {
     /// We stopped it. A health check that still answers (a slow shutdown) is
     /// then no reason to think it is back.
     pub stopped_by_us: bool,
+    /// Its unit was seen to be down since we last had reason to doubt it.
+    pub known: bool,
     /// The size it was last told to have; also on disk.
     pub shrunk: Option<u64>,
     /// The size a resize under way is heading for; `vram` restores.
@@ -130,7 +132,7 @@ impl Daemon {
             error = format!("stop failed (try {attempt}/{STOP_TRIES}): {e:#}");
             eprintln!("vramd: {}: {error}", cfg.name);
             self.lock().servers[index].detail = error.clone();
-            if healthy(&cfg.backend, &cfg.health_path).await {
+            if healthy(cfg).await {
                 return (true, Some(error));
             }
             tokio::time::sleep(TICK).await;
@@ -176,6 +178,7 @@ impl Daemon {
         let s = &mut inner.servers[index];
         s.busy = false;
         s.drain_since = None;
+        s.known = error.is_none();
         if let Some(e) = error {
             s.detail = e;
         }
@@ -251,7 +254,8 @@ impl Daemon {
             Some(hook) => {
                 let target = (!full).then_some(target);
                 let timeout = RESIZE_TIMEOUT;
-                elastic::resize(&cfg.backend, hook, target, limit, timeout, measure).await
+                let backend = (&*cfg.backend, cfg.backend_key.as_ref());
+                elastic::resize(backend, hook, target, limit, timeout, measure).await
             }
             None => Err(anyhow::anyhow!("not elastic")),
         };
@@ -325,39 +329,47 @@ impl Daemon {
 
     /// `feed` is for the main loop, which alone feeds the watchdog.
     pub(super) async fn check_servers(self: &Arc<Self>, feed: bool) {
-        let seen: Vec<(usize, Service, Option<String>)> = {
+        let seen: Vec<(usize, Service, Svc)> = {
             let inner = self.lock();
             let quiet = inner.servers.iter().enumerate().filter(|(_, s)| !s.busy);
             quiet
-                .map(|(i, s)| (i, s.cfg.clone(), s.unit().map(str::to_string)))
+                .map(|(i, s)| (i, s.cfg.clone(), s.handle.state()))
                 .collect()
         };
-        for (i, cfg, unit) in seen {
+        let mut units = None;
+        for (i, cfg, was) in seen {
             if feed {
                 notify("WATCHDOG=1");
             }
-            let ok = healthy(&cfg.backend, &cfg.health_path).await;
-            let alive = match &unit {
-                Some(u) => {
-                    let usage = self.runner.usage(std::slice::from_ref(u)).await;
-                    usage.ok().and_then(|m| m.get(u).map(|u| u.alive))
-                }
-                None => None,
+            let ok = healthy(&cfg).await;
+            // Through the helper this opens a login session for a user's unit:
+            // only when the answer matters.
+            let doubt = !self.system || {
+                let s = &self.lock().servers[i];
+                ok != s.active || !(s.active || s.known)
             };
+            if doubt && units.is_none() {
+                units = Some(self.runner.services(&self.config.services).await);
+            }
+            let known = units.as_ref().filter(|_| doubt);
+            let alive = known.and_then(|u| u.get(&cfg.name).copied());
             let mut inner = self.lock();
             let s = &mut inner.servers[i];
-            if s.busy {
+            if s.busy || s.handle.state() != was {
                 continue;
             }
             if !s.active {
                 // Down after our stop: whatever answers from now on was started anew.
                 s.stopped_by_us &= ok;
+                s.known |= alive == Some(false);
+                // Not told at startup: it may be loading, so it keeps its cards.
+                let up = alive.unwrap_or(feed && self.system);
                 // Up at startup, or its unit was started by someone else.
                 if ok && (alive == Some(true) || !s.stopped_by_us) {
                     s.active = true;
                     s.handle.set_state(Svc::Running);
-                } else if alive == Some(true) && s.retry_at.is_none_or(|t| t <= Instant::now()) {
-                    // Already up: nothing to launch, and it may still be shrunk.
+                } else if up && s.retry_at.is_none_or(|t| t <= Instant::now()) {
+                    // Nothing to launch, and it may still be shrunk.
                     self.spawn_start(i, s, false);
                 }
                 continue;
@@ -374,7 +386,8 @@ impl Daemon {
         }
     }
 
-    /// `launch` is false for a server that was started already: only wait.
+    /// `launch` is false for a server that was, or may have been, started
+    /// already: only wait, for as long as its unit is not known to be down.
     pub(super) async fn start_server(self: Arc<Self>, index: usize, launch: bool) {
         let cfg = self.lock().servers[index].cfg.clone();
         // A systemd unit can be asked after a restart; commands cannot.
@@ -391,17 +404,24 @@ impl Daemon {
                     .await
                     .context("start command timed out")??;
             }
-            while !healthy(&cfg.backend, &cfg.health_path).await {
+            while !healthy(&cfg).await {
                 if Instant::now() > deadline {
                     bail!("not healthy after {}s", cfg.start_timeout_s);
                 }
-                tokio::time::sleep(TICK).await;
+                if !launch {
+                    let units = self.runner.services(std::slice::from_ref(&cfg)).await;
+                    if units.get(&cfg.name) == Some(&false) {
+                        return Ok(false);
+                    }
+                }
+                tokio::time::sleep(if launch { TICK } else { WATCH }).await;
             }
-            Ok(())
+            Ok(true)
         }
         .await;
+        let up = !matches!(started, Ok(false));
         let failed = match started {
-            Ok(()) => None,
+            Ok(_) => None,
             Err(e) => {
                 let why = format!("start failed: {e:#}");
                 {
@@ -418,6 +438,10 @@ impl Daemon {
         let s = &mut inner.servers[index];
         s.busy = false;
         match failed {
+            None if !up => {
+                self.server_stopped(s);
+                s.known = true;
+            }
             None => {
                 s.detail.clear();
                 s.handle.set_state(Svc::Running);
@@ -425,6 +449,7 @@ impl Daemon {
             Some(why) => {
                 s.detail = why;
                 s.retry_at = Some(Instant::now() + BACKOFF);
+                s.known = false;
                 self.server_stopped(s);
             }
         }
@@ -443,20 +468,184 @@ pub(super) fn marker(service: &str) -> String {
     format!("server-{service}.up")
 }
 
-async fn healthy(backend: &str, path: &str) -> bool {
+async fn healthy(cfg: &Service) -> bool {
     let check = async {
-        let stream = tokio::net::TcpStream::connect(backend).await.ok()?;
-        let io = hyper_util::rt::TokioIo::new(stream);
-        let (mut send, conn) = hyper::client::conn::http1::handshake(io).await.ok()?;
-        tokio::spawn(conn);
-        let req = hyper::Request::get(path)
-            .header("host", backend)
-            .body(http_body_util::Empty::<hyper::body::Bytes>::new())
-            .ok()?;
-        Some(send.send_request(req).await.ok()?.status().is_success())
+        let stream = tokio::net::TcpStream::connect(&cfg.backend).await?;
+        let route = ("GET", &*cfg.backend, &*cfg.health_path);
+        let sent = crate::client::send(stream, route, cfg.backend_key.as_ref(), Vec::new());
+        anyhow::Ok(sent.await?.status().is_success())
     };
     matches!(
         tokio::time::timeout(Duration::from_secs(2), check).await,
-        Ok(Some(true))
+        Ok(Ok(true))
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    use super::*;
+
+    /// A daemon in system mode with one service, on a machine of its own.
+    struct Machine {
+        _dir: tempfile::TempDir,
+        daemon: Arc<Daemon>,
+        /// What the helper says of the unit; empty when it cannot tell.
+        unit: Arc<Mutex<&'static str>>,
+        /// Whether the server answers its health check, to those with the key.
+        healthy: Arc<AtomicBool>,
+        /// Times the helper was asked for states, and to start or stop.
+        asked: Arc<AtomicUsize>,
+        controlled: Arc<AtomicUsize>,
+    }
+
+    async fn machine(state: &'static str) -> Machine {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let key = dir.path().join("key");
+        std::fs::write(&key, "llm-key\n").unwrap();
+        let config = format!(
+            "[daemon]\ndashboard = ''\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '20000M'\n\
+             listen = '127.0.0.1:1'\nbackend = '{}'\nbackend_key_file = '{}'\n\
+             control = {{ systemd = 'unit.service', user = 'alice' }}\n",
+            backend.local_addr().unwrap(),
+            key.display()
+        );
+        let sock = dir.path().join("helper");
+        let helper = tokio::net::UnixListener::bind(&sock).unwrap();
+        let mut daemon =
+            Daemon::new(Config::parse(&config).unwrap(), dir.path().into(), true).unwrap();
+        Arc::get_mut(&mut daemon).unwrap().runner = Runner::Helper(sock);
+        let m = Machine {
+            _dir: dir,
+            daemon,
+            unit: Arc::new(Mutex::new(state)),
+            healthy: Arc::default(),
+            asked: Arc::default(),
+            controlled: Arc::default(),
+        };
+        let (unit, asked, controlled) = (m.unit.clone(), m.asked.clone(), m.controlled.clone());
+        tokio::spawn(async move {
+            loop {
+                let mut s = BufReader::new(helper.accept().await.unwrap().0);
+                let mut line = String::new();
+                s.read_line(&mut line).await.unwrap();
+                let state = *unit.lock().unwrap();
+                let reply = if !line.contains(r#""services""#) {
+                    controlled.fetch_add(1, Ordering::SeqCst);
+                    r#"{"ok":true}"#.into()
+                } else {
+                    asked.fetch_add(1, Ordering::SeqCst);
+                    match state {
+                        "" => r#"{"ok":true}"#.into(),
+                        _ => format!(r#"{{"ok":true,"services":{{"llm":"{state}"}}}}"#),
+                    }
+                };
+                s.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            }
+        });
+        let healthy = m.healthy.clone();
+        tokio::spawn(async move {
+            loop {
+                let mut s = backend.accept().await.unwrap().0;
+                let mut buf = [0; 4096];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let status = match request.contains("authorization: Bearer llm-key\r\n") {
+                    false => "401 Unauthorized",
+                    true if healthy.load(Ordering::SeqCst) => "200 OK",
+                    true => "503 Service Unavailable",
+                };
+                let reply = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                let _ = s.write_all(reply.as_bytes()).await;
+            }
+        });
+        m
+    }
+
+    impl Machine {
+        fn state(&self) -> (bool, Svc) {
+            let s = &self.daemon.lock().servers[0];
+            (s.active, s.handle.state())
+        }
+
+        fn set(&self, unit: &'static str) {
+            *self.unit.lock().unwrap() = unit;
+        }
+
+        async fn until(&self, state: (bool, Svc)) {
+            for _ in 0..100 {
+                if self.state() == state {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            panic!("still {:?}, not {state:?}", self.state());
+        }
+
+        fn count(&self, what: &AtomicUsize) -> usize {
+            what.load(Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unit_still_loading_at_startup_keeps_its_cards_and_is_not_started() {
+        // `` is a query that failed, which does not mean that it is down.
+        for state in ["activating", "active", "deactivating", ""] {
+            let m = machine(state).await;
+            m.daemon.check_servers(true).await;
+            assert_eq!(m.state(), (true, Svc::Starting), "{state:?}");
+            assert_eq!(m.daemon.holders(&m.daemon.lock(), &HashMap::new()).len(), 1);
+            m.healthy.store(true, Ordering::SeqCst);
+            m.until((true, Svc::Running)).await;
+            assert_eq!(m.count(&m.controlled), 0, "{state:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_unit_known_to_be_down_frees_its_cards() {
+        for state in ["inactive", "failed"] {
+            let m = machine(state).await;
+            m.daemon.check_servers(true).await;
+            assert_eq!(m.state(), (false, Svc::Stopped), "{state}");
+            // Nothing to learn from asking again.
+            m.daemon.check_servers(false).await;
+            assert_eq!(m.count(&m.asked), 1);
+            // One that ends while we wait for it does not hold them either.
+            let m = machine("").await;
+            m.daemon.check_servers(true).await;
+            m.set(state);
+            m.until((false, Svc::Stopped)).await;
+            assert_eq!(m.count(&m.controlled), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dead_unit_is_noticed_with_streams_open() {
+        let m = machine("active").await;
+        m.healthy.store(true, Ordering::SeqCst);
+        m.daemon.check_servers(true).await;
+        assert_eq!(m.state(), (true, Svc::Running));
+        let handle = m.daemon.lock().servers[0].handle.clone();
+        let _stream = handle.enter(Duration::from_secs(1)).await.unwrap();
+        // Healthy: not worth a question.
+        let before = m.count(&m.asked);
+        m.daemon.check_servers(false).await;
+        assert_eq!(m.count(&m.asked), before);
+        m.healthy.store(false, Ordering::SeqCst);
+        // Busy decoding, or not known: it stays.
+        for state in ["active", ""] {
+            m.set(state);
+            for _ in 0..=UNHEALTHY {
+                m.daemon.check_servers(false).await;
+            }
+            assert_eq!(m.state(), (true, Svc::Running), "{state:?}");
+        }
+        m.set("failed");
+        m.daemon.check_servers(false).await;
+        m.until((false, Svc::Stopped)).await;
+    }
 }

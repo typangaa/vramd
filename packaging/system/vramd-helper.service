@@ -19,6 +19,9 @@ ExecStart=/usr/bin/vramd helper
 # up vramd-modprobe.conf, then add to ExecStart, naming every user who must keep
 # access (desktop users, the login screen's gdm, nvidia-persistenced):
 # ExecStart=/usr/bin/vramd helper --enforce-devices --always gdm --always alice
+# An LLM server (a [[service]]) that does not run as root needs its user here too,
+# or it cannot open its cards. An --always user can open every card at any time,
+# without a lease: give such a server an account of its own (see SECURITY.md).
 # Turning it off again leaves the ACLs in place until a reboot.
 Restart=on-failure
 # It finishes the requests under way; do not end their systemd-run first.

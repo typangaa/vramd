@@ -1351,8 +1351,11 @@ impl Llm {
         std::fs::rename(dir.join("probe.new"), dir.join("probe.json")).unwrap();
     }
 
-    /// `/slow` answers after three seconds.
+    /// Answers nothing without its key; `/slow` after three seconds.
     fn serve(&self, mood: Mood, request: &str) -> &'static str {
+        if !request.contains("authorization: Bearer llm-key\r\n") {
+            return "401 Unauthorized";
+        }
         if request.starts_with("POST /v1/vram") {
             self.resizes.fetch_add(1, SeqCst);
             if self.refusing.load(SeqCst) > 0 {
@@ -1409,11 +1412,14 @@ fn elastic(mood: Mood) -> (Daemon, Llm, String) {
         "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = [0]\nvram = '{FULL}M'\nlisten = '{listen}'\n\
          backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
          control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
+         backend_key_file = 'llm.key'\n\
          resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
          restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n"
     );
     let tools = [("systemd-run", SYSTEMD_RUN), ("systemctl", SYSTEMCTL)];
-    let d = Daemon::start_with(&config, &tools);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("llm.key"), "llm-key\n").unwrap();
+    let d = Daemon::start_in(dir, &config, &tools);
     *llm.dir.lock().unwrap() = d.dir.path().to_path_buf();
     std::fs::write(d.path("up.json"), holding(FULL)).unwrap();
     std::fs::write(d.path("down.json"), probe([24000, 24000])).unwrap();
@@ -1477,6 +1483,8 @@ fn a_job_fits_by_shrinking_and_the_server_grows_back() {
         job(s, id)["state"] == "done" && size(s) == FULL
     });
     assert_eq!(control_log(&d), "");
+    let log = std::fs::read_to_string(d.path("daemon.log")).unwrap();
+    assert!(!log.contains("llm-key"), "{log}");
 }
 
 #[test]

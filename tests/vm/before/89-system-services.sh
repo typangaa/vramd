@@ -15,9 +15,10 @@ restore() {
 trap restore EXIT
 
 # A server: /health, its pid, and the two hooks of an elastic one. With a probe
-# file it says there how much of card 0 it uses.
+# file it says there how much of card 0 it uses. It loads for as long as the file
+# `slow` exists.
 cat >/usr/local/lib/fake-llm.py <<'PY'
-import json, os, signal, sys
+import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 port, probe = int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None
 def use(mib):
@@ -49,6 +50,8 @@ def stop(*_):
     use(0)
     os._exit(0)
 signal.signal(signal.SIGTERM, stop)
+while os.path.exists("/run/fake-llm/slow"):  # loading
+    time.sleep(0.2)
 server = ThreadingHTTPServer(("127.0.0.1", port), H)
 use(20000)
 server.serve_forever()
@@ -132,6 +135,46 @@ new=$(ask 8800) || fail "the system unit did not come back: $(sys carol status)"
 new=$(ask 8810) || fail "alice's unit did not come back: $(sys carol status)"
 [ "$new" != "$my_pid" ] || fail "it never stopped"
 
+# Still loading when the daemon restarts: both keep their cards, and are neither
+# started again nor taken for stopped.
+touch $dir/slow
+systemctl stop fake-llm
+alice_unit stop
+wait_for "sys seen to be down" is_service sys stopped
+wait_for "mine seen to be down" is_service mine stopped
+ask 8800 >/dev/null 2>&1 &
+ask 8810 >/dev/null 2>&1 &
+wait_for "sys to load" is_service sys starting
+wait_for "mine to load" is_service mine starting
+wait_for "the system unit" systemctl is-active fake-llm
+wait_for "alice's unit" alice_unit is-active
+sys_pid=$(systemctl show -p MainPID --value fake-llm)
+my_pid=$(alice_unit show -p MainPID --value)
+sys_restart
+a=$(ssubmit alice --gpu 0 -- true)
+b=$(ssubmit alice --gpu 1 -- true)
+sleep 4
+eq "sys still loading" "$(state sys)" starting
+eq "mine still loading" "$(state mine)" starting
+eq "job for card 0" "$(sjob "$a" state)" queued
+eq "job for card 1" "$(sjob "$b" state)" queued
+sys alice cancel "$a"
+sys alice cancel "$b"
+rm $dir/slow
+eq "same system server after loading" "$(ask 8800)" "$sys_pid"
+eq "same server of alice's after loading" "$(ask 8810)" "$my_pid"
+# Down at a restart: known, so the cards are free at once.
+alice_unit stop
+sys_restart
+wait_for "mine known to be down" is_service mine stopped
+ask 8810 >/dev/null || fail "alice's unit did not come back: $(sys carol status)"
+
+# The helper tells the state of the configured services and of nothing else.
+states=$(helper '{"verb":"services"}')
+[[ $states == *'"services":{"mine":"active","sys":"active"}'* ]] || fail "states: $states"
+refused '{"verb":"services","name":"ssh"}'
+refused '{"verb":"services","unit":"ssh.service"}'
+
 # The helper starts and stops only what root's file names, by the service name.
 ssh_state=$(systemctl is-active ssh)
 for name in ssh ssh.service fake-llm.service '../../etc' ''; do
@@ -142,6 +185,7 @@ eq "ssh untouched" "$(systemctl is-active ssh)" "$ssh_state"
 # Nor anything, if someone else could have written that file.
 chmod 664 /etc/vramd/config.toml
 refused '{"verb":"service","name":"sys","start":false}'
+refused '{"verb":"services"}'
 chmod 644 /etc/vramd/config.toml
 chown vramd /etc/vramd/config.toml
 refused '{"verb":"service","name":"sys","start":false}'

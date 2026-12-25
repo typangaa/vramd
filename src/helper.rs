@@ -36,7 +36,7 @@ use tokio::process::Command;
 use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 
-use crate::config::{Config, Control};
+use crate::config::{Config, Control, Service};
 use crate::job_exec::{Spec, MAX_SPEC};
 use crate::model::{Class, MAX_CARDS, MAX_CPUS, MAX_MIB};
 use crate::runner::{self, Limits};
@@ -135,6 +135,8 @@ pub enum Request {
     Service { name: String, start: bool },
     /// Every vramd unit systemd knows.
     Show {},
+    /// The state of the unit of every configured service. No name is taken.
+    Services {},
     /// Part of a job's log, from `offset`.
     Log {
         id: u64,
@@ -173,6 +175,10 @@ pub struct Reply {
     pub disk_full: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Unit>,
+    /// `services`: the `ActiveState` by service name, without those that
+    /// systemd did not tell.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub services: BTreeMap<String, String>,
     /// `log`: where the chunk starts and how long it is.
     #[serde(default)]
     pub offset: u64,
@@ -474,6 +480,18 @@ impl Helper {
                     }
                 }
             }
+            Request::Services {} => {
+                // All at once: a user's manager that hangs costs only that user.
+                let mut asked = tokio::task::JoinSet::new();
+                for s in self.services()? {
+                    asked.spawn(async move {
+                        let show = ["show", "-p", "ActiveState", "--value"];
+                        let state = control(&s.control, STATE_S, &show).await;
+                        Some((s.name, state.ok()?.trim().to_string()))
+                    });
+                }
+                reply.services = asked.join_all().await.into_iter().flatten().collect();
+            }
             Request::Log {
                 id,
                 uid,
@@ -489,30 +507,26 @@ impl Helper {
         Ok((reply, data))
     }
 
-    /// The unit and its user come from a file only root can write.
-    async fn service(&self, name: &str, start: bool) -> Result<()> {
+    /// Units and their users come from a file only root can write.
+    fn services(&self) -> Result<Vec<Service>> {
         let file = &self.set.config;
         let meta = std::fs::metadata(file)?;
         if meta.uid() != 0 || meta.mode() & 0o022 != 0 {
             bail!("{} must be writable by root alone", file.display());
         }
-        let mut services = Config::load(file)?.services.into_iter();
+        Ok(Config::load(file)?.services)
+    }
+
+    async fn service(&self, name: &str, start: bool) -> Result<()> {
+        let mut services = self.services()?.into_iter();
         let found = services.find(|s| s.name == name);
-        let found = found.map(|s| (s.control, s.start_timeout_s));
-        let Some((Control::Systemd { systemd, user }, start_timeout_s)) = found else {
-            bail!("no systemd service {name:?} in {}", file.display());
-        };
-        let machine = user.map(|u| format!("--machine={u}@.host"));
-        let mut args = vec![if start { "start" } else { "stop" }, "--", &systemd];
-        if let Some(machine) = &machine {
-            args.splice(0..0, ["--user", machine]);
-        }
+        let s = found.with_context(|| format!("no service {name:?} in the configuration"))?;
         // A start blocks, so that a failure says why, for as long as the config allows.
-        let limit = if start { start_timeout_s } else { EXEC_S };
-        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        exec_within(limit, "/usr/bin/systemctl", &args)
-            .await
-            .map(drop)
+        let (verb, limit) = match start {
+            true => ("start", s.start_timeout_s),
+            false => ("stop", EXEC_S),
+        };
+        control(&s.control, limit, &[verb]).await.map(drop)
     }
 
     /// The owner is in the name, so a reused id never shows another user's log.
@@ -1048,6 +1062,19 @@ fn parse_units(text: &str) -> Vec<Unit> {
         .collect()
 }
 
+/// `systemctl ARGS` on the unit of a configured service, as whoever runs it.
+async fn control(control: &Control, limit_s: u64, args: &[&str]) -> Result<String> {
+    let Control::Systemd { systemd, user } = control else {
+        bail!("not a systemd service");
+    };
+    let mut all = Vec::new();
+    if let Some(user) = user {
+        all.extend(["--user".into(), format!("--machine={user}@.host")]);
+    }
+    all.extend(args.iter().chain(&["--", systemd]).map(|a| a.to_string()));
+    exec_within(limit_s, "/usr/bin/systemctl", &all).await
+}
+
 async fn systemctl(args: &[&str]) -> Result<String> {
     let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     exec("/usr/bin/systemctl", &args).await
@@ -1055,6 +1082,8 @@ async fn systemctl(args: &[&str]) -> Result<String> {
 
 /// Longer than systemd's own start timeout; nothing but a server waits longer.
 const EXEC_S: u64 = 120;
+/// For the state of a service: less than the daemon waits for all of them.
+const STATE_S: u64 = 8;
 
 /// An absolute program, no inherited environment, no shell.
 async fn exec(program: &str, args: &[String]) -> Result<String> {
@@ -1095,9 +1124,12 @@ mod tests {
     fn requests_are_strict() {
         let parse = |s: &str| serde_json::from_str::<Request>(s);
         assert!(parse(r#"{"verb":"show"}"#).is_ok());
+        assert!(parse(r#"{"verb":"services"}"#).is_ok());
         assert!(parse(r#"{"verb":"log","id":1,"uid":1000,"max":10}"#).is_ok());
         for bad in [
             r#"{"verb":"show","extra":1}"#,
+            r#"{"verb":"services","name":"ssh"}"#,
+            r#"{"verb":"services","unit":"ssh.service"}"#,
             r#"{"verb":"exec","cmd":"id"}"#,
             r#"{"verb":"signal","id":"1;id","kind":"job","force":true}"#,
             r#"{"verb":"signal","id":-1,"kind":"job","force":true}"#,

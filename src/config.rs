@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
+use hyper::header::HeaderValue;
 use indexmap::IndexMap;
 use serde::Deserialize;
 
@@ -432,6 +433,9 @@ pub struct Service {
     pub restore: Option<Hook>,
     pub auth: Option<Auth>,
     pub backend_key_file: Option<std::path::PathBuf>,
+    /// The `Authorization` header made from that file, see [`Service::load_key`].
+    #[serde(skip)]
+    pub backend_key: Option<HeaderValue>,
 }
 
 fn d_health() -> String {
@@ -467,6 +471,20 @@ impl Service {
             }
             _ => bail!("min_vram, resize and restore go together"),
         }
+    }
+
+    /// For the daemon only: nothing else needs the key.
+    pub fn load_key(&mut self) -> Result<()> {
+        if let Some(file) = &self.backend_key_file {
+            let at = || format!("backend_key_file {}", file.display());
+            let key = std::fs::read_to_string(file).with_context(at)?;
+            let mut value: HeaderValue =
+                format!("Bearer {}", key.trim()).parse().with_context(at)?;
+            // Not shown by `Debug`.
+            value.set_sensitive(true);
+            self.backend_key = Some(value);
+        }
+        Ok(())
     }
 
     pub fn keyed(&self, system: bool) -> bool {

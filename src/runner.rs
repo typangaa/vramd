@@ -123,7 +123,7 @@ pub fn disk_full(e: &anyhow::Error) -> bool {
 async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
     // Longer than the helper gives systemd, except for what the main loop waits on.
     let limit = match request {
-        Request::Show {} | Request::Devices { .. } => 10,
+        Request::Show {} | Request::Services {} | Request::Devices { .. } => 10,
         // The caller bounds this one, by the service's own start timeout.
         Request::Service { start: true, .. } => config::MAX_SECS,
         _ => 150,
@@ -311,6 +311,25 @@ impl Runner {
         }
     }
 
+    /// Whether the unit of each service is up, by service name. One that is
+    /// missing here is unknown, not down.
+    pub async fn services(&self, all: &[Service]) -> HashMap<String, bool> {
+        if let Runner::Helper(socket) = self {
+            let states = ask(socket, &Request::Services {}).await;
+            let states = states.map(|r| r.0.services).unwrap_or_default();
+            return states.into_iter().map(|(n, s)| (n, up(&s))).collect();
+        }
+        let unit = |s: &Service| match &s.control {
+            Control::Systemd { systemd, .. } => Some((s.name.clone(), systemd.clone())),
+            Control::Command { .. } => None,
+        };
+        let units: Vec<(String, String)> = all.iter().filter_map(unit).collect();
+        let names: Vec<String> = units.iter().map(|u| u.1.clone()).collect();
+        let usage = self.usage(&names).await.unwrap_or_default();
+        let known = |(name, unit)| Some((name, usage.get(&unit)?.alive));
+        units.into_iter().filter_map(known).collect()
+    }
+
     /// SIGTERM, or SIGKILL when `force`.
     pub async fn stop(&self, unit: &str, force: bool) -> Result<()> {
         match self {
@@ -417,16 +436,19 @@ fn signal_group(pid: i32, signal: i32) -> bool {
     unsafe { libc::kill(-pid, signal) == 0 }
 }
 
+/// Whether a unit in this `ActiveState` may have processes: also one that is
+/// still starting or stopping, or waits to be restarted (`activating`).
+fn up(state: &str) -> bool {
+    !matches!(state, "inactive" | "failed")
+}
+
 fn parse_show(text: &str) -> HashMap<String, Usage> {
     text.split("\n\n")
         .filter_map(|block| {
             let get = |key: &str| block.lines().find_map(|l| l.strip_prefix(key));
             let state = get("ActiveState=")?;
             let usage = Usage {
-                alive: matches!(
-                    state,
-                    "active" | "activating" | "deactivating" | "reloading"
-                ),
+                alive: up(state),
                 ram_mib: get("ControlGroup=").map_or(0, cgroup_mib),
                 ..Usage::default()
             };

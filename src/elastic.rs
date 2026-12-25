@@ -9,13 +9,12 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
-use hyper::client::conn::http1::handshake;
-use hyper_util::rt::TokioIo;
+use http_body_util::{BodyExt, Limited};
+use hyper::header::HeaderValue;
 use tokio::net::TcpStream;
 use tokio::process::Command;
 
+use crate::client;
 use crate::config::{fill, Hook};
 use crate::probe::{GpuProcess, Snapshot};
 use crate::sched::RESIZE_MARGIN_MIB;
@@ -53,7 +52,7 @@ pub fn over(server_mib: u64, target_mib: u64) -> bool {
 /// its real size, which is an error if above `limit`: a server may say yes
 /// without getting there.
 pub async fn resize<F, Fut>(
-    backend: &str,
+    (backend, key): (&str, Option<&HeaderValue>),
     hook: &Hook,
     target: Option<u64>,
     limit: u64,
@@ -68,7 +67,7 @@ where
         let before = probe().await?;
         let asked = target.unwrap_or(0);
         let free = before.free_mib.saturating_add(before.server_mib);
-        call(backend, hook, asked, free.saturating_sub(asked)).await?;
+        call((backend, key), hook, asked, free.saturating_sub(asked)).await?;
         let mut size = probe().await?.server_mib;
         let Some(target) = target else {
             return Ok(size);
@@ -88,7 +87,12 @@ where
 }
 
 /// Run the hook. Dropping this kills a command and closes a connection.
-async fn call(backend: &str, hook: &Hook, target_mib: u64, free_mib: u64) -> Result<()> {
+async fn call(
+    (backend, key): (&str, Option<&HeaderValue>),
+    hook: &Hook,
+    target_mib: u64,
+    free_mib: u64,
+) -> Result<()> {
     let filled = |t: &String| fill(t, target_mib, free_mib);
     match hook {
         Hook::Command(argv) => {
@@ -105,16 +109,9 @@ async fn call(backend: &str, hook: &Hook, target_mib: u64, free_mib: u64) -> Res
         }
         Hook::Http { path, method, body } => {
             let stream = TcpStream::connect(backend).await?;
-            let (mut send, conn) = handshake(TokioIo::new(stream)).await?;
-            tokio::spawn(conn);
             // No Origin header: Strata refuses its control routes to browsers.
-            let request = hyper::Request::builder()
-                .method(method.as_str())
-                .uri(filled(path))
-                .header("host", backend)
-                .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(filled(body))))?;
-            let response = send.send_request(request).await?;
+            let route = (method.as_str(), backend, &*filled(path));
+            let response = client::send(stream, route, key, filled(body).into()).await?;
             let status = response.status();
             if !status.is_success() {
                 let body = Limited::new(response.into_body(), 4096).collect().await;
@@ -131,7 +128,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::sync::Arc;
 
-    use axum::http::StatusCode;
+    use axum::http::{HeaderMap, StatusCode};
     use axum::routing::post;
     use axum::{Json, Router};
 
@@ -153,29 +150,41 @@ mod tests {
         Coarse,
     }
 
-    /// Like Strata: told how much to leave free, never below its floor.
+    fn key() -> HeaderValue {
+        "Bearer llm-key".parse().unwrap()
+    }
+
+    /// Like Strata: told how much to leave free, never below its floor. It
+    /// answers only to its key.
     async fn server(mood: Mood) -> (String, Arc<AtomicU64>) {
         let size = Arc::new(AtomicU64::new(FULL));
         let state = size.clone();
         let app = Router::new().route(
             "/v1/vram",
-            post(move |Json(body): Json<serde_json::Value>| async move {
-                match mood {
-                    Mood::Refuses => return (StatusCode::BAD_REQUEST, "batch slots are decoding"),
-                    Mood::Hangs => std::future::pending().await,
-                    Mood::Lies => {}
-                    Mood::Works | Mood::Coarse => {
-                        let mut next = body["reserve_mib"]
-                            .as_u64()
-                            .map_or(FULL, |free| CARD.saturating_sub(free).clamp(FLOOR, FULL));
-                        if mood == Mood::Coarse {
-                            next = next.next_multiple_of(512);
-                        }
-                        state.store(next, SeqCst);
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
+                    if headers.get("authorization") != Some(&key()) {
+                        return (StatusCode::UNAUTHORIZED, "no key");
                     }
-                }
-                (StatusCode::OK, "ok")
-            }),
+                    match mood {
+                        Mood::Refuses => {
+                            return (StatusCode::BAD_REQUEST, "batch slots are decoding")
+                        }
+                        Mood::Hangs => std::future::pending().await,
+                        Mood::Lies => {}
+                        Mood::Works | Mood::Coarse => {
+                            let mut next = body["reserve_mib"]
+                                .as_u64()
+                                .map_or(FULL, |free| CARD.saturating_sub(free).clamp(FLOOR, FULL));
+                            if mood == Mood::Coarse {
+                                next = next.next_multiple_of(512);
+                            }
+                            state.store(next, SeqCst);
+                        }
+                    }
+                    (StatusCode::OK, "ok")
+                },
+            ),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap().to_string();
@@ -194,7 +203,7 @@ mod tests {
     async fn shrink(backend: &str, size: &AtomicU64, target: u64, limit: Duration) -> Result<u64> {
         let hook = hook("{\"reserve_mib\":{free_mib}}");
         resize(
-            backend,
+            (backend, Some(&key())),
             &hook,
             Some(target),
             target + RESIZE_MARGIN_MIB,
@@ -225,7 +234,8 @@ mod tests {
             10_000
         );
         let undo = hook("{\"reserve_mib\":null}");
-        let back = resize(&backend, &undo, None, 0, SECOND, || async {
+        let key = key();
+        let back = resize((&backend, Some(&key)), &undo, None, 0, SECOND, || async {
             let server_mib = size.load(SeqCst);
             Ok(Measured {
                 server_mib,
@@ -242,13 +252,21 @@ mod tests {
         for fits in [10_241, 10_500, 10_752] {
             let hook = hook("{\"reserve_mib\":{free_mib}}");
             let target = Some(fits - RESIZE_MARGIN_MIB);
-            let got = resize(&backend, &hook, target, fits, SECOND, || async {
-                let server_mib = size.load(SeqCst);
-                Ok(Measured {
-                    server_mib,
-                    free_mib: CARD - server_mib,
-                })
-            });
+            let key = key();
+            let got = resize(
+                (&backend, Some(&key)),
+                &hook,
+                target,
+                fits,
+                SECOND,
+                || async {
+                    let server_mib = size.load(SeqCst);
+                    Ok(Measured {
+                        server_mib,
+                        free_mib: CARD - server_mib,
+                    })
+                },
+            );
             let landed = got.await.unwrap();
             assert!(landed <= fits);
             // Its buffers while decoding do not start another resize.
@@ -274,7 +292,7 @@ mod tests {
     async fn commands_are_filled_in_and_must_succeed() {
         let run = |script: &str| {
             let hook = Hook::Command(vec!["sh".into(), "-c".into(), script.into()]);
-            async move { call("", &hook, 100, 200).await }
+            async move { call(("", None), &hook, 100, 200).await }
         };
         run("test {target_mib}-{free_mib} = 100-200").await.unwrap();
         assert!(run("exit 3").await.is_err());

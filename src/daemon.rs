@@ -147,10 +147,11 @@ pub(crate) fn now() -> u64 {
 }
 
 impl Daemon {
-    pub fn new(config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
+    pub fn new(mut config: Config, dir: PathBuf, system: bool) -> Result<Arc<Self>> {
         use std::os::unix::fs::PermissionsExt;
-        for s in &config.services {
+        for s in &mut config.services {
             s.check_mode(system)?;
+            s.load_key()?;
         }
         let admin_group = access::group_id(&config.daemon.admin_group)?;
         let runner = match system {
@@ -198,6 +199,7 @@ impl Daemon {
                     keep_until: None,
                     failed_checks: 0,
                     stopped_by_us: false,
+                    known: false,
                     shrunk: std::fs::read_to_string(dir.join(shrunk_marker(&cfg.name)))
                         .ok()
                         .and_then(|t| t.parse().ok()),
