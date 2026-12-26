@@ -87,6 +87,8 @@ name = "mine"
 gpus = [1]
 vram = "20000M"
 listen = "127.0.0.1:8810"
+auth = "none"
+remote_listen = "0.0.0.0:8812"
 backend = "127.0.0.1:8811"
 idle_yield_s = 1
 start_timeout_s = 30
@@ -105,6 +107,11 @@ sys_pid=$(ask 8800) || fail "no answer from the system unit: $(sys carol status)
 eq "system unit" "$(systemctl show -p MainPID --value fake-llm)" "$sys_pid"
 my_pid=$(ask 8810) || fail "no answer from alice's unit: $(sys carol status)"
 eq "alice's unit" "$(alice_unit show -p MainPID --value)" "$my_pid"
+# Without a key on loopback only: at the machine's own address it takes one.
+lan=http://$(hostname -I | awk '{print $1}'):8812/v1/chat/completions
+eq "local, no key" "$(curl -s --max-time 40 -X POST http://127.0.0.1:8810/v1/chat/completions)" "$my_pid"
+eq "remote, no key" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$lan")" 401
+eq "remote, with a key" "$(curl -s --max-time 40 -X POST -H "Authorization: Bearer $key" "$lan")" "$my_pid"
 eq "it is hers" "$(ps -o user= -p "$my_pid")" alice
 
 # Up for good, well past several ticks and health checks.

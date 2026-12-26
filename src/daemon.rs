@@ -137,7 +137,7 @@ pub struct Daemon {
     fake_users: bool,
     inner: Mutex<Inner>,
     pub keys: crate::gate::Keys,
-    /// Addresses of ours that another program holds.
+    /// Addresses of ours that we cannot listen on (yet).
     pub unbound: Mutex<BTreeSet<String>>,
     /// What was last said of the units of the services, and when it was asked;
     /// held while asking.

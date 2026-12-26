@@ -136,7 +136,9 @@ impl Daemon {
         }
         let unbound = self.unbound.lock().expect("lock").clone();
         if let Some(addr) = unbound.first() {
-            error.get_or_insert(format!("another program holds {addr}, which we listen on"));
+            error.get_or_insert(format!(
+                "another program holds {addr}, or this machine does not have that address"
+            ));
         }
         let mut others = Vec::new();
         for (&id, j) in &inner.jobs {
@@ -166,7 +168,10 @@ impl Daemon {
                 current_mib: if s.active { s.size(snap) } else { 0 },
                 in_flight: s.handle.in_flight(),
                 waiting: s.handle.waiting(),
-                listen: s.cfg.listen.clone(),
+                listen: match &s.cfg.remote_listen {
+                    Some(remote) => format!("{}, {remote}", s.cfg.listen),
+                    None => s.cfg.listen.clone(),
+                },
                 detail: if who.admin {
                     s.detail.clone()
                 } else {

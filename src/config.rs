@@ -419,6 +419,8 @@ pub struct Service {
     pub cpus: u32,
     /// Where clients connect.
     pub listen: String,
+    /// Where clients on other machines connect, always with a key.
+    pub remote_listen: Option<String>,
     /// Where the real server listens (host:port).
     pub backend: String,
     #[serde(default = "d_health")]
@@ -506,13 +508,18 @@ impl Service {
         self.auth.map_or(system, |a| a == Auth::Key)
     }
 
-    pub fn check_mode(&self, system: bool) -> Result<()> {
+    /// Whether other machines get in without a key.
+    pub fn open_to_all(&self, system: bool) -> bool {
         let local = self.listen.starts_with("localhost:")
             || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
+        !self.keyed(system) && !local
+    }
+
+    pub fn check_mode(&self, system: bool) -> Result<()> {
         let bad = match &self.control {
             Control::Command { .. } if system => "system mode needs a systemd control",
             Control::Systemd { user: Some(_), .. } if !system => "user needs system mode",
-            _ if system && !self.keyed(true) && !local => "auth = none needs a loopback listen",
+            _ if system && self.open_to_all(true) => "auth = none needs a loopback listen",
             _ => return Ok(()),
         };
         bail!("service {:?}: {bad}", self.name)
@@ -541,7 +548,7 @@ impl Service {
                 [$((stringify!($field), *$field != new.$field)),*]
             }};
         }
-        let all = differ!(name control gpus vram ram cpus listen backend health_path resident
+        let all = differ!(name control gpus vram ram cpus listen remote_listen backend health_path resident
             min_vram resize restore auth backend_key_file backend_key);
         all.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect()
     }
@@ -581,8 +588,10 @@ impl Config {
             if !names.insert(&s.name) {
                 bail!("duplicate service {:?}", s.name);
             }
-            if !listens.insert(&s.listen) || s.listen == s.backend {
-                bail!("service {:?}: listen address clashes", s.name);
+            for listen in std::iter::once(&s.listen).chain(&s.remote_listen) {
+                if !listens.insert(listen) || *listen == s.backend {
+                    bail!("service {:?}: listen address clashes", s.name);
+                }
             }
             if s.gpus.is_empty() {
                 bail!("service {:?}: gpus must not be empty", s.name);
@@ -782,6 +791,15 @@ mod tests {
         assert!(svc("listen='127.0.0.1:1'\nauth='none'", unit)
             .check_mode(true)
             .is_ok());
+        // The remote one has keys, whatever `auth` says.
+        let both = "listen='127.0.0.1:1'\nauth='none'\nremote_listen='0.0.0.0:3'";
+        assert!(svc(both, unit).check_mode(true).is_ok());
+        for clash in ["127.0.0.1:1", "1:2"] {
+            let text = format!(
+                "[[service]]\nname='a'\ngpus=[0]\nvram='1G'\nbackend='1:2'\ncontrol={unit}\n{both}"
+            );
+            assert!(Config::parse(&text.replace("0.0.0.0:3", clash)).is_err());
+        }
         assert!(svc("listen='1:1'", unit).keyed(true));
         assert!(!svc("listen='1:1'", unit).keyed(false));
         let user = "{systemd='x.service', user='alice'}";
@@ -835,6 +853,11 @@ mod tests {
             ("8G", "9G", "service \"a\" vram"),
             ("1:1'\nb", "1:3'\nb", "service \"a\" listen"),
             ("1:2", "1:3", "service \"a\" backend"),
+            (
+                "gpus",
+                "remote_listen='1:4'\ngpus",
+                "service \"a\" remote_listen",
+            ),
             ("'x'", "'y'", "service \"a\" control"),
             ("gpus", "auth='key'\ngpus", "service \"a\" auth"),
         ] {

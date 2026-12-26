@@ -644,7 +644,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
             helper::run(settings, &refuse_group).await?;
         }
         Cmd::Key(KeyCmd::New) => {
-            let (_, key): (i64, String) = client::json(&socket, "POST", "/v1/keys", vec![]).await?;
+            let (id, key): (i64, String) =
+                client::json(&socket, "POST", "/v1/keys", vec![]).await?;
+            eprintln!("vramd: key {id}, shown only this once; `vramd key revoke {id}` removes it");
             println!("{key}");
         }
         Cmd::Key(KeyCmd::List) => {

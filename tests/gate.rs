@@ -47,10 +47,7 @@ async fn backend() -> (String, oneshot::Sender<()>) {
 }
 
 fn open() -> Access {
-    Access {
-        keys: None,
-        backend_key: None,
-    }
+    Access::default()
 }
 
 async fn gate(backend: String, state: State, max_hold: Duration) -> (String, Arc<Handle>) {
@@ -172,6 +169,7 @@ fn keyed(keys: &Keys, backend_key: Option<&str>) -> Access {
     Access {
         keys: Some(keys.clone()),
         backend_key: backend_key.map(|k| format!("Bearer {k}").parse().unwrap()),
+        ..Default::default()
     }
 }
 
@@ -244,6 +242,25 @@ async fn one_users_cap_leaves_the_others_alone() {
     }
     let after = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
     assert!(after.starts_with("HTTP/1.1 200"), "{after}");
+}
+
+#[tokio::test]
+async fn the_cap_counts_all_addresses_of_a_service() {
+    let keys = Keys::default();
+    keys.write().unwrap().insert(hash_key("a"), 1000);
+    let access = keyed(&keys, None);
+    let wait = Duration::from_secs(10);
+    let (one, first) = gate_with("-".into(), State::Stopped, wait, access.clone()).await;
+    let (two, _h) = gate_with("-".into(), State::Stopped, wait, access).await;
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push(send_with(&one, "/v1/chat", &bearer("a")).await);
+    }
+    while first.waiting() < 8 {
+        tokio::task::yield_now().await;
+    }
+    let more = read_all(send_with(&two, "/v1/chat", &bearer("a")).await).await;
+    assert!(more.starts_with("HTTP/1.1 429"), "{more}");
 }
 
 #[tokio::test]

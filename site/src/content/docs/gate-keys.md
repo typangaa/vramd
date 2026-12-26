@@ -10,10 +10,13 @@ Without keys the gate refuses browser requests from pages of other sites (by
 `Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
 
 ```sh
-vramd key new         # prints the key once; only its hash is stored (100 per user)
+vramd key new         # prints the key once, its number on stderr; only its hash is stored (100 per user)
 vramd key list        # your keys (an admin: everyone's)
 vramd key revoke 3    # stops working at once
 ```
+
+Clients on this machine can do without a key while others need one: see
+[Clients on other machines](llm-remote-clients.md).
 
 One user's keys may have 8 requests held or running per service; more get `429`.
 The health path needs no key.

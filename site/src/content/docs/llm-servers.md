@@ -27,4 +27,5 @@ health check is stopped and started again. Stopping a server loses its KV cache.
 A loopback gate answers only requests whose `Host` is `127.0.0.1`, `localhost`
 or `[::1]`.
 
-See also: [Elastic VRAM](elastic-vram.md), [Gate keys](gate-keys.md), and [Multi-user LLM servers](llm-servers-multi-user.md).
+See also: [Elastic VRAM](elastic-vram.md), [Gate keys](gate-keys.md),
+[Clients on other machines](llm-remote-clients.md), and [Multi-user LLM servers](llm-servers-multi-user.md).
