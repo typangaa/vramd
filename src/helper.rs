@@ -612,11 +612,25 @@ impl Helper {
             args.push("--".into());
             args.push(self.exe.display().to_string());
             args.push("job-exec".into());
-            exec("/usr/bin/systemd-run", &args).await
+            let started = exec("/usr/bin/systemd-run", &args).await;
+            // It fails without a word when the job ended, in error, before systemd
+            // saw the start through. Such a job did run: its unit has the result.
+            match started {
+                Err(e) if e.to_string().ends_with(": exit status: 1 ") => {
+                    let unit = UnitKind::Job.unit(id);
+                    let show = ["show", "-p", "Id,ExecMainCode,ExecMainStatus", &unit];
+                    let units = parse_units(&systemctl(&show).await?);
+                    // 200 to 245: systemd could not set the process up.
+                    let ran =
+                        |u: &Unit| u.code > 1 || u.code == 1 && !(200..=245).contains(&u.status);
+                    units.iter().any(ran).then_some(()).ok_or(e)
+                }
+                started => started.map(drop),
+            }
         }
         .await;
         let _ = std::fs::remove_file(&path);
-        result.map(drop)
+        result
     }
 
     /// Never waits for systemd to finish: a process stuck in the kernel (a hung
