@@ -11,6 +11,18 @@ Common errors and states reported by vramd, why they happen, and how to resolve 
 
 **What to do:** Run `vramd why ID` to see the exact reason, expected start time (shown when everything it waits for has a time limit) and fair-share score. Check `vramd drain` for drained cards and `vramd status` for occupancy and LLM services. Setting `--time` lets shorter jobs backfill ahead of large reservations.
 
+## `waiting for GPU memory (llm is in use)`
+
+**Cause:** The job is a batch job that only fits once the LLM server is stopped, and the server had a request within its `idle_yield_s`. Requests that only look (`GET`) do not count.
+
+**What to do:** Wait, ask for less VRAM so that an elastic server only has to shrink, use another card, or submit it with `--class interactive` if it may interrupt the server: requests in flight still finish.
+
+## `WARNING: … uses … of gpu0 outside vramd`
+
+**Cause:** A program with more than 512 MiB of GPU memory was not started through vramd. vramd counts its memory as taken, but cannot make it leave.
+
+**What to do:** Start it with `vramd run` or `vramd submit`. In multi-user mode, `--enforce-devices` keeps programs without a lease off the cards.
+
 ## Command answers `no such job`
 
 **Cause:** No job with that id exists, it was pruned after `history_days`, or in multi-user mode the job belongs to another user. Acting on another user's job id always answers `no such job`.

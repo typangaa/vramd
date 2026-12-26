@@ -18,5 +18,6 @@ When everything a queued job waits for has a time limit, `vramd why`, `status
 | Holder | Gives way to interactive | to batch | to another server |
 |---|---|---|---|
 | `hold` | never | never | never |
-| LLM server | after draining | when idle for `idle_yield_s` | when idle and that one has requests |
+| LLM server, to be stopped | after draining | when idle for `idle_yield_s` | when idle and that one has requests |
+| [elastic](elastic-vram.md) LLM server, to be shrunk | between requests | between requests | when idle and that one has requests |
 | batch job | only if `--preemptible` | never | never |

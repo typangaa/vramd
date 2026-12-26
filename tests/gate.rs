@@ -18,7 +18,7 @@ async fn backend() -> (String, oneshot::Sender<()>) {
             let (mut s, _) = listener.accept().await.unwrap();
             let mut buf = [0; 4096];
             let n = s.read(&mut buf).await.unwrap();
-            if buf[..n].starts_with(b"GET /echo") {
+            if buf[..n].starts_with(b"POST /echo") {
                 // Say which Authorization header arrived.
                 let text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
                 let auth = text.lines().find(|l| l.starts_with("authorization:"));
@@ -28,7 +28,7 @@ async fn backend() -> (String, oneshot::Sender<()>) {
                     body.len()
                 );
                 s.write_all(reply.as_bytes()).await.unwrap();
-            } else if buf[..n].starts_with(b"GET /stream") {
+            } else if buf[..n].starts_with(b"POST /stream") {
                 let done = finished.take().unwrap();
                 tokio::spawn(async move {
                     let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
@@ -68,14 +68,15 @@ async fn gate_with(
         response: Duration::from_secs(1),
     });
     let h = handle.clone();
-    tokio::spawn(vramd::gate::serve(
-        listener,
-        backend,
-        h,
-        "/health".into(),
-        vec!["/v1/vram".into()],
-        access,
-    ));
+    let config = format!(
+        "[[service]]\nname = 't'\ngpus = [0]\nvram = '8G'\nlisten = '{addr}'\nbackend = '{backend}'\n\
+         block_paths = ['/v1/vram']\ncontrol = {{ systemd = 't.service' }}\n"
+    );
+    let cfg = vramd::config::Config::parse(&config)
+        .unwrap()
+        .services
+        .remove(0);
+    tokio::spawn(vramd::gate::serve(listener, cfg, h, access));
     (addr, handle)
 }
 
@@ -85,7 +86,9 @@ async fn send(addr: &str, path: &str) -> TcpStream {
 
 async fn send_with(addr: &str, path: &str, extra: &str) -> TcpStream {
     let mut s = TcpStream::connect(addr).await.unwrap();
-    let req = format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{extra}\r\n");
+    let method = if path == "/health" { "GET" } else { "POST" };
+    let req =
+        format!("{method} {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n{extra}\r\n");
     s.write_all(req.as_bytes()).await.unwrap();
     s
 }
@@ -103,7 +106,10 @@ async fn holds_while_stopped_then_forwards() {
     let health = read_all(send(&addr, "/health").await).await;
     assert!(health.contains("stopped"), "{health}");
     assert_eq!(handle.waiting(), 0);
-    let request = send(&addr, "/v1/chat").await;
+    // Not resident, so somebody has to ask for it: a request that only looks will do.
+    let mut request = TcpStream::connect(&addr).await.unwrap();
+    let look = b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
+    request.write_all(look).await.unwrap();
     while handle.waiting() == 0 {
         tokio::task::yield_now().await;
     }

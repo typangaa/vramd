@@ -122,6 +122,14 @@ impl Handle {
         *self.last_active.lock().expect("lock") = Instant::now();
     }
 
+    /// Wait until the server is running, without counting as someone who needs it.
+    pub async fn up(&self, max_hold: Duration) -> bool {
+        let mut state = self.state.subscribe();
+        let up = tokio::time::timeout(max_hold, state.wait_for(|s| *s == State::Running));
+        let up = up.await.is_ok_and(|s| s.is_ok());
+        up
+    }
+
     /// Wait until the server is running, then count one request in flight.
     /// Waiting is also how the daemon learns that the server is wanted.
     /// `None` when it did not come within `max_hold`.
@@ -165,6 +173,7 @@ mod tests {
         h.set_state(State::Running);
         let guard = t.await.unwrap().unwrap();
         assert_eq!((h.in_flight(), h.waiting()), (1, 0));
+        assert!(h.up(Duration::ZERO).await);
         drop(guard);
         assert_eq!(h.in_flight(), 0);
     }
@@ -173,6 +182,7 @@ mod tests {
     async fn gives_up_after_max_hold() {
         let h = Handle::new("t", State::Draining);
         assert!(h.enter(Duration::from_millis(20)).await.is_none());
+        assert!(!h.up(Duration::from_millis(20)).await);
         assert_eq!(h.waiting(), 0);
     }
 }

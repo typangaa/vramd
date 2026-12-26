@@ -9,8 +9,8 @@ const mem = 'waiting for GPU memory', room = 'waiting for others to make room', 
 export const SCENARIOS = {
   'LLM server shrinks': [
     ['The LLM server has GPU 0 to itself', 'It holds 20 GB and is answering requests. A training job has GPU 1.', '# clients use the gate, not the server\nhttp://127.0.0.1:8090', [llm(20)], [whole('train')], []],
-    ['You submit a 14 GB render', 'There is no room yet. A batch job does not interrupt a busy server, so it waits.', 'vramd submit --name blender --vram 14G \\\n  -- blender -b scene.blend -a', [llm(20)], [whole('train')], [['blender', mem]]],
-    ['The server goes quiet for 60 seconds', 'vramd tells it to shrink just far enough: to about 8.5 GB. Requests that arrive during the resize are held, not refused.', '# sent by vramd\nPOST /v1/vram', [llm(20, 'shrinking')], [whole('train')], [['blender', room]]],
+    ['You submit a 14 GB render', 'There is no room yet. The answers under way finish first, and new requests wait a moment.', 'vramd submit --name blender --vram 14G \\\n  -- blender -b scene.blend -a', [llm(20)], [whole('train')], [['blender', mem]]],
+    ['Between two requests, the server shrinks', 'vramd tells it to shrink just far enough: to about 8.5 GB. Requests that arrive during the resize are held, not refused.', '# sent by vramd\nPOST /v1/vram', [llm(20, 'shrinking')], [whole('train')], [['blender', room]]],
     ['Both share the card', 'The render starts beside the smaller server, which keeps answering. Both run slower while they compute at the same time.', 'vramd status', [llm(8.5, 'shrunk'), ['blender', 14]], [whole('train')], []],
     ['The render ends', 'Nobody is waiting for the card, so the server grows back to full size by itself.', '# sent by vramd\nPOST /v1/vram', [llm(20)], [whole('train')], []],
   ],

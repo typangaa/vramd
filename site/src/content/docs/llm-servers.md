@@ -22,7 +22,14 @@ in-flight requests may finish, up to `drain_timeout_s`; then they are cut off.
 While it is away, requests wait up to `max_hold_s`, then get `503` with
 `Retry-After`. A server that has not begun to answer after `response_timeout_s`
 gives `504`; streaming answers are not cut. A server that stops answering its
-health check is stopped and started again. Stopping a server loses its KV cache.
+health check is stopped and started again. Stopping a server loses its KV cache,
+unless the server saves it.
+
+Only requests that use the server count for `idle_yield_s`. `GET` and `HEAD`,
+such as a web page that polls `/metrics` or a client that lists the models, are
+forwarded but do not keep jobs away. A server that works on after it has
+answered a `POST`, while the client polls it with `GET`, therefore looks idle.
+`block_paths` lists routes that no client may call.
 
 A loopback gate answers only requests whose `Host` is `127.0.0.1`, `localhost`
 or `[::1]`.

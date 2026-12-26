@@ -436,12 +436,14 @@ fn backend_while(up: Arc<std::sync::atomic::AtomicBool>) -> String {
     addr
 }
 
-fn get(addr: &str) -> String {
+fn use_it(addr: &str) -> String {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
-    s.write_all(b"GET /v1/x HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
-        .unwrap();
+    s.write_all(
+        b"POST /v1/x HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+    )
+    .unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     out
@@ -464,7 +466,7 @@ fn llm_makes_room_for_a_render_and_comes_back() {
     // A request during the render waits; it must not take the card back early.
     let request = std::thread::spawn({
         let listen = listen.clone();
-        move || get(&listen)
+        move || use_it(&listen)
     });
     d.until("request held", |s| s["services"][0]["waiting"] == 1);
     assert_eq!(job(&d.status().unwrap(), render)["state"], "running");
@@ -1610,7 +1612,7 @@ impl Llm {
         if request.starts_with("GET /health") && self.dir.lock().unwrap().join("sick").exists() {
             return "503 Service Unavailable";
         }
-        if request.starts_with("GET /slow") {
+        if request.contains(" /slow ") {
             std::thread::sleep(Duration::from_secs(3));
         }
         "200 OK"
@@ -1655,6 +1657,7 @@ fn elastic_on(room: &'static [u64], mood: Mood) -> (Daemon, Llm, String) {
          backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
          control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
          backend_key_file = 'llm.key'\n\
+         block_paths = ['/unload']\n\
          resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
          restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n",
         free_port().replace("127.0.0.1", "0.0.0.0")
@@ -1691,6 +1694,15 @@ fn job_on(d: &Daemon, card: &str, vram: &str, seconds: u32) -> u64 {
 }
 
 fn through(listen: &str, path: &'static str) -> std::thread::JoinHandle<String> {
+    let method = if path == "/health" { "GET" } else { "POST" };
+    ask_through(listen, method, path)
+}
+
+fn ask_through(
+    listen: &str,
+    method: &'static str,
+    path: &'static str,
+) -> std::thread::JoinHandle<String> {
     use std::io::{Read, Write};
     let listen = listen.to_string();
     std::thread::spawn(move || {
@@ -1698,7 +1710,7 @@ fn through(listen: &str, path: &'static str) -> std::thread::JoinHandle<String> 
         s.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
         write!(
             s,
-            "GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
         )
         .unwrap();
         let mut out = String::new();
@@ -1719,6 +1731,8 @@ fn a_job_fits_by_shrinking_and_the_server_grows_back() {
     assert!(health.contains("resizing"), "{health}");
     let reserved = through(&listen, "/v1/vram").join().unwrap();
     assert!(reserved.starts_with("HTTP/1.1 403"), "{reserved}");
+    let blocked = through(&listen, "/unload").join().unwrap();
+    assert!(blocked.starts_with("HTTP/1.1 403"), "{blocked}");
     let held = through(&listen, "/v1/x");
     d.until("held", |s| s["services"][0]["waiting"] == 1);
     for answer in [flying.join().unwrap(), held.join().unwrap()] {
@@ -1735,6 +1749,122 @@ fn a_job_fits_by_shrinking_and_the_server_grows_back() {
     assert!(!log.contains("llm-key"), "{log}");
 }
 
+/// Asks again and again, never quiet for the second after which it may stop.
+fn keep_asking(
+    listen: &str,
+    method: &'static str,
+) -> (Arc<AtomicUsize>, std::thread::JoinHandle<usize>) {
+    let (listen, stop) = (listen.to_string(), Arc::new(AtomicUsize::new(0)));
+    let until = stop.clone();
+    let asking = std::thread::spawn(move || {
+        let mut answered = 0;
+        while until.load(SeqCst) == 0 {
+            let answer = ask_through(&listen, method, "/v1/x").join().unwrap();
+            assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+            answered += 1;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        answered
+    });
+    (stop, asking)
+}
+
+#[test]
+fn a_batch_job_shrinks_a_server_in_use_but_does_not_stop_it() {
+    let (d, _llm, listen) = elastic(Mood::Works);
+    let (stop, asking) = keep_asking(&listen, "POST");
+    let big = d.submit(&["--gpu", "0", "--vram", "20G"], "true");
+    let s = d.until("in use", |s| {
+        job(s, big)["detail"] == "waiting for GPU memory (llm is in use)"
+    });
+    assert_eq!(size(&s), FULL);
+    d.output(&["cancel", &big.to_string()]);
+    let small = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    let s = d.job_state(small, "running");
+    assert!(size(&s) < 16_000, "{s}");
+    d.until("grown back", |s| {
+        job(s, small)["state"] == "done" && size(s) == FULL
+    });
+    stop.store(1, SeqCst);
+    assert!(asking.join().unwrap() > 5);
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn looking_at_a_server_does_not_keep_it_from_yielding() {
+    let (d, _llm, listen) = elastic(Mood::Works);
+    let (stop, asking) = keep_asking(&listen, "GET");
+    let big = d.submit(&["--gpu", "0", "--vram", "20G"], "sleep 2");
+    let s = d.job_state(big, "running");
+    // Held like any other, but nobody the server has to come back for.
+    assert_eq!(s["services"][0]["waiting"], 0);
+    d.job_state(big, "done");
+    d.until("back", |s| s["services"][0]["state"] == "running");
+    stop.store(1, SeqCst);
+    asking.join().unwrap();
+    assert_eq!(control_log(&d), "stop\nstart\n");
+}
+
+#[test]
+fn a_batch_job_does_not_hold_up_requests_for_long() {
+    let (d, llm, listen) = elastic(Mood::Works);
+    let config = std::fs::read_to_string(d.path("config.toml")).unwrap();
+    // A second of it is left to wait for the requests in flight.
+    let short = config.replace("max_hold_s = 60", "max_hold_s = 36");
+    assert_eq!(reload(&d, &short).0, 0);
+    let flying = through(&listen, "/slow");
+    d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 1");
+    d.until("resizing", |s| s["services"][0]["state"] == "resizing");
+    let s = d.until("given up", |s| s["services"][0]["state"] == "running");
+    assert_eq!(
+        (&s["services"][0]["in_flight"], size(&s)),
+        (&1.into(), FULL)
+    );
+    assert_eq!(job(&s, id)["state"], "queued");
+    assert_eq!(llm.resizes.load(SeqCst), 0);
+    // Then in the first quiet moment, without a stop.
+    d.job_state(id, "running");
+    assert!(flying.join().unwrap().starts_with("HTTP/1.1 200"));
+    d.until("grown back", |s| {
+        job(s, id)["state"] == "done" && size(s) == FULL
+    });
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
+fn a_batch_job_waits_until_a_server_that_will_not_shrink_is_idle() {
+    let (d, _llm, listen) = elastic(Mood::Refuses);
+    let (stop, asking) = keep_asking(&listen, "POST");
+    let id = d.submit(&["--gpu", "0", "--vram", "8G"], "true");
+    d.until("in use", |s| {
+        job(s, id)["detail"] == "waiting for GPU memory (llm is in use)"
+    });
+    assert_eq!(control_log(&d), "");
+    stop.store(1, SeqCst);
+    asking.join().unwrap();
+    d.job_state(id, "done");
+    d.until("back", |s| s["services"][0]["state"] == "running");
+    assert_eq!(control_log(&d), "stop\nstart\n");
+}
+
+#[test]
+fn gpu_memory_used_outside_vramd_is_shown() {
+    let d = Daemon::start(PLAIN);
+    let process = |pid: u32, mib: u32, name: &str| {
+        format!(r#"{{"uuid":"GPU-1","pid":{pid},"used_mib":{mib},"name":"{name}","cgroup":"/x"}}"#)
+    };
+    let list = [process(7, 5120, "blender"), process(8, 100, "desktop")].join(",");
+    let with = format!(r#"{{"processes":[{list}],"#);
+    let probe = probe([24000, 18000]).replacen('{', &with, 1);
+    std::fs::write(d.path("probe.json"), probe).unwrap();
+    let s = d.until("seen", |s| s["outside"][0]["pid"] == 7);
+    assert_eq!(s["outside"].as_array().unwrap().len(), 1, "{s}");
+    let (_, out) = d.output(&["status"]);
+    let line = "WARNING: blender (pid 7) uses 5.0G of gpu1 outside vramd";
+    assert!(out.contains(line), "{out}");
+}
+
 /// The same server on two addresses: for this machine without keys, and for
 /// others with one.
 #[test]
@@ -1743,7 +1873,10 @@ fn other_machines_need_a_key_where_this_one_does_not() {
     let both = d.status().unwrap()["services"][0]["listen"].to_string();
     let port = both.trim_matches('"').rsplit(':').next().unwrap();
     let port: u16 = port.parse().unwrap();
-    let remote = |path: &str, key: &str| web(port, "gpu-box.lan", "GET", path, key, "").0;
+    let remote = |path: &str, key: &str| {
+        let method = if path == "/health" { "GET" } else { "POST" };
+        web(port, "gpu-box.lan", method, path, key, "").0
+    };
     let key = d.output(&["key", "new"]).1;
     let key = key.trim();
     let answers = |remote: &dyn Fn(&str, &str) -> String| {
@@ -2992,7 +3125,7 @@ fn a_server_that_yielded_to_a_job_then_held_still_serves() {
     // The other card is drained before the job could start.
     assert_eq!(d.output(&["drain", "1"]).0, 0);
     d.until("stopped", |s| s["services"][0]["state"] != "stopping");
-    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert!(use_it(&listen).starts_with("HTTP/1.1 200"));
     assert_eq!(job(&d.status().unwrap(), both)["state"], "queued");
 }
 
@@ -3625,7 +3758,7 @@ fn a_reload_changes_how_long_a_gate_holds_a_request() {
     d.until("held", |s| s["services"][0]["waiting"] == 1);
     assert_eq!(reload(&d, &short).0, 0);
     let start = Instant::now();
-    assert!(get(&listen).starts_with("HTTP/1.1 503"));
+    assert!(use_it(&listen).starts_with("HTTP/1.1 503"));
     assert!(start.elapsed() < Duration::from_secs(10));
     // The one from before is still held, and is served in its time.
     assert_eq!(d.status().unwrap()["services"][0]["waiting"], 1);
@@ -3673,7 +3806,7 @@ fn drain_preempt_clears_a_card_of_what_may_be_stopped() {
     d.output(&["cancel", &other.to_string()]);
 
     // The server leaves too, with nobody waiting for the card, and stays away.
-    assert!(get(&listen).starts_with("HTTP/1.1 200"));
+    assert!(use_it(&listen).starts_with("HTTP/1.1 200"));
     assert_eq!(d.output(&["drain", "0", "--preempt"]), (0, String::new()));
     d.until("llm stopped", |s| s["services"][0]["state"] == "stopped");
     let wanted = through(&listen, "/v1/x");

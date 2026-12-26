@@ -1038,6 +1038,8 @@ impl Episode {
             self.gate_log.clone(),
         );
         let path = if self.rng.chance(40) { "slow" } else { "x" };
+        // Those that only look are not waited for.
+        let method = if self.rng.chance(25) { "GET" } else { "POST" };
         let impatient = self.rng.chance(10);
         // Read here: by the time the thread runs, a kill may have begun.
         let generation = shared.generation.load(SeqCst);
@@ -1051,7 +1053,7 @@ impl Episode {
                     30_000
                 })))?;
                 let head = format!(
-                    "GET /v1/{path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n"
+                    "{method} /v1/{path} HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
                 );
                 s.write_all(head.as_bytes())?;
                 s.read_to_string(&mut out)

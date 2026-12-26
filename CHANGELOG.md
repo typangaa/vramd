@@ -36,6 +36,10 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   job or a whole array, also from the web interface.
 - Elastic LLM servers (`min_vram`, `resize`, `restore`), on one or more cards:
   shrunk for a job instead of stopped.
+- A batch job shrinks an elastic LLM server between two requests; it need not
+  wait until the server is idle. `block_paths` keeps clients from some routes.
+- `vramd status`, `status --json` and the web interface warn of programs that
+  use a card outside vramd.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,
   `backend_key_file`, `response_timeout_s` (`504`).
 - Web interface with one-time login (`vramd web`), `public_url`. It also holds the
@@ -71,6 +75,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - A start command of a `command` service runs in its own systemd scope.
 - `--ram` and `--cpus` left out of `run` or `submit` come from the `[defaults]`
   of the daemon's configuration; the client no longer reads one for them.
+- `GET` and `HEAD` requests to an LLM gate no longer count as use of the server
+  for `idle_yield_s`.
 - Piping any command into `head` ends quietly.
 - SIGHUP reloads the configuration; it used to end the daemon, as closing the
   terminal it runs in did.

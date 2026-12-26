@@ -5,7 +5,7 @@ description: Shrink a running LLM server instead of stopping it when a job needs
 
 With `min_vram`, `resize` and `restore`, a server that can change its VRAM while
 running (Strata's `POST /v1/vram`) is shrunk to make room for a job instead of
-being stopped, under the same yield rules, and grown back when nobody waits:
+being stopped, and grown back when nobody waits:
 
 ```toml
 min_vram = "7G"              # per card, like vram
@@ -13,11 +13,28 @@ resize = { http = { path = "/v1/vram", body = '{"reserve_mib": {free_mib}}' } }
 restore = { http = { path = "/v1/vram", body = '{"reserve_mib": null}' } }
 ```
 
+A server that shrinks goes on answering, so a batch job need not wait until it
+has been idle for `idle_yield_s`: it waits for the requests in flight. New ones
+are held meanwhile, for a batch job at most 30 seconds; then they go on, and
+vramd shrinks the server in the first moment without a request, or tries a hold
+again later. Only a job that does not fit beside the smallest size needs the
+server stopped, and a batch job then waits until it is idle.
+
 It needs `systemd` control. Requests are held during a resize, and clients cannot
 reach the resize path through the gate. vramd measures the result; a server that
-refuses or does not get there is stopped instead. `vramd status` shows current
+refuses or does not get there is stopped instead (for a batch job, once it is
+idle). `vramd status` shows current
 and full size. Sharing a card is not free: with a Strata server and a CUDA job
-both computing on one RTX 4090, each ran at roughly half speed.
+both computing on one RTX 4090, each ran at roughly half speed. Beside a job
+that only held 12 GiB, Strata wrote 10 to 17% slower and read prompts at half
+speed.
+
+Strata's own `/unload` and `/load` would change its VRAM without vramd knowing.
+Keep clients from them:
+
+```toml
+block_paths = ["/unload", "/load", "/v1/unload", "/v1/load"]
+```
 
 A server on several cards is shrunk on all of them together, also when a job
 wants only one, and grows back when all have room. A hook gets one number for

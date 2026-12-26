@@ -351,6 +351,14 @@ fn print_status(s: &Status) {
             g.name
         );
     }
+    for p in &s.outside {
+        let who = match (&p.name, p.pid) {
+            (Some(name), Some(pid)) => format!("{name} (pid {pid})"),
+            _ => "a program of another user".into(),
+        };
+        let used = gib(p.used_mib);
+        println!("WARNING: {who} uses {used} of gpu{} outside vramd", p.gpu);
+    }
     println!(
         "ram   {} free of {}   cpus {} reserved of {}",
         gib(s.ram_available_mib),
@@ -668,6 +676,9 @@ async fn dispatch(cli: Cli) -> Result<i32> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if matches!(cli.command, Cmd::Daemon { .. } | Cmd::Helper { .. }) {
+        vramd::daemon::own_notify_socket();
+    }
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // `vramd status | head` ends quietly, not with a panic. Servers must get an
     // error instead. A job's disposition is set by the exec in job-exec.

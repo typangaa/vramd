@@ -30,6 +30,10 @@ pub struct GpuProcess {
     /// cgroup path of the process, to find which unit it belongs to.
     #[serde(default)]
     pub cgroup: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub uid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -65,6 +69,15 @@ pub async fn snapshot() -> Result<Snapshot> {
     let (gpus, bad_row) = parse_gpus(&csv);
     error = error.or(bad_row);
     for p in &mut processes {
+        use std::os::unix::fs::MetadataExt;
+        let read = |file| std::fs::read_to_string(format!("/proc/{}/{file}", p.pid));
+        p.name = program(
+            &read("cmdline").unwrap_or_default(),
+            read("comm").unwrap_or_default().trim(),
+        );
+        p.uid = std::fs::metadata(format!("/proc/{}", p.pid))
+            .map(|m| m.uid())
+            .ok();
         p.cgroup = cgroup_of(p.pid);
     }
     let meminfo = std::fs::read_to_string("/proc/meminfo").context("/proc/meminfo")?;
@@ -138,6 +151,8 @@ fn parse_processes(csv: &str) -> Vec<GpuProcess> {
                 pid: f.next()?.parse().ok()?,
                 used_mib: f.next()?.parse().ok()?,
                 cgroup: String::new(),
+                name: String::new(),
+                uid: None,
             })
         })
         .collect()

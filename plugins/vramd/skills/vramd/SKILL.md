@@ -94,8 +94,10 @@ from starting until `vramd unpark "$id"`.
 
 ## If your own model is served through vramd
 
-Your requests keep that server busy, and a batch job can only take its card
-after the server has been quiet for `idle_yield_s`.
+Your requests keep that server busy. A batch job that fits beside a smaller
+server (`min_vram`) starts between two requests; one that needs it stopped waits
+until the server has been quiet for `idle_yield_s`. `vramd why "$id"` then says
+that the server is in use.
 
 - Do not poll `status` in a loop: every turn is a new request and resets the
   idle timer, so your job may never start.

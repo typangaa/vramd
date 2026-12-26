@@ -208,7 +208,7 @@ async fn status(State(d): App, who: Who) -> Out {
     Ok(Json(json!({
         "version": s.version, "error": s.error, "cpus": s.cpus, "cpus_reserved": s.cpus_reserved,
         "ram_total_mib": s.ram_total_mib, "ram_available_mib": s.ram_available_mib,
-        "gpus": gpus, "services": s.services,
+        "gpus": gpus, "services": s.services, "outside": s.outside,
     })))
 }
 
@@ -573,6 +573,7 @@ mod tests {
     fn sample() -> Status {
         Status {
             version: "1".into(),
+            outside: vec![],
             gpus: vec![GpuInfo {
                 index: 0,
                 uuid: "GPU-a".into(),

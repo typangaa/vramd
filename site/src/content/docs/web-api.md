@@ -93,10 +93,14 @@ Current machine, GPU, job occupancy and LLM service status.
       "listen": "127.0.0.1:8090",
       "detail": ""
     }
+  ],
+  "outside": [
+    {"gpu": 1, "used_mib": 5120, "name": "blender", "pid": 4242}
   ]
 }
 ```
 
+- `outside` lists programs with more than 512 MiB of a card that vramd did not give them. `name` and `pid` are `null` for another user's program, except for admins.
 - `temp_c` (degrees Celsius) and `power_w` (watts) are `null` when the card or driver does not report them.
 - In `allocations`, a job given whole cards has `vram_mib` set to `0`.
 - Service `state` values: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`, `unavailable`.

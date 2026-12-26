@@ -15,8 +15,20 @@ pub struct Status {
     pub cpus_reserved: u32,
     pub jobs: Vec<Job>,
     pub services: Vec<ServiceStatus>,
+    /// Programs with GPU memory that vramd did not give them.
+    #[serde(default)]
+    pub outside: Vec<Outside>,
     /// Set when the machine could not be probed.
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Outside {
+    pub gpu: u32,
+    pub used_mib: u64,
+    /// Absent for a program of someone else.
+    pub name: Option<String>,
+    pub pid: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

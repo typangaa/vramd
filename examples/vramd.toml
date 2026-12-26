@@ -61,12 +61,13 @@ listen = "127.0.0.1:8090"
 backend = "127.0.0.1:8080"
 health_path = "/health"
 resident = true                # keep loaded while no job waits for its cards
-idle_yield_s = 60              # quiet for this long: batch jobs may take the card
+idle_yield_s = 60              # quiet for this long: a batch job may stop it (GET does not count)
 max_hold_s = 300               # held longer than this: 503 + Retry-After
 drain_timeout_s = 600          # wait this long for in-flight requests
 start_timeout_s = 600
 response_timeout_s = 600       # no response headers by then: 504
 #remote_listen = "192.168.1.10:8090"   # also here, for other machines: always with a key
+#block_paths = ["/unload", "/load"]    # no client may call these, or anything below them
 #auth = "key"                  # for `listen`: "none" or "key"; default "none" in single-user mode
 #backend_key_file = "/etc/vramd/llm.key"   # sent with all vramd asks of the server, which must require it
 # Elastic (all three or none; systemd control): shrink the server
