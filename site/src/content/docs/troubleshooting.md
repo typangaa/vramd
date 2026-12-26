@@ -63,11 +63,11 @@ Common errors and states reported by vramd, why they happen, and how to resolve 
 
 **What to do:** Read the error printed by `vramd admin reload` (or in the journal after `SIGHUP`) and verify with `vramd check-config`. Fix the file soon: the daemon keeps its old settings, but in multi-user mode `vramd-helper` reads `/etc/vramd/config.toml` on every server start or stop. Run `systemctl restart vramd` for restart-only settings.
 
-## Web login link fails or expired
+## The web page does not open or answers 403
 
-**Cause:** Login codes work once and expire after 5 minutes. Sessions are held in memory for 12 hours and are cleared on daemon restart. `vramd web` also refuses when `dashboard = ""` or when another program holds the `dashboard` port.
+**Cause:** `dashboard = ""`, another program holds the port (`vramd status` says so), or the page was opened by a name or address that is not this machine's own.
 
-**What to do:** Run `vramd web` to mint a fresh login link. If `vramd web` fails, verify `[daemon] dashboard` is set and the port is free.
+**What to do:** Open `http://127.0.0.1:8787` on the machine itself, or through `ssh -L 8787:127.0.0.1:8787 HOST` from another one.
 
 ## `run` or `hold` refused in multi-user mode
 
@@ -89,6 +89,6 @@ Common errors and states reported by vramd, why they happen, and how to resolve 
 
 ## Daemon refuses to start after upgrading from 1.x
 
-**Cause:** `jobs.json` still holds unfinished jobs from 1.x, or `[daemon] dashboard` is set to a non-loopback address without `public_url = "https://..."`.
+**Cause:** `jobs.json` still holds unfinished jobs from 1.x, or `[daemon] dashboard` is not a loopback address.
 
-**What to do:** Finish or cancel all 1.x jobs before starting 2.0. If `dashboard` is not on loopback, put a TLS proxy in front and set `public_url` to its `https://` URL, or bind `dashboard` to loopback and use `ssh -L`.
+**What to do:** Finish or cancel all 1.x jobs before starting 2.0. Bind `dashboard` to `127.0.0.1`.

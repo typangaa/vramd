@@ -8,9 +8,8 @@ import { Loaded, RelativeTime, useNow } from './ui.jsx'
 
 const AHEAD_H = 4
 const LEGEND = 4
-const count = (poll) => `${poll.data?.jobs.length ?? 0}${poll.data?.next_before ? '+' : ''}`
 
-export default function Overview({ status, admin }) {
+export default function Overview({ status, names }) {
   const [hours, setHours] = useState('6')
   const [picked, setPicked] = useState(null)
   const nowSec = useNow()
@@ -24,8 +23,7 @@ export default function Overview({ status, admin }) {
         <div>
           <h1>Overview</h1>
           <p className="muted" aria-label="Machine summary">
-            {status.data && `${freeCards(status.data, nowSec, timeline.running.data?.jobs ?? [])} · `}
-            {count(timeline.running)} running, {count(queued)} waiting{admin ? '' : ' (yours)'}
+            {status.data && `${freeCards(status.data, nowSec, timeline.running.data?.jobs ?? [])} · ${status.data.running} running, ${status.data.queued} waiting`}
           </p>
         </div>
         <Choice value={hours} onChange={setHours} options={[['6', '6 hours'], ['24', '24 hours']]} aria-label="Time range" />
@@ -38,7 +36,7 @@ export default function Overview({ status, admin }) {
               <Lanes s={status.data} t={t} queued={queued.data?.jobs ?? []} selected={run?.key} pick={setPicked} />
               <div className="grid items-start gap-4 lg:grid-cols-2">
                 {run && <Run run={run} s={status.data} />}
-                <Waiting jobs={queued.data?.jobs} error={queued.error} more={queued.data?.next_before} admin={admin} />
+                {names && <Waiting jobs={queued.data?.jobs} error={queued.error} more={queued.data?.next_before} />}
               </div>
               <Services services={status.data.services} />
             </div>
@@ -104,7 +102,7 @@ function Lanes({ s, t, queued, selected, pick }) {
                 )}
                 {(s.outside ?? []).filter((p) => p.gpu === gpu.index).map((p, i) => (
                   <span key={p.pid ?? i} className="mt-1 block text-warning">
-                    {p.name ? `${p.name} (pid ${p.pid})` : 'Another user’s program'} uses {size(p.used_mib)} outside vramd
+                    {p.name ? `${p.name} (pid ${p.pid})` : 'A program'} uses {size(p.used_mib)} outside vramd
                   </span>
                 ))}
               </>
@@ -264,7 +262,7 @@ function Run({ run, s }) {
   )
 }
 
-function Waiting({ jobs, error, more, admin }) {
+function Waiting({ jobs, error, more }) {
   const first = [...(jobs ?? [])].sort((a, b) => Number(a.id) - Number(b.id)).slice(0, 8)
   return (
     <Card>
@@ -282,7 +280,7 @@ function Waiting({ jobs, error, more, admin }) {
                   <tr key={j.id}>
                     <th scope="row" className="wrap">
                       <a href={`#/jobs/${encodeURIComponent(j.id)}`}>#{j.id}</a> {j.name}
-                      <span className="muted block text-[13px] font-normal">{j.detail || 'waiting'}{admin ? ` · ${j.user}` : ''}</span>
+                      <span className="muted block text-[13px] font-normal">{j.detail || 'waiting'} · {j.user}</span>
                     </th>
                     <td>{vram(j) === '—' ? '' : `${vram(j)} VRAM, `}{size(j.ram_mib)} RAM</td>
                     <td>{j.estimated_start_at ? hm(j.estimated_start_at) : <span className="muted">No estimate</span>}</td>

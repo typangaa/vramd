@@ -1,4 +1,4 @@
-import { test, expect, login, checkAxe, checkNoOverflow } from './helpers.js'
+import { test, expect, open, checkAxe, checkNoOverflow } from './helpers.js'
 
 const SCREENS = [
   ['overview', '/#/', 'Overview'],
@@ -7,12 +7,11 @@ const SCREENS = [
   ['usage', '/#/usage', 'Usage'],
   ['history', '/#/usage?hours=168&tab=log', 'Usage'],
   ['per-day', '/#/usage?days=30', 'Usage'],
-  ['admin', '/#/admin', 'Admin'],
   ['docs', '/#/docs', 'How it works'],
 ]
 
-test('keyboard path works across skip link, nav, job detail, and cancel dialog escape', async ({ page }) => {
-  await login(page, 'admin')
+test('keyboard path works across skip link, nav and job detail', async ({ page }) => {
+  await open(page)
   await page.keyboard.press('Tab')
   const skip = page.getByRole('button', { name: 'Skip to content' })
   await expect(skip).toBeFocused()
@@ -28,23 +27,12 @@ test('keyboard path works across skip link, nav, job detail, and cancel dialog e
   await jobLink.focus()
   await page.keyboard.press('Enter')
   await expect(page.getByRole('heading', { name: /Job 135/ })).toBeVisible()
-
-  const cancelBtn = page.getByRole('button', { name: 'Cancel job 135' })
-  await cancelBtn.focus()
-  await page.keyboard.press('Enter')
-  await expect(page.getByRole('dialog')).toBeVisible()
-  await page.keyboard.press('Escape')
-  await expect(page.getByRole('dialog')).toHaveCount(0)
 })
 
 for (const theme of ['light', 'dark']) {
   test(`no serious/critical axe violations on every screen (${theme})`, async ({ page }) => {
     await page.goto('/')
     await page.getByRole('radio', { name: theme === 'dark' ? 'Dark' : 'Light' }).click()
-    await expect(page.getByRole('heading', { name: 'Sign in to vramd' })).toBeVisible()
-    await checkAxe(page, `signed-out (${theme})`)
-
-    await login(page, 'admin')
     for (const [name, hash, heading] of SCREENS) {
       await page.goto(hash)
       await expect(page.getByRole('heading', { name: heading })).toBeVisible()
@@ -57,11 +45,6 @@ for (const theme of ['light', 'dark']) {
 for (const width of [360, 768, 1440]) {
   test(`no horizontal overflow at ${width}px on every screen`, async ({ page }) => {
     await page.setViewportSize({ width, height: 844 })
-    await page.goto('/')
-    await expect(page.getByRole('heading', { name: 'Sign in to vramd' })).toBeVisible()
-    await checkNoOverflow(page, width)
-
-    await login(page, 'admin')
     for (const [, hash, heading] of SCREENS) {
       await page.goto(hash)
       await expect(page.getByRole('heading', { name: heading })).toBeVisible()
@@ -73,7 +56,7 @@ for (const width of [360, 768, 1440]) {
 
 test('phone header fits in two rows at 360px', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 900 })
-  await login(page, 'admin')
+  await open(page)
   const rows = await page.evaluate(() => {
     const header = document.querySelector('.site-header')
     const centers = [

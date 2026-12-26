@@ -178,8 +178,6 @@ enum Cmd {
         #[arg(short, long)]
         follow: bool,
     },
-    /// Print a one-time link that logs you in to the web interface.
-    Web,
     /// Check the configuration file: the system one where the system daemon runs.
     CheckConfig {
         #[arg(long)]
@@ -610,12 +608,6 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Cmd::Admin(Admin::Reload) => {
             client::call(&socket, "POST", "/v1/admin/reload", vec![]).await?;
-        }
-        Cmd::Web => {
-            let v: serde_json::Value =
-                client::json(&socket, "POST", "/v1/web/code", Vec::new()).await?;
-            eprintln!("Open this link in your browser within 5 minutes; it works once:");
-            println!("{}", v["url"].as_str().unwrap_or_default());
         }
         Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
         Cmd::CheckConfig { config, system } => {

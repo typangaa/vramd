@@ -16,7 +16,7 @@ for `web/`. For the implemented HTTP API contract, see
   `cargo install` needs no Node. The daemon embeds those three files. It answers
   `GET /favicon.ico` with `204` because there is no icon among the three files
   and a `data:` icon is blocked by the CSP.
-- Keep it small and readable; aim for about 2,500 lines in `web/src/`.
+- Keep it small and readable; aim for about 2,100 lines in `web/src/`.
 
 ## Security rules
 
@@ -26,33 +26,28 @@ for `web/`. For the implemented HTTP API contract, see
   script, not an attribute. Radix's Select, ScrollArea and modal Dialog add
   `<style>` elements and do not work here; use `<select>` and `<dialog>`. Never
   loosen the policy for a component: the tests fail on any violation.
-- Job names, commands, details and logs are untrusted: render as text only. No
+- Job names and details are untrusted: render as text only. No
   `dangerouslySetInnerHTML`.
-- No cookies. The session token lives in `sessionStorage` and is sent as
-  `Authorization: Bearer <token>`.
-- Login: `vramd web` prints `http://127.0.0.1:8787/#code=...`. Read the code from
-  `location.hash`, remove it with `history.replaceState`, exchange it once.
-  Without a token or code, show "run `vramd web` to get a login link" and the
-  docs.
-- Any `401` drops the token and returns to that screen.
-- There is no job submission in the web UI.
+- No login, no cookies, `GET` only: the web UI shows and never changes anything.
+  Never add a request that does, nor commands, directories or logs: any local
+  user or program can read what it shows.
 
 ## Screens
 
 1. **Overview**: lanes on one time axis (6 or 24 hours back, 4 ahead): each GPU with a block for each run (use,
    temperature, power, drained state and reason) and what is planned, RAM and CPU by program; the picked run; the
    oldest waiting jobs; LLM servers. A block narrower than 24 px is for the mouse only: the history log has it too.
-2. **Jobs**: list with state filter and paging in the URL, and a text filter over the loaded page; park and unpark; cancel (with
-   confirm; one job or, from its detail, its whole array); detail with timeline, resources and the reason it waits
-   or ended; a dialog that changes a queued job; log viewer with follow, search, copy and download.
+2. **Jobs**: list with state filter and paging in the URL, and a text filter over the loaded page; detail with
+   timeline, resources and the reason it waits or ended.
 3. **Usage**: VRAM, RAM or CPU by program over 6 hours, 24 hours or 7 days, readable by pointer and by arrow keys;
-   what every program uses now; the history log with peaks; GPU-hours and CPU-hours per day for 7, 30 or 90 days and,
-   for admins, per user with share and fair-share factor. `web/src/timeline.js` does the calculations.
-4. **Admin** (only when `admin` is true): drain (optionally stopping what may be stopped) and resume a GPU.
-5. **Docs** (also without a session): built at build time by `web/build/docs.js`
+   what every program uses now; the history log with peaks; GPU-hours and CPU-hours per day for 7, 30 or 90 days and
+   per user with share and fair-share factor. `web/src/timeline.js` does the calculations.
+4. **Docs**: built at build time by `web/build/docs.js`
    from `site/src/content/docs/*.md`, `SECURITY.md`, `CHANGELOG.md` and
    `examples/vramd.toml`, grouped by `site/sidebar.js`, plus the interactive
    "How it works" view (`web/src/scenarios.js`).
+
+With `web_names = false` there are no jobs, users or programs: totals and LLM servers only.
 
 Must work in light and dark (the system's choice or the user's; colors are the `light-dark()` pairs at the top of
 `web/src/app.css`) and from 360 px wide. `npm test` checks the built

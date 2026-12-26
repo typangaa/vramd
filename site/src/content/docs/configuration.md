@@ -3,7 +3,7 @@ title: Changing the configuration
 description: Reload configuration changes without stopping jobs, and know which settings require a restart.
 ---
 
-Apply most configuration changes live without interrupting running jobs, leases, LLM requests, or web sessions. See [All settings](settings.md) for every key.
+Apply most configuration changes live without interrupting running jobs, leases or LLM requests. See [All settings](settings.md) for every key.
 
 ```sh
 sudo systemctl reload vramd     # single-user: systemctl --user reload vramd
@@ -12,7 +12,7 @@ vramd admin reload              # the same, for admins; SIGHUP also works
 
 The file must exist. It is checked as at startup, and applied as a whole or not
 at all; the command says what was wrong (after a SIGHUP, the journal does).
-Jobs, leases, LLM requests and web sessions go on.
+Jobs, leases and LLM requests go on.
 
 - **Applied at once:** `[limits]`, `[defaults]`, `[headroom]`, everything in
   `[daemon]` but `dashboard`, and the `*_s` times of each `[[service]]`. Lower

@@ -1,11 +1,11 @@
 import { readFileSync, readdirSync } from 'node:fs'
-import { test, expect, login, mock } from './helpers.js'
+import { test, expect, open, mock } from './helpers.js'
 
 const summary = (page) => page.getByLabel('Machine summary')
 const lane = (page, name) => page.locator('.lanes > div', { has: page.getByRole('heading', { name, exact: true }) })
 
 test('overview shows a lane for each card, RAM and CPU, what waits, and the LLM servers', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await expect(page.getByRole('heading', { name: 'Overview' })).toBeVisible()
   await expect(summary(page)).toHaveText('No card free · 3 running, 4 waiting')
   const gpu0 = lane(page, 'GPU 0')
@@ -21,7 +21,7 @@ test('overview shows a lane for each card, RAM and CPU, what waits, and the LLM 
 })
 
 test('picking a block or a legend entry shows that program', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   const card = page.getByLabel('Selected program')
   const block = lane(page, 'GPU 0').getByRole('button', { name: /^oom-run/ })
   await block.click()
@@ -38,7 +38,7 @@ test('picking a block or a legend entry shows that program', async ({ page }) =>
 
 test('[T1] the waiting table shows the 8 oldest by numeric id', async ({ page, request }) => {
   await mock(request, { extra_queued: '12' })
-  await login(page, 'admin')
+  await open(page)
   const ids = page.locator('.waiting tbody a')
   await expect(ids).toHaveCount(8)
   const nums = (await ids.allTextContents()).map((s) => Number(s.slice(1)))
@@ -47,18 +47,15 @@ test('[T1] the waiting table shows the 8 oldest by numeric id', async ({ page, r
   await expect(page.getByRole('link', { name: '8 more' })).toBeVisible()
 })
 
-test('[T2] overview shows 200+ when there are more, and says whose jobs a user sees', async ({ page, request }) => {
+test('[T2] overview counts every job, also beyond one page', async ({ page, request }) => {
   await mock(request, { extra_queued: '205', extra_running: '205' })
-  await login(page, 'admin')
-  await expect(summary(page)).toContainText('200+ running, 200+ waiting')
-  await page.getByRole('button', { name: 'Log out' }).click()
-  await login(page, 'alice')
-  await expect(summary(page)).toContainText('waiting (yours)')
+  await open(page)
+  await expect(page.getByLabel('Machine summary')).toContainText('208 running, 209 waiting')
 })
 
 test('[T3] a card with more than 1024 MiB used outside vramd is not free', async ({ page, request }) => {
   await mock(request, { no_services: '1', no_jobs: '1', unknown_vram: '6144' })
-  await login(page, 'admin')
+  await open(page)
   await expect(summary(page)).toContainText('No card free')
   await expect(lane(page, 'GPU 0').getByRole('button', { name: /^blender/ })).toBeVisible()
   await mock(request, { unknown_vram: '1024' })
@@ -68,7 +65,7 @@ test('[T3] a card with more than 1024 MiB used outside vramd is not free', async
 
 test('overview and usage work with no cards, services, jobs or measurements', async ({ page, request }) => {
   await mock(request, { no_gpus: '1', no_services: '1', no_jobs: '1', unmeasured: '1' })
-  await login(page, 'admin')
+  await page.goto('/')
   await expect(page.getByText('No GPUs detected. vramd schedules CPU and RAM only.')).toBeVisible()
   await expect(page.getByText('No services configured.')).toBeVisible()
   await expect(page.getByText('No jobs waiting.')).toBeVisible()
@@ -78,7 +75,7 @@ test('overview and usage work with no cards, services, jobs or measurements', as
 })
 
 test('usage shows each program over time, now and in the history log', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await page.goto('/#/usage')
   const now = page.getByLabel('Programs using the machine now')
   await expect(now.locator('tr', { hasText: 'render-a' })).toContainText('GPU 018.0 GiB6.4 GiB2.4 cores')
@@ -118,7 +115,7 @@ test('[T5] banners distinguish network loss, HTTP error, and stopped polling wit
   guard.allowHttp(503)
   guard.allowHttp(404)
   guard.allowNetworkError()
-  await login(page, 'admin')
+  await open(page)
   await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
 
   // Network abort on Overview -> Jobs -> Job detail
@@ -151,7 +148,7 @@ test('[T5] banners distinguish network loss, HTTP error, and stopped polling wit
 
 test('[T10] usage 90-day page height stays compact at 1440x900', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await login(page, 'admin')
+  await open(page)
   await page.goto('/#/usage?days=90')
   await expect(page.getByRole('heading', { name: 'GPU-hours per day' })).toBeVisible()
   const scrollHeight = await page.evaluate(() => document.documentElement.scrollHeight)
@@ -159,7 +156,7 @@ test('[T10] usage 90-day page height stays compact at 1440x900', async ({ page }
 })
 
 test('[T11] usage charts have one tab stop, arrow/Home/End navigation, and round axis ticks', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await page.goto('/#/usage?days=30')
   await expect(page.getByRole('heading', { name: 'GPU-hours per day' })).toBeVisible()
   await expect(page.getByRole('heading', { name: 'CPU-hours per day' })).toBeVisible()
@@ -191,8 +188,8 @@ test('[T11] usage charts have one tab stop, arrow/Home/End navigation, and round
   await expect(readout).toHaveText(firstText)
 })
 
-test('usage screen supports period URL navigation and admin sortable table', async ({ page }) => {
-  await login(page, 'admin')
+test('usage screen supports period URL navigation and sortable table', async ({ page }) => {
+  await open(page)
   await page.getByRole('link', { name: 'Usage' }).click()
   await expect(page.getByRole('heading', { name: 'Usage' })).toBeVisible()
 
@@ -214,7 +211,7 @@ test('usage screen supports period URL navigation and admin sortable table', asy
   await expect(page.getByRole('link', { name: 'More in docs' })).toHaveAttribute('href', '#/docs/limits-and-fair-share')
 })
 
-test('docs work signed out, search filters pages, and how-it-works steps work', async ({ page }) => {
+test('docs search filters pages, and how-it-works steps work', async ({ page }) => {
   await page.goto('/#/docs')
   await expect(page.getByRole('heading', { name: 'How it works' })).toBeVisible()
   await page.getByRole('button', { name: 'Next step' }).click()

@@ -7,8 +7,8 @@
 # dashboard address or a [[service]] other than its timeouts: those need a restart.
 
 [daemon]
-dashboard = "127.0.0.1:8787"   # web interface and /metrics; "" disables
-#public_url = "https://gpu.example.org"   # needed if dashboard is not on loopback
+dashboard = "127.0.0.1:8787"   # web interface (view only, no login) and /metrics; "" disables
+web_names = true               # false: the web shows totals, without jobs, users and programs
 grace_s = 30                   # between SIGTERM and SIGKILL
 pin_cpus = false               # give each job its own CPU cores
 history_days = 30              # ended jobs and logs older than this go; 0 keeps them

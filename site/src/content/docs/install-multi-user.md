@@ -65,8 +65,8 @@ How it behaves:
 
 - The kernel says who is asking. You see and act on your own jobs. Others'
   running jobs show as occupancy only (cards, VRAM, RAM, CPUs, state), and
-  acting on their id answers `no such job`. The web interface applies the same
-  rules.
+  acting on their id answers `no such job`. The web interface
+  shows the names of all jobs to every local user unless `[daemon] web_names = false`.
 - Admins are root and the members of `admin_group` (none by default). They see
   everything, cancel any job, use `--priority` above 0, drain cards, reload the
   configuration and back up the database. Root and system accounts cannot submit jobs.

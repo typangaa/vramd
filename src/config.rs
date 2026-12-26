@@ -294,10 +294,11 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Daemon {
-    /// Where the web interface and metrics listen. Empty disables them.
+    /// Where the web interface and metrics listen: on loopback, for they have no
+    /// login. Empty disables them.
     pub dashboard: String,
-    /// `https://...` of a TLS proxy in front; required unless `dashboard` is on loopback.
-    pub public_url: String,
+    /// Show jobs, users and programs in the web interface; else only totals.
+    pub web_names: bool,
     /// Time a job gets between SIGTERM and SIGKILL.
     pub grace_s: u64,
     /// Give each job its own CPU cores.
@@ -318,7 +319,7 @@ impl Default for Daemon {
     fn default() -> Self {
         Self {
             dashboard: "127.0.0.1:8787".into(),
-            public_url: String::new(),
+            web_names: true,
             grace_s: 30,
             pin_cpus: false,
             history_days: 30,
@@ -576,8 +577,8 @@ impl Config {
             || host
                 .parse::<std::net::IpAddr>()
                 .is_ok_and(|a| a.is_loopback());
-        if !d.dashboard.is_empty() && !local && !d.public_url.starts_with("https://") {
-            bail!("dashboard {host:?} is not on loopback: set public_url to the https:// address of a TLS proxy");
+        if !d.dashboard.is_empty() && !local {
+            bail!("dashboard {host:?} is not on loopback, and the web interface has no login");
         }
         let mut names = std::collections::BTreeSet::new();
         let mut listens = std::collections::BTreeSet::new();
@@ -677,16 +678,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_web_port_leaves_loopback_only_behind_a_proxy() {
-        let on = |a: &str, url: &str| {
-            Config::parse(&format!("[daemon]\ndashboard='{a}'\npublic_url='{url}'"))
-        };
+    fn the_web_port_stays_on_loopback() {
+        let on = |a: &str| Config::parse(&format!("[daemon]\ndashboard='{a}'"));
         for ok in ["127.0.0.1:8787", "localhost:1", "[::1]:8787", ""] {
-            assert!(on(ok, "").is_ok(), "{ok}");
+            assert!(on(ok).is_ok(), "{ok}");
         }
-        assert!(on("0.0.0.0:8787", "").is_err());
-        assert!(on("10.0.0.2:8787", "http://x").is_err());
-        assert!(on("0.0.0.0:8787", "https://vramd.example").is_ok());
+        assert!(on("0.0.0.0:8787").is_err() && on("10.0.0.2:8787").is_err());
     }
 
     #[test]

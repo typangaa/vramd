@@ -8,40 +8,16 @@ Implemented by [`src/web.rs`](https://github.com/typangaa/vramd/blob/main/src/we
 ## Conventions and security
 
 - Bodies are JSON. Sizes are in MiB. Times are Unix seconds.
-- Errors from the daemon are `{"error": "text"}` with status `400`, `401`, `403`, `404` or `409`.
-- Requests that fail to parse (for example `state=bogus` or invalid content type) return `400` or `415` with a plain-text body.
-- There are no cookies and no CORS headers. No `Origin` check is used because browsers send nothing automatically and other sites cannot read responses or send the bearer token.
-- Only loopback host names (`127.0.0.1`, `localhost`, `[::1]`), the configured `dashboard` host (when not `0.0.0.0` or `[::]`), and the `public_url` host are accepted. Foreign `Host` headers receive `403`.
+- Errors from the daemon are `{"error": "text"}` with status `400` or `404`.
+- All requests are `GET`; there is no login and nothing to change. Requests that fail to parse (for example `state=bogus`) return `400` with a plain-text body.
+- There are no cookies and no CORS headers, so other sites cannot read responses.
+- Only loopback host names (`127.0.0.1`, `localhost`, `[::1]`) and the configured `dashboard` address are accepted. Foreign `Host` headers receive `403`.
 - Responses include `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store`.
 - `GET /favicon.ico` returns `204`.
-- A non-admin sees only their own jobs. In `GET /api/status`, other users' allocations have `job_id`, `user` and `label` set to `null`. Acting on or reading another user's job returns `404`.
-- Unknown job ids and unknown GPU cards return `404`.
-
-## Authentication
-
-A login code is created on the daemon's Unix control socket by `POST /v1/web/code` (what `vramd web` runs). It is valid for 5 minutes and can be used once.
-
-Exchanging the code returns a 12-hour bearer token. Send it as `Authorization: Bearer <token>`. Codes and tokens are stored in memory only, keyed by their SHA-256 hash; a daemon restart logs everyone out.
+- With `[daemon] web_names = false`, allocations have `job_id`, `user` and `label` set to `null`, job lists are empty, every job id returns `404`, and programs are summed as `other`.
+- Unknown job ids return `404`.
 
 ## Endpoints
-
-### `POST /api/session`
-
-Exchange a one-time login code for a session token. Request body: `{"code": "..."}`.
-
-```json
-{"token": "...", "user": "alice", "uid": 1000, "admin": false, "expires_at": 1797000000}
-```
-
-A wrong, used or expired code returns `401`.
-
-### `GET /api/session`
-
-Returns the current session object with `"token": null`. Requires a valid bearer token (`401` otherwise).
-
-### `DELETE /api/session`
-
-Logs out by deleting the current session and returns `{}`. Requires a valid bearer token.
 
 ### `GET /api/status`
 
@@ -49,6 +25,9 @@ Current machine, GPU, job occupancy and LLM service status.
 
 ```json
 {
+  "names": true,
+  "running": 1,
+  "queued": 0,
   "version": "2.0.0",
   "error": null,
   "cpus": 48,
@@ -100,12 +79,13 @@ Current machine, GPU, job occupancy and LLM service status.
 }
 ```
 
-- `outside` lists programs with more than 512 MiB of a card that vramd did not give them. `name` and `pid` are `null` for another user's program, except for admins.
+- `names` is `web_names`. `running` and `queued` count all jobs in that state.
+- `outside` lists programs with more than 512 MiB of a card that vramd did not give them. `name` and `pid` are `null` without `web_names`.
 - `temp_c` (degrees Celsius) and `power_w` (watts) are `null` when the card or driver does not report them.
 - In `allocations`, a job given whole cards has `vram_mib` set to `0`.
 - Service `state` values: `stopped`, `starting`, `running`, `draining`, `resizing`, `stopping`, `unavailable`.
 - `vram_mib` is what the service is configured to use per card; `current_mib` is what it holds now on the card where that is most (lower while an elastic service is shrunk, and `0` when stopped).
-- `detail` for services is populated only for admins; non-admins receive `""`.
+- `detail` for services is `""` without `web_names`.
 
 ### `GET /api/jobs?state=&before=<id>&limit=50`
 
@@ -156,41 +136,7 @@ List jobs, newest first. `limit` defaults to `50` and is clamped to `1..=200`.
 
 ### `GET /api/jobs/{id}`
 
-Takes a numeric job id. Returns one job object plus `"cmd": ["python", "x.py"]` and `"cwd": "/home/alice"`. Returns `404` for unknown ids or another user's job.
-
-### `POST /api/jobs/{id}/cancel?array=true`
-
-Cancels job `{id}` and returns `{}`. Returns `409` if the job has already ended and `404` for unknown ids or another user's job.
-
-With `array=true` (optional), cancels every unfinished task of the array that `{id}` leads or belongs to; returns `400` if `{id}` is not part of an array.
-
-### `POST /api/jobs/{id}/edit?array=true`
-
-Changes queued job `{id}` and returns `{}`. The body names what to change; what is left out stays:
-
-```json
-{"parked": true, "gpus": {"any": 1}, "vram_mib": 12288, "ram_mib": 32768, "cpus": 8, "time_s": 10800, "priority": -1}
-```
-
-- `parked`: `true` keeps it from starting, `false` lets it go (`403` if an admin parked it and you are none).
-- `gpus`: `{"any": 2}`, `{"pinned": [0, 1]}` or `"none"`. `vram_mib` is per card; `0` asks for whole cards.
-- Returns `400` with the reason for what the machine or the owner's limits do not allow, `409` if the job has started or ended, `404` for unknown ids or another user's job.
-
-With `array=true` (optional), changes every queued task of its array, or none if one is refused.
-
-### `GET /api/jobs/{id}/log?offset=<bytes>`
-
-Returns a piece of a submitted job's log, cut on a UTF-8 character boundary.
-
-```json
-{"data": "frame 1\nframe 2\n", "next_offset": 16, "eof": false}
-```
-
-- Without `offset`, returns the last 64 KiB starting on a character boundary.
-- A job that has not started returns `{"data": "", "next_offset": 0, "eof": false}`.
-- Jobs that are not `submit` have no log and return `400`.
-- Unknown ids and other users' jobs return `404`.
-- Poll with `next_offset` until `eof` is `true`.
+Takes a numeric job id. Returns one job object as above. Commands, directories and logs are not available here: use `vramd logs ID`.
 
 ### `GET /api/timeline?hours=24`
 
@@ -215,7 +161,7 @@ What each program held over the last `6`, `24` (default) or `168` hours, and hol
 - `kind`: `job` (jobs of one name are one program), `service` (an LLM server that is a systemd unit), `outside` (a program that vramd did not start, by the name of its file) or `other` (the rest, including shared memory and the system's own).
 - `vram_mib` is keyed by card. `cpu_milli` is in thousandths of a core.
 - In `now`, `job` is a job object as in the list above without `peak`, or `null` for other kinds.
-- A non-admin gets their own jobs, the services, and everything else summed as `other`.
+- Without `web_names`: the services, and everything else summed as `other`.
 
 ### `GET /api/usage?days=30`
 
@@ -228,24 +174,10 @@ Aggregated GPU-hours and CPU-hours. `days` defaults to `30` and is clamped to `1
 }
 ```
 
-- `users` includes users with usage in the requested window. A non-admin gets only their own entry.
+- `users` includes users with usage in the requested window. It is empty without `web_names`.
 - `share` is the configured fair-share weight.
 - `fair_factor` is the factor `vramd why` uses (usage decayed with a 7-day half-life, regardless of `days`).
 
-### `POST /api/gpus/{gpu}/drain`
-
-Admin only (`403` otherwise; `404` if `{gpu}` does not match a card). Request body: `{"reason": "fan", "preempt": false}`.
-
-Running jobs are not stopped unless `"preempt": true`: then LLM servers on the card are stopped once their requests finish and preemptible jobs are told to leave (`--requeue` ones queue again).
-
-- Without `preempt`: returns `{}`.
-- With `"preempt": true`: returns `{"left": [{"id": "123", "user": "alice", "name": "train"}]}` naming jobs left to finish.
-- An empty `reason` keeps the reason of an earlier drain.
-
-### `POST /api/gpus/{gpu}/resume`
-
-Admin only. Resumes scheduling on `{gpu}` and returns `{}`.
-
 ### `GET /metrics`
 
-Prometheus text exposition format with machine totals (no user or job names). Needs no login, but answers only to a loopback `Host` (`403` otherwise).
+Prometheus text exposition format with machine totals (no user or job names).

@@ -34,5 +34,5 @@ swait "$(ssubmit alice --no-gpu -- true)" done
 pkill -u bob -f hold.py
 free() { status=$(sys alice status) && ! grep -q '^ERROR' <<<"$status"; }
 wait_for "the ports to be ours" free
-[[ $(sys alice web 2>/dev/null) == http://127.0.0.1:8788/#code=* ]] || fail "no link"
+curl -sf http://127.0.0.1:8788/api/status >/dev/null || fail "no web interface"
 eq "the gate answers" "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8820/v1/x)" 401
