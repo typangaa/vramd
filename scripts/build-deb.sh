@@ -43,6 +43,9 @@ install -D -m 644 "$root/examples/vramd.toml" "$doc/examples/vramd.toml"
 install -D -m 644 "$root/packaging/vramd.service" "$doc/examples/vramd-user.service"
 install -D -m 644 "$root/packaging/system/vramd-modprobe.conf" "$doc/examples/vramd-modprobe.conf"
 
+# The Claude Code plugin. Users turn it on themselves, see postinst.
+(cd "$root" && find .claude-plugin plugins -type f -exec install -D -m 644 '{}' "$pkg/usr/share/vramd/{}" ';')
+
 mkdir -p "$pkg/DEBIAN"
 for script in postinst prerm postrm; do
     install -m 755 "$root/packaging/debian/$script" "$pkg/DEBIAN/$script"
