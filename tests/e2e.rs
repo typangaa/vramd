@@ -2843,7 +2843,7 @@ fn watchdog_of(unit: &str) -> Duration {
 
 #[test]
 fn a_stuck_scheduling_loop_stops_feeding_the_watchdog() {
-    let (d, socket) = watched(&[]);
+    let (mut d, socket) = watched(&[]);
     assert_eq!(said(&socket).unwrap(), "WATCHDOG=1");
     // Reading a FIFO that nobody writes to never ends.
     let fifo = d.path("fifo");
@@ -2853,8 +2853,9 @@ fn a_stuck_scheduling_loop_stops_feeding_the_watchdog() {
         .unwrap()
         .success());
     std::fs::rename(fifo, d.path("probe.json")).unwrap();
+    // Longer than an idle daemon waits between two looks.
     socket
-        .set_read_timeout(Some(Duration::from_secs(4)))
+        .set_read_timeout(Some(Duration::from_secs(8)))
         .unwrap();
     let start = Instant::now();
     while said(&socket).is_some() {
@@ -2862,6 +2863,14 @@ fn a_stuck_scheduling_loop_stops_feeding_the_watchdog() {
     }
     // The rest of the daemon is alive: only the loop is stuck.
     assert!(d.status().is_some());
+    // Nor does the read hold up a stop.
+    let pid = d.child.id().to_string();
+    assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    let start = Instant::now();
+    while d.child.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(10), "still there");
+        pause(50);
+    }
 }
 
 #[test]

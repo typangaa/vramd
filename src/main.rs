@@ -679,6 +679,7 @@ fn main() -> ExitCode {
     if matches!(cli.command, Cmd::Daemon { .. } | Cmd::Helper { .. }) {
         vramd::daemon::own_notify_socket();
     }
+    let daemon = matches!(cli.command, Cmd::Daemon { .. });
     let mut runtime = tokio::runtime::Builder::new_multi_thread();
     // `vramd status | head` ends quietly, not with a panic. Servers must get an
     // error instead. A job's disposition is set by the exec in job-exec.
@@ -698,7 +699,12 @@ fn main() -> ExitCode {
         });
     }
     let runtime = runtime.enable_all().build().expect("start the runtime");
-    match runtime.block_on(dispatch(cli)) {
+    let end = runtime.block_on(dispatch(cli));
+    if daemon {
+        // A read that hangs must not hold up a restart.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+    match end {
         Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
         Err(e) => {
             eprintln!("vramd: {e:#}");

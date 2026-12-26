@@ -54,6 +54,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   the jobs in its way have time limits.
 - GPU temperature and power draw in `status --json`, `/metrics` and the web
   interface.
+- The daemon ends within 5 seconds of being told to, even if a read of the
+  machine's state hangs.
 - systemd watchdog: the units are `Type=notify`, and a daemon whose scheduling
   loop stops is restarted.
 - Debian package (`scripts/build-deb.sh`, attached to releases).
