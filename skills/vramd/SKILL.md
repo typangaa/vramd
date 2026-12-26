@@ -25,14 +25,14 @@ queued and running (`detail` says why a job waits or how it ended).
 
 | Work | Command |
 |---|---|
-| Light on RAM, finishes within your tool timeout | `vramd run --vram 8G -- CMD` |
-| Heavy on RAM or CPU, however short | `vramd submit --no-gpu --ram 60G --cpus 16 --name NAME -- CMD` |
+| Finishes within your tool timeout | `vramd run --vram 8G -- CMD` |
+| Heavy on RAM or CPU, no GPU | the same with `--no-gpu --ram 60G --cpus 16` |
 | Long, or should outlive your session | `id=$(vramd submit --vram 20G --name NAME -- CMD)` |
 | A person wants a card for themselves | `vramd hold --gpu 1` (only when they ask) |
 
-- `run` keeps the command in your terminal's cgroup: if it causes memory pressure,
-  systemd-oomd can kill the terminal and every session in it. A submitted job has
-  a unit of its own.
+- Do not start heavy work directly in the terminal: under memory pressure
+  systemd-oomd can kill the terminal and every session in it. `run` and `submit`
+  both give the command a unit of its own.
 - `--vram` is per card. Say what the job really needs, with some margin. Without
   it the job waits for a completely empty card.
 - Set `--ram` and `--cpus` when the job needs more than the defaults. They are
