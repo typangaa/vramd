@@ -43,8 +43,11 @@ queued and running (`detail` says why a job waits or how it ended).
   (`$VRAMD_ARRAY_INDEX`) two at a time. Each task is a job of its own, with ids
   counting up from the one printed; `cancel` ends one task, `cancel --array ID`
   all unfinished ones, and `wait --array` waits for all.
-- `--time 2h` sets a time limit; the job is stopped when it ends (state
-  `timeout`). A user's limits may refuse a request: read the message.
+- Give each job a `--time`, about twice what you expect (`--time 2h`): it is
+  stopped at the limit (state `timeout`). A short job may pass a larger waiting
+  one only when vramd knows when the jobs ahead end; otherwise even a 1 GB job
+  waits behind them. Leave it out if you cannot estimate the time. A user's
+  limits may refuse a request: read the message.
 - `--requeue` (submit) for work that can restart from a checkpoint. If saving
   one after SIGTERM takes more than 30 s, say so with `--grace 5m` (10m at most
   unless the admin allows more); do not ask for more than saving needs.
