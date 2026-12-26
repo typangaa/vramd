@@ -1651,11 +1651,13 @@ fn elastic_on(room: &'static [u64], mood: Mood) -> (Daemon, Llm, String) {
     let cards: Vec<usize> = (0..room.len()).collect();
     let config = format!(
         "{PLAIN}\n[[service]]\nname = 'llm'\ngpus = {cards:?}\nvram = '{FULL}M'\nlisten = '{listen}'\n\
+         remote_listen = '{}'\n\
          backend = '{backend}'\nresident = true\nidle_yield_s = 1\nmax_hold_s = 60\n\
          control = {{ systemd = 'llm.service' }}\nmin_vram = '6000M'\n\
          backend_key_file = 'llm.key'\n\
          resize = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":{{free_mib}}}}' }} }}\n\
-         restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n"
+         restore = {{ http = {{ path = '/v1/vram', body = '{{\"reserve_mib\":null}}' }} }}\n",
+        free_port().replace("127.0.0.1", "0.0.0.0")
     );
     let tools = [("systemd-run", SYSTEMD_RUN), ("systemctl", SYSTEMCTL)];
     let dir = tempfile::tempdir().unwrap();
@@ -1731,6 +1733,48 @@ fn a_job_fits_by_shrinking_and_the_server_grows_back() {
     assert_eq!(control_log(&d), "");
     let log = std::fs::read_to_string(d.path("daemon.log")).unwrap();
     assert!(!log.contains("llm-key"), "{log}");
+}
+
+/// The same server on two addresses: for this machine without keys, and for
+/// others with one.
+#[test]
+fn other_machines_need_a_key_where_this_one_does_not() {
+    let (mut d, _llm, listen) = elastic(Mood::Works);
+    let both = d.status().unwrap()["services"][0]["listen"].to_string();
+    let port = both.trim_matches('"').rsplit(':').next().unwrap();
+    let port: u16 = port.parse().unwrap();
+    let remote = |path: &str, key: &str| web(port, "gpu-box.lan", "GET", path, key, "").0;
+    let key = d.output(&["key", "new"]).1;
+    let key = key.trim();
+    let answers = |remote: &dyn Fn(&str, &str) -> String| {
+        assert!(through(&listen, "/v1/x")
+            .join()
+            .unwrap()
+            .contains(" 200 OK"));
+        assert!(remote("/v1/x", "").starts_with("HTTP/1.1 401"));
+        assert!(remote("/v1/x", "vk_0").starts_with("HTTP/1.1 401"));
+        assert!(remote("/v1/x", key).starts_with("HTTP/1.1 200"));
+        assert!(remote("/v1/vram", key).starts_with("HTTP/1.1 403"));
+        assert!(remote("/health", "").starts_with("HTTP/1.1 200"));
+    };
+    answers(&remote);
+    // Both keep the server busy, and both are held while it shrinks.
+    std::thread::scope(|t| {
+        let flying = t.spawn(|| remote("/slow", key));
+        d.until("in flight", |s| s["services"][0]["in_flight"] == 1);
+        let id = job_beside(&d, 2);
+        d.until("resizing", |s| s["services"][0]["state"] == "resizing");
+        let held = t.spawn(|| remote("/v1/x", key));
+        let local = through(&listen, "/v1/x");
+        d.until("held", |s| s["services"][0]["waiting"] == 2);
+        assert!(flying.join().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(held.join().unwrap().starts_with("HTTP/1.1 200"));
+        assert!(local.join().unwrap().starts_with("HTTP/1.1 200"));
+        d.job_state(id, "done");
+    });
+    d.restart("-KILL");
+    d.until("back", |s| s["services"][0]["state"] == "running");
+    answers(&remote);
 }
 
 #[test]

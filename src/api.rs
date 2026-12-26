@@ -510,16 +510,27 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         let access = crate::gate::Access {
             keys: cfg.keyed(daemon.system()).then(|| daemon.keys.clone()),
             backend_key: cfg.backend_key.clone(),
+            ..Default::default()
         };
-        let reserved = [&cfg.resize, &cfg.restore]
+        let remote = crate::gate::Access {
+            keys: Some(daemon.keys.clone()),
+            ..access.clone()
+        };
+        let reserved: Vec<_> = [&cfg.resize, &cfg.restore]
             .into_iter()
             .flatten()
             .filter_map(|h| h.path_prefix())
             .collect();
-        listen(&daemon, cfg.listen, move |tcp| {
-            crate::gate::serve(tcp, cfg.backend, handle, cfg.health_path, reserved, access)
-        })
-        .await;
+        let addresses = [(Some(cfg.listen), access), (cfg.remote_listen, remote)];
+        for (addr, access) in addresses {
+            let Some(addr) = addr else { continue };
+            let (backend, health) = (cfg.backend.clone(), cfg.health_path.clone());
+            let (handle, reserved) = (handle.clone(), reserved.clone());
+            listen(&daemon, addr, move |tcp| {
+                crate::gate::serve(tcp, backend, handle, health, reserved, access)
+            })
+            .await;
+        }
     }
 
     tokio::spawn(daemon.clone().run());

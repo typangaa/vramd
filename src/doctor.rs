@@ -280,6 +280,12 @@ fn backend_checks(r: &mut Report, config: &Config, system: bool) {
         .map(|p| std::fs::read_to_string(p).unwrap_or_default())
         .concat();
     for s in &config.services {
+        if !system && s.open_to_all(false) {
+            r.warn(format!(
+                "service {:?} answers other machines on {} without a key: set auth = \"key\"",
+                s.name, s.listen
+            ));
+        }
         let port = s.backend.rsplit(':').next().and_then(|p| p.parse().ok());
         if port.is_some_and(|p| exposed(&tcp, p)) {
             let text = format!(

@@ -26,6 +26,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - `run --grace` and `submit --grace`: how long one job has between SIGTERM and
   SIGKILL, up to `[limits] max_grace` (10 minutes by default, at most 1 hour).
 - `vramd cancel --array` cancels a whole job array, also from the web interface.
+- LLM servers: `remote_listen` is a second address for clients on other machines
+  that always needs a key, while `listen` on loopback can do without.
 - `vramd park` and `unpark` keep a queued job from starting, `vramd edit` changes
   what it asks for, its time limit or priority, without losing its place; for one
   job or a whole array, also from the web interface.

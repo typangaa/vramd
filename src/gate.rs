@@ -26,9 +26,12 @@ pub fn hash_key(key: &str) -> String {
     format!("{:x}", Sha256::digest(key.as_bytes()))
 }
 
+#[derive(Clone, Default)]
 pub struct Access {
     pub keys: Option<Keys>,
     pub backend_key: Option<HeaderValue>,
+    /// Requests per user, over all addresses of the service.
+    pub counts: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 struct Slot(Option<(Arc<Gate>, u32)>);
@@ -36,7 +39,13 @@ struct Slot(Option<(Arc<Gate>, u32)>);
 impl Drop for Slot {
     fn drop(&mut self) {
         if let Some((gate, uid)) = &self.0 {
-            *gate.counts.lock().expect("lock").entry(*uid).or_default() -= 1;
+            *gate
+                .access
+                .counts
+                .lock()
+                .expect("lock")
+                .entry(*uid)
+                .or_default() -= 1;
         }
     }
 }
@@ -51,7 +60,6 @@ struct Gate {
     /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
     access: Access,
-    counts: Mutex<HashMap<u32, usize>>,
 }
 
 impl Gate {
@@ -66,7 +74,7 @@ impl Gate {
         let Some(uid) = keys.read().expect("lock").get(&hash).copied() else {
             return Err(error(StatusCode::UNAUTHORIZED, "a key is needed (Bearer)"));
         };
-        let mut counts = self.counts.lock().expect("lock");
+        let mut counts = self.access.counts.lock().expect("lock");
         let n = counts.entry(uid).or_default();
         if *n >= MAX_PER_USER {
             return Err(error(StatusCode::TOO_MANY_REQUESTS, "too many requests"));
@@ -101,7 +109,6 @@ pub async fn serve(
             .collect(),
         client,
         access,
-        counts: Mutex::default(),
     });
     axum::serve(listener, Router::new().fallback(proxy).with_state(gate)).await
 }

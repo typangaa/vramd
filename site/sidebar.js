@@ -48,6 +48,7 @@ export const SIDEBAR = [
       { id: 'llm-servers', label: 'LLM servers' },
       { id: 'elastic-vram', label: 'Elastic VRAM' },
       { id: 'gate-keys', label: 'Gate keys' },
+      { id: 'llm-remote-clients', label: 'Clients on other machines' },
       { id: 'llm-servers-multi-user', label: 'Multi-user LLM servers' },
     ],
   },
