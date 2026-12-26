@@ -1,0 +1,5 @@
+{
+  "name": "vramd",
+  "description": "Run GPU and heavy CPU/RAM work through vramd, and keep a memory-hungry command from taking the terminal down",
+  "homepage": "https://github.com/typangaa/vramd"
+}

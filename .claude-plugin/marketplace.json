@@ -1,0 +1,12 @@
+{
+  "name": "vramd",
+  "description": "vramd for Claude Code",
+  "owner": { "name": "vramd maintainers" },
+  "plugins": [
+    {
+      "name": "vramd",
+      "source": "./plugins/vramd",
+      "description": "Run GPU and heavy CPU/RAM work through vramd, and keep a memory-hungry command from taking the terminal down"
+    }
+  ]
+}

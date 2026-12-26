@@ -36,4 +36,5 @@ if [ -d /run/systemd/system ]; then
         fi
     done
 fi
+echo "vramd: for Claude Code, each user can run: claude plugin install vramd --marketplace /usr/share/vramd"
 exit 0

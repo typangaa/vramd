@@ -6,6 +6,7 @@ as() {
     shift
     runuser -u "$user" -- env HOME="/home/$user" USER="$user" \
         XDG_RUNTIME_DIR="/run/user/$(id -u "$user")" \
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u "$user")/bus" \
         VRAMD_SOCKET="/run/user/$(id -u "$user")/vramd.sock" \
         PATH="/home/$user/.local/bin:/usr/local/bin:/usr/bin:/bin" \
         sh -c 'cd && exec "$@"' sh "$@"
