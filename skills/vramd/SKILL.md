@@ -1,6 +1,6 @@
 ---
 name: vramd
-description: Run GPU work through the vramd scheduler instead of starting it directly. Use before any command that loads a model or otherwise needs GPU memory (training, inference, rendering, benchmarks) on a machine where `vramd status` works, and when asked to check, queue, cancel or read the log of a GPU job.
+description: Run GPU work and heavy CPU/RAM work through the vramd scheduler instead of starting it directly. Use before any command that loads a model, needs GPU memory (training, inference, rendering, benchmarks) or needs many cores or more than about 8 GB of RAM (Blender builds and bakes, large arrays), on a machine where `vramd status` works, and when asked to check, queue, cancel or read the log of a GPU job.
 ---
 
 # vramd
@@ -25,10 +25,14 @@ queued and running (`detail` says why a job waits or how it ended).
 
 | Work | Command |
 |---|---|
-| Finishes within your tool timeout | `vramd run --vram 8G -- CMD` |
+| Light on RAM, finishes within your tool timeout | `vramd run --vram 8G -- CMD` |
+| Heavy on RAM or CPU, however short | `vramd submit --no-gpu --ram 60G --cpus 16 --name NAME -- CMD` |
 | Long, or should outlive your session | `id=$(vramd submit --vram 20G --name NAME -- CMD)` |
 | A person wants a card for themselves | `vramd hold --gpu 1` (only when they ask) |
 
+- `run` keeps the command in your terminal's cgroup: if it causes memory pressure,
+  systemd-oomd can kill the terminal and every session in it. A submitted job has
+  a unit of its own.
 - `--vram` is per card. Say what the job really needs, with some margin. Without
   it the job waits for a completely empty card.
 - Set `--ram` and `--cpus` when the job needs more than the defaults. They are
