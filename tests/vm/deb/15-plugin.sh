@@ -20,6 +20,8 @@ eq "exit code" "$code" 7
 out=$(in_unit vramd-job-1) || true
 [[ $out == */vramd-job-1.service ]] || fail "in a user mode job: $out"
 id=$(ssubmit alice --no-gpu -- bash -c "$command")
-swait "$id" failed
+code=0
+sys alice wait "$id" || code=$?
+eq "exit code of the job" "$code" 7
 out=$(sys alice logs "$id")
 [[ $out == */vramd-job-$id.service* ]] || fail "in a system mode job: $out"
