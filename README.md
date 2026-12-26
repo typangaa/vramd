@@ -99,6 +99,7 @@ partitions, QOS, accounting databases, MIG/MPS, or batch scripts; see
 ## Development
 
 ```sh
+scripts/check.sh                                   # what CI checks; --vm adds the VM tests
 cargo test                                         # no GPU needed
 tests/vm/run.sh                                    # VM: systemd, multi-user, .deb
 scripts/line-budget.sh

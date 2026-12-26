@@ -4,6 +4,7 @@ description: Run tests, build the docs site and web UI, and configure developmen
 ---
 
 ```sh
+scripts/check.sh          # what CI checks, side by side; --vm adds the VM tests
 cargo test                # no GPU needed
 tests/vm/run.sh           # in a VM: systemd, several users, reboot, the .deb
 scripts/line-budget.sh
