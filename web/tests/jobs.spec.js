@@ -1,7 +1,7 @@
-import { test, expect, login, checkAxe, checkNoOverflow } from './helpers.js'
+import { test, expect, open } from './helpers.js'
 
 test('state filter, paging via URL, back button, and text filter work', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await page.getByRole('link', { name: 'Jobs' }).click()
   await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
 
@@ -21,62 +21,9 @@ test('state filter, paging via URL, back button, and text filter work', async ({
   await expect(page.locator('tbody tr')).toHaveCount(4)
 })
 
-test('cancel single job and cancel array from detail show toasts', async ({ page }) => {
-  await login(page, 'admin')
-  await page.goto('/#/jobs')
-
-  const cancelBtn = page.getByRole('button', { name: 'Cancel job 140' })
-  await cancelBtn.click()
-  await expect(page.getByRole('dialog')).toContainText('Cancel job 140?')
-  await page.getByRole('dialog').getByRole('button', { name: 'Cancel job', exact: true }).click()
-  await expect(page.getByText('Cancelled job 140')).toBeVisible()
-
-  await page.goto('/#/jobs/141')
-  await expect(page.getByRole('heading', { name: /Job 141/ })).toBeVisible()
-  await expect(page.getByText('Part of array 141')).toBeVisible()
-  await page.getByRole('button', { name: 'Cancel array 141' }).click()
-  await expect(page.getByRole('dialog')).toContainText('Cancel array 141?')
-  await page.getByRole('button', { name: 'Cancel all tasks' }).click()
-  await expect(page.getByText('Cancelled array 141')).toBeVisible()
-})
-
-test('a queued job is parked, let go and changed; a refusal keeps the form', async ({ page, guard }) => {
-  await login(page, 'admin')
-  await page.goto('/#/jobs')
-  await page.getByRole('button', { name: 'Park job 140', exact: true }).click()
-  await expect(page.getByText('Parked job 140')).toBeVisible()
-  const row = page.locator('tbody tr', { has: page.getByRole('link', { name: 'Job 140' }) })
-  await expect(row.locator('.badge')).toHaveText('parked')
-  await expect(page.getByRole('button', { name: /^Park job 135/ })).toHaveCount(0)
-
-  await page.goto('/#/jobs/140')
-  await expect(page.getByText('parked until `vramd unpark`')).toBeVisible()
-  await page.getByRole('button', { name: 'Unpark job 140' }).click()
-  await expect(page.getByRole('button', { name: 'Park job 140', exact: true })).toBeVisible()
-
-  await page.getByRole('button', { name: 'Edit job 140' }).click()
-  const dialog = page.getByRole('dialog')
-  await expect(dialog.getByLabel('VRAM per card')).toHaveValue('8')
-  await dialog.getByLabel('VRAM per card').fill('12.5')
-  await dialog.getByLabel('Time limit').fill('90')
-  await dialog.getByLabel('RAM (GiB)', { exact: true }).fill('999')
-  guard.allowHttp(400)
-  await dialog.getByRole('button', { name: 'Save' }).click()
-  await expect(dialog.getByRole('alert')).toContainText('never fits')
-  await expect(dialog.getByLabel('VRAM per card')).toHaveValue('12.5')
-  await checkAxe(page, 'edit dialog')
-  await checkNoOverflow(page, 360)
-  await dialog.getByLabel('RAM (GiB)', { exact: true }).fill('32')
-  await dialog.getByRole('button', { name: 'Save' }).click()
-  await expect(dialog).toHaveCount(0)
-  await expect(page.locator('.facts')).toContainText('12.5 GiB')
-  await expect(page.locator('.facts')).toContainText('32.0 GiB')
-  await expect(page.locator('.timeline-card')).toContainText('Time limit 1h 30m')
-})
-
 test('[T12] following Older scrolls to top and focuses main', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
-  await login(page, 'admin')
+  await open(page)
   await page.getByRole('link', { name: 'Jobs' }).click()
   await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
   const older = page.getByRole('link', { name: 'Older →' })
@@ -90,7 +37,7 @@ test('[T12] following Older scrolls to top and focuses main', async ({ page }) =
 })
 
 test('job detail shows stopping state and queued time limit without bar', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await page.goto('/#/jobs/134')
   await expect(page.locator('.timeline-card')).toContainText('Stopping (')
   await expect(page.getByText('Stopping because:')).toBeVisible()
@@ -101,30 +48,9 @@ test('job detail shows stopping state and queued time limit without bar', async 
 })
 
 test('job detail renders untrusted HTML names strictly as text', async ({ page }) => {
-  await login(page, 'admin')
+  await open(page)
   await page.goto('/#/jobs/140')
   await expect(page.getByText('<img src=x onerror=alert(1)><b>bold</b>')).toBeVisible()
   expect(await page.locator('main img').count()).toBe(0)
   expect(await page.locator('main b').count()).toBe(0)
-})
-
-test('non-admin sees no admin page, no user column, and no foreign names', async ({ page }) => {
-  await login(page, 'alice')
-  await expect(page.getByRole('link', { name: 'Admin' })).toHaveCount(0)
-  await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
-  const seen = async () => (await page.locator('main').innerHTML()).toLowerCase()
-  for (const secret of ['bob', 'carol', 'notebook', 'firefox']) expect(await seen()).not.toContain(secret)
-
-  await page.getByRole('link', { name: 'Jobs' }).click()
-  await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
-  await expect(page.getByRole('columnheader', { name: 'User' })).toHaveCount(0)
-  await expect(page.locator('tbody')).not.toContainText('bob')
-  await expect(page.locator('tbody')).not.toContainText('carol')
-
-  await page.getByRole('link', { name: 'Usage' }).click()
-  await expect(page.getByText('Everything that is not yours')).toBeVisible()
-  for (const secret of ['bob', 'carol', 'notebook', 'firefox']) expect(await seen()).not.toContain(secret)
-  await page.getByRole('tab', { name: 'Per day' }).click()
-  await expect(page.getByRole('heading', { name: 'GPU-hours per day' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'Per user' })).toHaveCount(0)
 })

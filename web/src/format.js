@@ -1,6 +1,5 @@
 export const ENDED = ['done', 'failed', 'cancelled', 'timeout']
 export const STATES = ['queued', 'running', 'stopping', ...ENDED]
-export const canCancel = (job) => job.state === 'queued' || job.state === 'running'
 
 // A job that asks for cards without a VRAM amount gets them whole.
 export const vram = (job) => (job.vram_mib ? size(job.vram_mib) : job.gpus.length ? 'whole card' : '—')
@@ -64,15 +63,3 @@ export function duration(s) {
   if (m) return sec ? `${m}m ${sec}s` : `${m}m`
   return `${sec}s`
 }
-
-const quoteArg = (arg) => (/^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`)
-export const formatCmd = (cmd) => (cmd?.length ? cmd.map(quoteArg).join(' ') : '')
-
-// Strips terminal escapes and keeps only the last overwrite of each "\r" progress line.
-export const cleanLog = (text) => text
-  // eslint-disable-next-line no-control-regex
-  .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
-  .replace(/\r\n/g, '\n')
-  .split('\n')
-  .map((line) => line.replace(/\r+$/, '').split('\r').pop())
-  .join('\n')

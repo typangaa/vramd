@@ -13,7 +13,7 @@ const METRICS = [['vram', 'VRAM'], ['ram', 'RAM'], ['cpu', 'CPU']]
 const TIP = 8
 
 // The range and the tab are in the URL, so back and forward work.
-export default function Usage({ admin, query, hideBanner = false, status }) {
+export default function Usage({ query, hideBanner = false, status }) {
   const hours = RANGES.find(([h]) => h === query.get('hours'))?.[0] ?? '24'
   const tab = query.has('days') ? 'days' : TABS.find(([t]) => t === query.get('tab'))?.[0] ?? 'now'
   const go = (h, t) => { location.hash = `#/usage?${new URLSearchParams({ hours: h, ...(t === 'days' ? { days: 30 } : { tab: t }) })}` }
@@ -36,9 +36,9 @@ export default function Usage({ admin, query, hideBanner = false, status }) {
             <Card>
               <Tabs value={tab} onValueChange={(next) => go(hours, next)}>
                 <TabsList tabs={TABS} aria-label="Tables" />
-                <TabsContent value="now"><Now t={t} admin={admin} /></TabsContent>
+                <TabsContent value="now"><Now t={t} /></TabsContent>
                 <TabsContent value="log"><Log t={t} /></TabsContent>
-                <TabsContent value="days"><PerDay admin={admin} query={query} /></TabsContent>
+                <TabsContent value="days"><PerDay query={query} /></TabsContent>
               </Tabs>
             </Card>
           </div>
@@ -126,7 +126,7 @@ const Program = ({ p, sub }) => (
 
 const gpus = (list) => (list.length ? `GPU ${list.join(', ')}` : 'No card')
 
-function Now({ t, admin }) {
+function Now({ t }) {
   const order = (p) => (isOurs(p.kind) ? 0 : p.kind === 'outside' ? 1 : 2)
   const list = [...t.now].sort((a, b) => order(a) - order(b) || b.vram + b.ram - a.vram - a.ram)
   const since = (p) => t.runs.find((r) => r.live && (p.job ? r.job?.id === p.job.id : r.kind === p.kind && r.name === p.name && p.kind === 'service'))
@@ -139,7 +139,7 @@ function Now({ t, admin }) {
         <tbody>
           {list.map((p) => {
             const run = since(p)
-            const what = p.kind === 'other' && !admin ? 'Everything that is not yours' : `${KINDS[p.kind]}${p.job ? ` ${p.job.id} of ${p.job.user}` : ''}`
+            const what = `${KINDS[p.kind]}${p.job ? ` ${p.job.id} of ${p.job.user}` : ''}`
             return (
               <tr key={`${p.kind} ${p.name} ${p.job?.id}`}>
                 <th scope="row"><Program p={p} sub={what} /></th>

@@ -39,26 +39,17 @@ refused_reload 'Permission denied'
 chmod 644 /etc/vramd/config.toml
 out=$(ssubmit alice --gpus 2 -- true 2>&1) && fail "a refused file was applied"
 
-# Who is an admin changes at once, also in the web interface.
-link=$(sys carol web 2>/dev/null)
-token=$(curl -s -H 'content-type: application/json' -d "{\"code\":\"${link#*code=}\"}" http://127.0.0.1:8788/api/session |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["token"])')
-is_admin() {
-    curl -sf -H "Authorization: Bearer $token" http://127.0.0.1:8788/api/session |
-        python3 -c 'import json,sys; print(json.load(sys.stdin)["admin"])'
-}
-eq "carol in the web" "$(is_admin)" True
+# Who is an admin changes at once.
 sed '/^admin_group/d' /root/config.saved >/etc/vramd/config.toml
 sys carol admin reload
-eq "carol in the web without the group" "$(is_admin)" False
 sys carol admin reload 2>/dev/null && fail "carol is still an admin"
 cp /root/config.saved /etc/vramd/config.toml
 systemctl reload vramd
-eq "carol in the web again" "$(is_admin)" True
+sys carol admin reload
 gid=$(getent group vramd-admin | cut -d: -f3)
 sed "s/^admin_group.*/admin_group = \"$gid\"/" /root/config.saved >/etc/vramd/config.toml
 systemctl reload vramd
-eq "carol in the web with the group's number" "$(is_admin)" True
+sys carol admin reload
 cp /root/config.saved /etc/vramd/config.toml
 systemctl reload vramd
 eq "same daemon" "$(systemctl show -p MainPID --value vramd)" "$pid"

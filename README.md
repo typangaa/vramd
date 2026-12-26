@@ -10,7 +10,7 @@ it comes back afterwards.
 - An HTTP gate in front of each LLM server: in-flight requests finish first,
   new ones wait while the server is away.
 - Single-user or multi-user: per-user limits, quotas, fair share, job arrays,
-  dependencies, a web interface (`vramd web`), and Prometheus metrics (`/metrics`).
+  dependencies, a web interface to watch it all, and Prometheus metrics (`/metrics`).
 
 Requirements: Linux with systemd and cgroup v2, and `nvidia-smi` for GPUs.
 Without a GPU it schedules CPU and RAM only.
@@ -18,7 +18,7 @@ Without a GPU it schedules CPU and RAM only.
 ## Documentation
 
 Full documentation: <https://typangaa.github.io/vramd/>.
-The web interface serves the same documentation offline without a login at
+The web interface, always at <http://127.0.0.1:8787>, serves the same documentation offline at
 `http://127.0.0.1:8787/#/docs`. The source pages live in
 [`site/src/content/docs/`](site/src/content/docs/overview.md).
 

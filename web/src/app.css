@@ -102,29 +102,6 @@
     overflow-wrap: anywhere;
   }
   .alert { background: var(--destructive-soft); color: var(--destructive); }
-  .cmd-box {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin: 6px 0 14px;
-    padding: 8px 8px 8px 12px;
-    border-radius: 8px;
-    background: var(--muted);
-  }
-
-  dialog {
-    width: min(440px, calc(100vw - 24px));
-    margin: auto;
-    padding: 24px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--card);
-    color: var(--foreground);
-    box-shadow: 0 10px 30px rgb(0 0 0 / 0.25);
-  }
-  dialog::backdrop { background: rgb(0 0 0 / 0.55); }
-
   .skel { border-radius: 8px; background: var(--muted); animation: pulse 1.4s ease-in-out infinite; }
   @media (prefers-reduced-motion: reduce) { .skel { animation: none; } }
 
@@ -140,22 +117,6 @@
   .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 14px 16px; }
   .facts dt { color: var(--muted-foreground); font-size: 13px; }
   .facts dd { overflow-wrap: anywhere; font-weight: 500; }
-  .facts .full { grid-column: 1 / -1; }
-
-  .log-box {
-    height: 420px;
-    padding: 14px;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    background: var(--card);
-    overflow: auto;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-    font-size: 13px;
-  }
-  .log-nowrap { white-space: pre; overflow-wrap: normal; }
-  mark { border-radius: 2px; background: light-dark(#f7d87c, #594613); color: var(--foreground); }
-  mark.match-active { background: light-dark(#f0b65a, #855000); outline: 2px solid var(--foreground); }
 
   .bar-chart { display: block; width: 100%; height: auto; overflow: visible; }
   .chart-axis { fill: var(--muted-foreground); font-size: 11px; }

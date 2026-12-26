@@ -1,9 +1,8 @@
 import { useState } from 'react'
 import { usePoll } from './api.js'
-import { ParkButton } from './EditJob.jsx'
-import { STATES, canCancel, duration, vram } from './format.js'
+import { STATES, duration, vram } from './format.js'
 import { Badge, Button, Card } from './shadcn.jsx'
-import { Alert, CancelButton, Loaded, RelativeTime, useAction, useSecond } from './ui.jsx'
+import { Loaded, RelativeTime, useSecond } from './ui.jsx'
 
 function RunTime({ start, end }) {
   const nowSec = useSecond(Boolean(start && !end))
@@ -20,7 +19,7 @@ const link = (state, before) => {
 const TAB = 'inline-flex min-h-8 items-center rounded-md px-3 font-medium capitalize no-underline aria-[current=true]:bg-card aria-[current=true]:shadow-sm'
 
 // Filter and page live in the URL, so back and forward work.
-export default function Jobs({ query, admin, hideBanner = false }) {
+export default function Jobs({ query, hideBanner = false }) {
   const state = STATES.find((s) => s === query.get('state')) ?? ''
   const before = query.get('before') ?? ''
   const [filterText, setFilterText] = useState('')
@@ -29,7 +28,6 @@ export default function Jobs({ query, admin, hideBanner = false }) {
   if (state) params.set('state', state)
   if (before) params.set('before', before)
   const poll = usePoll(`jobs?${params}`, 3000)
-  const action = useAction(poll.refresh)
 
   const needle = filterText.trim().toLowerCase()
 
@@ -59,11 +57,10 @@ export default function Jobs({ query, admin, hideBanner = false }) {
         <span className="muted text-[13px]">Searches the current page only</span>
       </div>
 
-      <Alert>{action.error}</Alert>
       <Loaded poll={poll} hideBanner={hideBanner}>
         {({ jobs, next_before: next }) => {
           const shown = needle
-            ? jobs.filter((j) => `${j.id} ${j.name} ${admin ? j.user : ''} ${j.detail}`.toLowerCase().includes(needle))
+            ? jobs.filter((j) => `${j.id} ${j.name} ${j.user} ${j.detail}`.toLowerCase().includes(needle))
             : jobs
 
           return (
@@ -83,14 +80,13 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                     <tr>
                       <th>ID</th>
                       <th>Name</th>
-                      {admin && <th>User</th>}
+                      <th>User</th>
                       <th>State</th>
                       <th className="nowrap">Cards</th>
                       <th className="nowrap">VRAM</th>
                       <th className="nowrap">Submitted</th>
                       <th className="nowrap">Run time</th>
                       <th>Detail</th>
-                      <th><span className="sr-only">Actions</span></th>
                     </tr>
                   </thead>
                   <tbody>
@@ -102,7 +98,7 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                           </a>
                         </td>
                         <td data-label="Name" className="wrap">{job.name}</td>
-                        {admin && <td data-label="User">{job.user}</td>}
+                        <td data-label="User">{job.user}</td>
                         <td data-label="State"><Badge state={job.parked ? 'parked' : job.state} /></td>
                         <td data-label="Cards" className="nowrap">{job.gpus.join(', ') || '—'}</td>
                         <td data-label="VRAM" className="nowrap">{vram(job)}</td>
@@ -115,14 +111,6 @@ export default function Jobs({ query, admin, hideBanner = false }) {
                               <span className="muted"> (expected <RelativeTime ts={job.estimated_start_at} />)</span>
                             )}
                           </span>
-                        </td>
-                        <td>
-                          {canCancel(job) && (
-                            <div className="flex justify-end gap-1.5">
-                              {job.state === 'queued' && <ParkButton job={job} action={action} />}
-                              <CancelButton job={job} action={action} />
-                            </div>
-                          )}
                         </td>
                       </tr>
                     ))}

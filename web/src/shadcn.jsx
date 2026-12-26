@@ -12,12 +12,9 @@ const button = cva(
   {
     variants: {
       variant: {
-        default: 'border-transparent bg-primary text-primary-foreground hover:bg-primary/90',
         outline: 'bg-card text-foreground shadow-xs hover:bg-muted aria-pressed:bg-muted',
-        ghost: 'border-transparent bg-transparent text-foreground hover:bg-muted',
-        destructive: 'border-transparent bg-destructive-soft text-destructive hover:bg-destructive hover:text-background',
       },
-      size: { default: 'min-h-10 px-4', sm: 'min-h-8 px-3 text-[13px]', icon: 'size-8 p-0' },
+      size: { default: 'min-h-10 px-4', sm: 'min-h-8 px-3 text-[13px]' },
     },
     defaultVariants: { variant: 'outline', size: 'default' },
   },

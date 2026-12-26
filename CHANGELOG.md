@@ -25,7 +25,7 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   interface (a warning only).
 - `run --grace` and `submit --grace`: how long one job has between SIGTERM and
   SIGKILL, up to `[limits] max_grace` (10 minutes by default, at most 1 hour).
-- `vramd cancel --array` cancels a whole job array, also from the web interface.
+- `vramd cancel --array` cancels a whole job array.
 - A Claude Code plugin, in the package and in this repository: the skill, and a
   hook that gives each shell command a unit of its own, so that systemd-oomd does
   not kill the whole terminal. Off until a user installs it.
@@ -33,7 +33,7 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   that always needs a key, while `listen` on loopback can do without.
 - `vramd park` and `unpark` keep a queued job from starting, `vramd edit` changes
   what it asks for, its time limit or priority, without losing its place; for one
-  job or a whole array, also from the web interface.
+  job or a whole array.
 - Elastic LLM servers (`min_vram`, `resize`, `restore`), on one or more cards:
   shrunk for a job instead of stopped.
 - A batch job shrinks an elastic LLM server between two requests; it need not
@@ -42,7 +42,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   use a card outside vramd.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,
   `backend_key_file`, `response_timeout_s` (`504`).
-- Web interface with one-time login (`vramd web`), `public_url`. It also holds the
+- Web interface at `http://127.0.0.1:8787`: no login, for it only shows;
+  `web_names = false` leaves out jobs, users and programs. It also holds the
   documentation of the installed version, readable without a login.
 - A timeline of what each program held (VRAM, RAM, CPU), measured once a minute
   and kept for a week, and the peak use of each job: in the web interface and

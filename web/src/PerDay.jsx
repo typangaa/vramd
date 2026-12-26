@@ -1,4 +1,4 @@
-// GPU-hours and CPU-hours per day, and by user for admins.
+// GPU-hours and CPU-hours per day, and by user.
 import { useId, useState } from 'react'
 import { usePoll } from './api.js'
 import { Table } from './shadcn.jsx'
@@ -19,7 +19,7 @@ function niceMax(v) {
   return 10 * pow
 }
 
-export default function PerDay({ admin, query }) {
+export default function PerDay({ query }) {
   const raw = Number(query.get('days'))
   const days = PERIODS.includes(raw) ? raw : 30
   const poll = usePoll(`usage?days=${days}`)
@@ -45,7 +45,7 @@ export default function PerDay({ admin, query }) {
               <BarChart title="GPU-hours per day" days={usage.days} field="gpu_hours" />
               <BarChart title="CPU-hours per day" days={usage.days} field="cpu_hours" tone="cpu" />
             </div>
-            {admin && usage.users.length > 0 && <Users users={usage.users} />}
+            {usage.users.length > 0 && <Users users={usage.users} />}
           </>
         ))}
       </Loaded>
