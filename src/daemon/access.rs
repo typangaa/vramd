@@ -6,6 +6,7 @@ use std::process::Command;
 
 use super::jobs::KEYS;
 use super::*;
+use crate::probe::GpuProcess;
 
 /// The process behind a request, as the kernel names it.
 #[derive(Debug, Clone, Copy)]
@@ -192,7 +193,17 @@ impl Daemon {
                     .map(|s| s.cfg.cpus),
             )
             .fold(0, u32::saturating_add);
+        let outside = self.outside(&inner).filter_map(|p| {
+            let mine = who.admin || p.uid == Some(who.uid);
+            Some(status::Outside {
+                gpu: snap.gpus.iter().find(|g| g.uuid == p.uuid)?.index,
+                used_mib: p.used_mib,
+                name: mine.then(|| p.name.clone()),
+                pid: mine.then_some(p.pid),
+            })
+        });
         Status {
+            outside: outside.collect(),
             version: env!("CARGO_PKG_VERSION").into(),
             gpus: snap.gpus.clone(),
             ram_total_mib: snap.ram_total_mib,
@@ -203,6 +214,30 @@ impl Daemon {
             services,
             error,
         }
+    }
+
+    /// Processes with much GPU memory in no job or service of ours. A `hold`
+    /// without a command covers whatever its user runs on those cards.
+    fn outside<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a GpuProcess> {
+        inner.snapshot.processes.iter().filter(|p| {
+            let on = |g: &u32| {
+                let card = inner.snapshot.gpus.iter().find(|c| c.index == *g);
+                card.is_some_and(|c| c.uuid == p.uuid)
+            };
+            let job = |j: &Job| {
+                let held = j.rec.ask.kind == Kind::Hold && Some(j.rec.uid) == p.uid;
+                system::in_group(&p.cgroup, &j.unit(), self.system)
+                    || held && j.rec.gpus.iter().any(on)
+            };
+            // The programs of a server that has no unit cannot be told apart.
+            let service = |s: &Server| match s.unit() {
+                Some(unit) => system::in_group(&p.cgroup, unit, false),
+                None => s.active && s.cfg.gpus.iter().any(on),
+            };
+            p.used_mib >= OUTSIDE_MIB
+                && !inner.jobs.values().any(job)
+                && !inner.servers.iter().any(service)
+        })
     }
 
     /// Everything, for the metrics, which only count it.

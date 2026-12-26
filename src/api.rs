@@ -516,18 +516,15 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
             keys: Some(daemon.keys.clone()),
             ..access.clone()
         };
-        let reserved: Vec<_> = [&cfg.resize, &cfg.restore]
-            .into_iter()
-            .flatten()
-            .filter_map(|h| h.path_prefix())
-            .collect();
-        let addresses = [(Some(cfg.listen), access), (cfg.remote_listen, remote)];
+        let addresses = [
+            (Some(cfg.listen.clone()), access),
+            (cfg.remote_listen.clone(), remote),
+        ];
         for (addr, access) in addresses {
             let Some(addr) = addr else { continue };
-            let (backend, health) = (cfg.backend.clone(), cfg.health_path.clone());
-            let (handle, reserved) = (handle.clone(), reserved.clone());
+            let (cfg, handle) = (cfg.clone(), handle.clone());
             listen(&daemon, addr, move |tcp| {
-                crate::gate::serve(tcp, backend, handle, health, reserved, access)
+                crate::gate::serve(tcp, cfg, handle, access)
             })
             .await;
         }

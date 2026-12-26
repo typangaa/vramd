@@ -581,7 +581,7 @@ impl Plan<'_> {
                 sizes.insert(h.id, mib);
             }
             let size = e.pending.unwrap_or(h.req.vram_mib);
-            if size > e.min_mib && may_evict(h, w) {
+            if size > e.min_mib && may_shrink(h, w) {
                 candidates.push((h, size, e.min_mib));
             }
         }
@@ -693,6 +693,11 @@ fn may_evict(h: &Holder, w: &Waiter) -> bool {
     } else {
         false
     }
+}
+
+/// It keeps running, so unlike for a stop it need not be idle for a batch job.
+fn may_shrink(h: &Holder, w: &Waiter) -> bool {
+    may_evict(h, w) || w.may_preempt && w.class > h.class && h.yields_to_higher
 }
 
 /// Cards to keep free for a waiter that must wait for holders to finish.
@@ -921,9 +926,12 @@ mod tests {
         // Too big even at the smallest size: stop.
         let d = run(&llm(true), &job(20_000), elastic(None));
         assert_eq!((d.resize.len(), d.preempt), (0, vec![(100, 1)]));
-        // Same yield rules as stopping.
+        // In use: a batch job may still shrink it, but not stop it.
         let d = run(&llm(false), &job(8_000), elastic(None));
+        assert_eq!(resizes(&d), vec![(100, ask, Some(1))]);
+        let d = run(&llm(false), &job(20_000), elastic(None));
         assert!(d.resize.is_empty() && d.preempt.is_empty());
+        assert_eq!(d.blocked[0].1, "waiting for GPU memory");
     }
 
     #[test]

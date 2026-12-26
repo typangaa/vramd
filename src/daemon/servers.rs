@@ -41,6 +41,9 @@ pub(super) struct Server {
     pub rigid: bool,
     /// Resizes that failed or found it busy, in a row.
     pub fails: u32,
+    /// Until then a batch job does not hold up requests to shrink it, and
+    /// waits for a moment without any.
+    pub hold_after: Option<Instant>,
 }
 
 impl Server {
@@ -194,7 +197,7 @@ impl Daemon {
     /// Its size is no longer known to be small, nor its resizing in doubt.
     fn forget_shrink(&self, s: &mut Server) {
         let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&s.cfg.name)));
-        (s.shrunk, s.rigid, s.fails) = (None, false, 0);
+        (s.shrunk, s.rigid, s.fails, s.hold_after) = (None, false, 0, None);
     }
 
     async fn stop_server(self: Arc<Self>, index: usize) {
@@ -228,13 +231,16 @@ impl Daemon {
         target: u64,
         limit: u64,
         waiter: Option<u64>,
+        batch: bool,
     ) {
         // Growing back is not worth holding up a request.
-        let streaming = waiter.is_none() && s.handle.in_flight() > 0;
+        let patient = waiter.is_none() || batch && s.hold_after.is_some_and(|t| t > Instant::now());
+        let streaming = patient && s.handle.in_flight() > 0;
         let unread = s.unsure && !s.settled;
         if s.busy || s.handle.state() != Svc::Running || streaming || unread {
             return;
         }
+        let was_full = s.shrunk.is_none();
         if target < s.cfg.vram {
             // On disk first: we may die with the server small.
             let marker = self.dir.join(shrunk_marker(&s.cfg.name));
@@ -247,7 +253,11 @@ impl Daemon {
         }
         (s.busy, s.resizing) = (true, Some(target));
         s.handle.set_state(Svc::Resizing);
-        tokio::spawn(self.clone().resize_server(index, target, limit, waiter));
+        let waiter = waiter.map(|id| (id, batch));
+        tokio::spawn(
+            self.clone()
+                .resize_server(index, target, limit, waiter, was_full),
+        );
     }
 
     async fn resize_server(
@@ -255,7 +265,8 @@ impl Daemon {
         index: usize,
         target: u64,
         limit: u64,
-        waiter: Option<u64>,
+        waiter: Option<(u64, bool)>,
+        was_full: bool,
     ) {
         let (cfg, handle) = {
             let s = &self.lock().servers[index];
@@ -265,6 +276,9 @@ impl Daemon {
         // `max_hold_s`: leave the resize its time within that.
         let wait = cfg.drain_timeout_s.min(cfg.max_hold_s);
         let wait = wait.saturating_sub(RESIZE_TIMEOUT.as_secs() + 5);
+        // Batch work is not worth a long hold either: it tries again later.
+        let batch = waiter.is_some_and(|(_, batch)| batch);
+        let wait = if batch { wait.min(BATCH_HOLD_S) } else { wait };
         let deadline = Instant::now() + Duration::from_secs(wait);
         while handle.in_flight() > 0 && Instant::now() < deadline {
             tokio::time::sleep(DRAIN_POLL).await;
@@ -292,6 +306,15 @@ impl Daemon {
         (s.busy, s.resizing) = (false, None);
         s.resized_at = Some(Instant::now());
         match done {
+            Err(_) if streaming && batch => {
+                if was_full {
+                    let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&cfg.name)));
+                    s.shrunk = None;
+                }
+                s.fails += 1;
+                s.hold_after = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
+                s.handle.resume();
+            }
             Ok(_) if full => {
                 self.forget_shrink(s);
                 s.handle.resume();
@@ -305,9 +328,9 @@ impl Daemon {
                 s.rigid |= !later;
                 match waiter {
                     // Stop it instead: it stays drained.
-                    Some(w) => {
-                        s.make_room(w);
-                    }
+                    Some((w, false)) => s.make_room(w),
+                    // The same, once it has been idle for long enough.
+                    Some(_) => s.handle.resume(),
                     None if later => {
                         s.fails += 1;
                         s.retry_at = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
@@ -342,7 +365,7 @@ impl Daemon {
                 continue;
             } else if taken.any(|g| s.cfg.gpus.contains(g)) {
                 let limit = target + RESIZE_MARGIN_MIB;
-                self.begin_resize(i, s, target, limit, None);
+                self.begin_resize(i, s, target, limit, None, false);
             } else {
                 // Restarted at full size with nothing beside it.
                 self.forget_shrink(s);

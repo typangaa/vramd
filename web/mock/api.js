@@ -334,6 +334,7 @@ function buildStatus(me, st) {
   return {
     version: '2.0.0', error: st.statusError, cpus: 48, cpus_reserved: 6,
     ram_total_mib: 257559, ram_available_mib: 187520, gpus, services: activeServices,
+    outside: st.noGpus ? [] : [{ gpu: 1, used_mib: 5120, name: me.admin ? 'blender' : null, pid: me.admin ? 4242 : null }],
   }
 }
 

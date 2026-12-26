@@ -11,10 +11,11 @@ mod servers;
 mod system;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsString;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -48,6 +49,8 @@ const WATCH: Duration = Duration::from_secs(2);
 const SETTLING: Duration = Duration::from_secs(300);
 /// Longest a resize and its check may take.
 const RESIZE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest that requests are held up to shrink a server for a batch job.
+const BATCH_HOLD_S: u64 = 30;
 const DRAIN_POLL: Duration = Duration::from_millis(50);
 /// Failed health checks in a row before a server counts as dead.
 const UNHEALTHY: u32 = 5;
@@ -63,6 +66,8 @@ const STOP_TRIES: u32 = 3;
 const NEVER_AFTER: Duration = Duration::from_secs(10);
 /// A card's total is `used + free`, which moves a little.
 const SLACK_MIB: u64 = 64;
+/// Desktop programs that use less are not worth a warning.
+const OUTSIDE_MIB: u64 = 512;
 /// How a warning about a running job's VRAM begins.
 const OVERUSE: &str = "using ";
 
@@ -158,9 +163,18 @@ fn server_id(index: usize) -> u64 {
     u64::MAX - index as u64
 }
 
+static NOTIFY: OnceLock<Option<OsString>> = OnceLock::new();
+
+/// Keep systemd's socket from the programs we start: `systemctl` would report
+/// its own end there. Only while there is one thread.
+pub fn own_notify_socket() {
+    NOTIFY.get_or_init(|| std::env::var_os("NOTIFY_SOCKET"));
+    std::env::remove_var("NOTIFY_SOCKET");
+}
+
 /// Tell a systemd that asked (`Type=notify`) how we are.
 pub fn notify(state: &str) {
-    if let Some(socket) = std::env::var_os("NOTIFY_SOCKET") {
+    if let Some(Some(socket)) = NOTIFY.get() {
         let _ = UnixDatagram::unbound().and_then(|s| s.send_to(state.as_bytes(), socket));
     }
 }
@@ -258,6 +272,7 @@ impl Daemon {
                     resized_at: None,
                     rigid: false,
                     fails: 0,
+                    hold_after: None,
                 }
             })
             .collect();
@@ -789,7 +804,10 @@ impl Daemon {
 
         for r in &decision.resize {
             if let Some(i) = server_of(r.holder) {
-                self.begin_resize(i, &mut inner.servers[i], r.vram_mib, r.limit_mib, r.waiter);
+                let job = r.waiter.and_then(|w| inner.jobs.get(&w));
+                let batch = job.is_some_and(|j| j.rec.ask.class == Class::Batch);
+                let s = &mut inner.servers[i];
+                self.begin_resize(i, s, r.vram_mib, r.limit_mib, r.waiter, batch);
             }
         }
 
@@ -825,6 +843,18 @@ impl Daemon {
                 continue;
             }
             if let Some(job) = inner.jobs.get_mut(&id) {
+                let on = |s: &&Server| match &job.rec.ask.request.gpus {
+                    GpuSelect::Pinned(ids) => ids.iter().any(|g| s.cfg.gpus.contains(g)),
+                    any => *any != GpuSelect::None,
+                };
+                let used =
+                    |s: &&Server| s.active && s.handle.idle_for().as_secs() < s.cfg.idle_yield_s;
+                let batch = job.rec.ask.class == Class::Batch;
+                if batch && reason == "waiting for GPU memory" {
+                    if let Some(s) = inner.servers.iter().find(|s| on(s) && used(s)) {
+                        reason += &format!(" ({} is in use)", s.cfg.name);
+                    }
+                }
                 if job.rec.detail != reason {
                     job.send(Event::Waiting {
                         reason: reason.clone(),

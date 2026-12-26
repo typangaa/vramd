@@ -14,6 +14,7 @@ use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
 use tokio::net::TcpListener;
 
+use crate::config::Service;
 use crate::service::{Handle, InFlight, State};
 
 const MAX_PER_USER: usize = 8;
@@ -54,8 +55,10 @@ struct Gate {
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
-    /// Control routes of the server, which only the daemon may call.
+    /// Routes of the server that clients may not call.
     reserved: Vec<String>,
+    /// Comes back by itself: a request that only looks need not ask for it.
+    resident: bool,
     client: Client<HttpConnector, Body>,
     /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
@@ -86,10 +89,8 @@ impl Gate {
 
 pub async fn serve(
     listener: TcpListener,
-    backend: String,
+    cfg: Service,
     handle: Arc<Handle>,
-    health_path: String,
-    reserved: Vec<String>,
     access: Access,
 ) -> std::io::Result<()> {
     let mut connector = HttpConnector::new();
@@ -101,12 +102,15 @@ pub async fn serve(
     let local_only = listener.local_addr()?.ip().is_loopback();
     let gate = Arc::new(Gate {
         local_only,
-        backend,
         handle,
-        health_path,
-        reserved: (reserved.into_iter())
+        reserved: ([&cfg.resize, &cfg.restore].into_iter().flatten())
+            .filter_map(|h| h.path_prefix())
+            .chain(cfg.block_paths)
             .map(|r| canonical(&r).unwrap_or(r))
             .collect(),
+        backend: cfg.backend,
+        health_path: cfg.health_path,
+        resident: cfg.resident,
         client,
         access,
     });
@@ -174,11 +178,11 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             return error(StatusCode::BAD_REQUEST, "ambiguous path");
         };
         if gate.reserved.iter().any(|r| path.starts_with(r.as_str())) {
-            return error(StatusCode::FORBIDDEN, "reserved for vramd");
+            return error(StatusCode::FORBIDDEN, "not for clients of this gate");
         }
     }
-    let health = matches!(*request.method(), Method::GET | Method::HEAD)
-        && request.uri().path() == gate.health_path;
+    let looks = matches!(*request.method(), Method::GET | Method::HEAD);
+    let health = looks && request.uri().path() == gate.health_path;
     // A health check must not wake the server, and needs no key.
     let guard = if health {
         let state = gate.handle.state();
@@ -196,7 +200,15 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
             Ok(slot) => slot,
             Err(r) => return r,
         };
-        match gate.handle.enter(gate.handle.timeouts().max_hold).await {
+        let (handle, hold) = (&gate.handle, gate.handle.timeouts().max_hold);
+        // A page that polls the server is not using it: it must neither keep
+        // jobs away from the cards nor be waited for.
+        let entered = if looks && (gate.resident || handle.state() == State::Running) {
+            handle.up(hold).await.then_some(None)
+        } else {
+            handle.enter(hold).await.map(Some)
+        };
+        match entered {
             Some(guard) => Some((guard, slot)),
             None => {
                 let mut r = error(
@@ -212,7 +224,11 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
     forward(&gate, request, guard).await
 }
 
-async fn forward(gate: &Gate, mut request: Request, guard: Option<(InFlight, Slot)>) -> Response {
+async fn forward(
+    gate: &Gate,
+    mut request: Request,
+    guard: Option<(Option<InFlight>, Slot)>,
+) -> Response {
     let path = request.uri().path_and_query().map_or("/", |p| p.as_str());
     let Ok(uri) = format!("http://{}{path}", gate.backend).parse() else {
         return error(StatusCode::BAD_GATEWAY, "bad backend address");

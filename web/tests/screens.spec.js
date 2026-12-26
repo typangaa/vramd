@@ -12,6 +12,7 @@ test('overview shows a lane for each card, RAM and CPU, what waits, and the LLM 
   await expect(gpu0.getByRole('button', { name: /^rerank, .* to now$/ })).toBeVisible()
   await expect(gpu0.getByText(/^Until \d\d:\d\d at most$/)).toBeVisible()
   await expect(lane(page, 'GPU 1')).toContainText('Drained: fan')
+  await expect(lane(page, 'GPU 1')).toContainText('uses 5 GB outside vramd')
   await expect(lane(page, 'RAM')).toContainText('251.5 GiB')
   await expect(lane(page, 'RAM').getByRole('img').locator('path').first()).toBeAttached()
   await expect(lane(page, 'CPU')).toContainText('6 reserved')

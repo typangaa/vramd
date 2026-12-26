@@ -102,6 +102,11 @@ function Lanes({ s, t, queued, selected, pick }) {
                     Drained: {gpu.drained.reason} (by {gpu.drained.by}, <RelativeTime ts={gpu.drained.at} />)
                   </span>
                 )}
+                {(s.outside ?? []).filter((p) => p.gpu === gpu.index).map((p, i) => (
+                  <span key={p.pid ?? i} className="mt-1 block text-warning">
+                    {p.name ? `${p.name} (pid ${p.pid})` : 'Another user’s program'} uses {size(p.used_mib)} outside vramd
+                  </span>
+                ))}
               </>
             )}>
             {placed.map(({ run, row }) => (

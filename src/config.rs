@@ -428,7 +428,8 @@ pub struct Service {
     /// Keep it loaded whenever nothing else wants the cards.
     #[serde(default)]
     pub resident: bool,
-    /// Quiet time after which lower classes may take its cards.
+    /// Quiet time after which a batch job may stop it. Shrinking it, or a
+    /// more important job, only waits for the requests in flight.
     #[serde(default = "secs::<60>")]
     pub idle_yield_s: u64,
     /// Longest a request is held before a 503.
@@ -448,6 +449,9 @@ pub struct Service {
     pub min_vram: Option<u64>,
     pub resize: Option<Hook>,
     pub restore: Option<Hook>,
+    /// Routes, with all below them, that no client may call.
+    #[serde(default)]
+    pub block_paths: Vec<String>,
     pub auth: Option<Auth>,
     pub backend_key_file: Option<PathBuf>,
     /// The `Authorization` header made from that file, see [`Service::load_key`].
@@ -549,7 +553,7 @@ impl Service {
             }};
         }
         let all = differ!(name control gpus vram ram cpus listen remote_listen backend health_path resident
-            min_vram resize restore auth backend_key_file backend_key);
+            min_vram resize restore block_paths auth backend_key_file backend_key);
         all.iter().filter(|(_, d)| *d).map(|(n, _)| *n).collect()
     }
 }
@@ -592,6 +596,9 @@ impl Config {
                 if !listens.insert(listen) || *listen == s.backend {
                     bail!("service {:?}: listen address clashes", s.name);
                 }
+            }
+            if s.block_paths.iter().any(|p| !p.starts_with('/')) {
+                bail!("service {:?}: block_paths must begin with /", s.name);
             }
             if s.gpus.is_empty() {
                 bail!("service {:?}: gpus must not be empty", s.name);
