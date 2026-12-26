@@ -103,12 +103,12 @@ eq "units left" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 # Stopping takes the whole cgroup, including a child that ignores SIGTERM.
 ok "$(start_job 105 "$alice" /home/alice '[]' \
     '["sh","-c","(trap \"\" TERM; exec sleep 701) & sleep 702 & wait"]')"
-wait_for "children" pgrep -f 'sleep 701'
-wait_for "children" pgrep -f 'sleep 702'
+wait_for "children" pgrep -fx 'sleep 701'
+wait_for "children" pgrep -fx 'sleep 702'
 ok '{"verb":"signal","id":105,"kind":"job","force":false}'
-gone() { ! pgrep -f "$1"; }
+gone() { ! pgrep -fx "$1"; }
 wait_for "SIGTERM" gone 'sleep 702'
-pgrep -f 'sleep 701' >/dev/null || fail "the stubborn child should have survived SIGTERM"
+pgrep -fx 'sleep 701' >/dev/null || fail "the stubborn child should have survived SIGTERM"
 ok '{"verb":"signal","id":105,"kind":"job","force":true}'
 wait_for "SIGKILL" gone 'sleep 701'
 ok '{"verb":"reap","id":105,"kind":"job"}'

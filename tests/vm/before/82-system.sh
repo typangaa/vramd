@@ -29,10 +29,10 @@ nvidia1 EPERM"
 
 # A running job of hers, full of things that must not leak.
 id=$(cd /home/alice && runuser -u alice -- env SECRET=hunter2 PATH=/usr/bin:/bin /usr/local/bin/vramd submit --cpus 1 --ram 200M --gpu 0 \
-    --name hush-name -- sh -c 'echo hush-output; exec sleep 8471; : hush-arg')
+    --name hush-name -- sh -c 'echo hush-output; exec sleep 8471.5; : hush-arg')
 wait_for "output" sh -c "runuser -u alice -- /usr/local/bin/vramd logs $id | grep -q hush-output"
 echo "$id" >/root/hush
-leaks='hush|hunter2|alice|8471'
+leaks='hush|hunter2|alice|8471[.]5'
 look() {
     sys bob status
     sys bob status --json
@@ -89,7 +89,7 @@ shown=$(runuser -u bob -- systemctl show --no-pager $unit)
 grep -q "^MainPID=$pid$" <<<"$shown" || fail "bob cannot ask systemd at all: test is wrong"
 if grep -E 'hush-output|hunter2' <<<"$shown"; then fail "in systemctl"; fi
 seen=$(runuser -u bob -- ps -eww -o args=)
-grep -q 'sleep 8471' <<<"$seen" || fail "bob's ps does not list her job: test is wrong"
+grep -q 'sleep 8471.5' <<<"$seen" || fail "bob's ps does not list her job: test is wrong"
 if grep -q hunter2 <<<"$seen"; then fail "secret in ps"; fi
 grep -q SECRET=hunter2 <(tr '\0' '\n' <"/proc/$pid/environ") || fail "no secret to hide: test is wrong"
 if runuser -u bob -- cat "/proc/$pid/environ" 2>/dev/null; then fail "bob read her environment"; fi
@@ -150,6 +150,12 @@ eq detail "$(sjob "$id" detail)" "cancelled, exit 143"
 id=$(ssubmit alice --no-gpu -- sh -c 'exit 3')
 swait "$id" failed
 eq "exit code" "$(sjob "$id" detail)" "exit 3"
+# Also of those that end before systemd has seen their start through.
+id=$(ssubmit alice --no-gpu --array 0-39 -- sh -c 'exit 3')
+for task in $(seq "$id" $((id + 39))); do
+    swait "$task" failed
+    eq "exit code of $task" "$(sjob "$task" detail)" "exit 3"
+done
 id=$(sys alice submit --cpus 1 --ram 100M --no-gpu -- python3 -c 'x = bytearray(400 << 20)')
 swait "$id" failed
 grep -q 'out of memory' <<<"$(sjob "$id" detail)" || fail "oom: $(sjob "$id" detail)"

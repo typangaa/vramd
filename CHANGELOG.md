@@ -78,6 +78,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 ### Fixed
 
 - Huge sizes no longer overflow the scheduler.
+- A job that fails at once keeps its exit code in multi-user mode; it could be
+  reported as `could not start`.
 - One unreadable card, or a failing `nvidia-smi` or `systemctl`, no longer stops
   CPU-only grants, reaping or SIGKILL after grace.
 - A second daemon on the same state directory is refused.
