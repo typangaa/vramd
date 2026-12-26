@@ -10,8 +10,9 @@ Follow these steps before starting vramd 2.0 on a machine that ran 1.x.
 2. Upgrade daemon and clients together.
 3. Old job files are renamed to `*.v1`. Ids continue; old jobs and logs are not
    shown or pruned.
-4. The unauthenticated HTML dashboard and its `/v1/status` on TCP are gone; use
-   `vramd web`. A non-loopback `dashboard` address now needs `public_url`.
+4. The HTML dashboard is replaced by the [web interface](web-interface.md) at the
+   same address, and its `/v1/status` on TCP is gone. `dashboard` must be a
+   loopback address.
 
 Moving to multi-user mode is a new installation: stop and disable the old user
 service (`systemctl --user disable --now vramd`) and remove the old binary from

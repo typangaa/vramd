@@ -1875,7 +1875,7 @@ fn other_machines_need_a_key_where_this_one_does_not() {
     let port: u16 = port.parse().unwrap();
     let remote = |path: &str, key: &str| {
         let method = if path == "/health" { "GET" } else { "POST" };
-        web(port, "gpu-box.lan", method, path, key, "").0
+        web(port, "gpu-box.lan", method, path, key).0
     };
     let key = d.output(&["key", "new"]).1;
     let key = key.trim();
@@ -2179,12 +2179,11 @@ fn temperature_and_power_show_only_where_a_card_reports_them() {
     let s = d.until("sensors", |s| s["gpus"][0]["temp_c"] == 61);
     assert_eq!(s["gpus"][0]["power_w"], 250);
     assert!(s["gpus"][1].get("temp_c").is_none(), "{s}");
-    let api = site.get(&site.login(0), "/api/status").1;
-    let api: Value = serde_json::from_str(&api).unwrap();
+    let api = site.json("/api/status");
     assert_eq!(api["gpus"][0]["temp_c"], 61, "{api}");
     assert_eq!(api["gpus"][0]["power_w"], 250, "{api}");
     assert!(api["gpus"][1]["power_w"].is_null(), "{api}");
-    let metrics = site.get("", "/metrics").1;
+    let metrics = site.get("/metrics").1;
     assert!(
         metrics.contains("vramd_gpu_power_watts{gpu=\"0\"} 250"),
         "{metrics}"
@@ -2208,8 +2207,7 @@ fn a_queued_job_shows_when_it_is_expected_to_start() {
     assert!(job(&s, limited)["estimated_start_at"].is_null(), "{s}");
     let why = d.output(&["why", &next.to_string()]).1;
     assert!(why.contains("expected to start in "), "{why}");
-    let listed = site.get(&site.login(0), "/api/jobs?state=queued").1;
-    let listed: Value = serde_json::from_str(&listed).unwrap();
+    let listed = site.json("/api/jobs?state=queued");
     assert!(listed["jobs"][0]["estimated_start_at"].is_u64(), "{listed}");
     // On a drained card nobody knows, though it still waits.
     d.output(&["drain", "0"]);
@@ -2338,26 +2336,13 @@ fn keys_are_each_users_own() {
 }
 
 /// One HTTP request to the web port: the head (status line and headers) and the body.
-fn web(
-    port: u16,
-    host: &str,
-    method: &str,
-    path: &str,
-    token: &str,
-    body: &str,
-) -> (String, String) {
+fn web(port: u16, host: &str, method: &str, path: &str, key: &str) -> (String, String) {
     use std::io::{Read, Write};
     let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let auth = if token.is_empty() {
-        String::new()
-    } else {
-        format!("authorization: Bearer {token}\r\n")
-    };
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nhost: {host}\r\n{auth}content-type: application/json\r\n\
-         content-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
+        "{method} {path} HTTP/1.1\r\nhost: {host}\r\nauthorization: Bearer {key}\r\n\
+         content-length: 0\r\nconnection: close\r\n\r\n"
     );
     s.write_all(head.as_bytes()).unwrap();
     let mut out = String::new();
@@ -2366,7 +2351,7 @@ fn web(
     (head.to_string(), body.to_string())
 }
 
-/// The web port of a daemon, and a way to log in as a user.
+/// The web port of a daemon.
 struct Site {
     d: Daemon,
     port: u16,
@@ -2387,35 +2372,12 @@ impl Site {
         Self { d, port, host }
     }
 
-    fn get(&self, token: &str, path: &str) -> (String, String) {
-        web(self.port, &self.host, "GET", path, token, "")
+    fn get(&self, path: &str) -> (String, String) {
+        web(self.port, &self.host, "GET", path, "")
     }
 
-    fn post(&self, token: &str, path: &str, body: &str) -> (String, String) {
-        web(self.port, &self.host, "POST", path, token, body)
-    }
-
-    /// The one-time code `vramd web` would print for `uid`.
-    fn code(&self, uid: u32) -> String {
-        let link = request(&self.d, uid, "POST", "/v1/web/code", "");
-        let code = link
-            .split("#code=")
-            .nth(1)
-            .unwrap_or_else(|| panic!("{link}"));
-        code.split('"').next().unwrap().to_string()
-    }
-
-    fn login(&self, uid: u32) -> String {
-        let (head, body) = self.post(
-            "",
-            "/api/session",
-            &format!(r#"{{"code":"{}"}}"#, self.code(uid)),
-        );
-        assert!(head.starts_with("HTTP/1.1 200"), "{head}{body}");
-        serde_json::from_str::<Value>(&body).unwrap()["token"]
-            .as_str()
-            .unwrap()
-            .to_string()
+    fn json(&self, path: &str) -> Value {
+        serde_json::from_str(&self.get(path).1).unwrap()
     }
 }
 
@@ -2431,48 +2393,24 @@ fn submit_as(d: &Daemon, uid: u32, name: &str, script: &str) {
 }
 
 #[test]
-fn web_login_is_one_use_and_every_answer_is_hardened() {
+fn the_web_answers_without_a_login_changes_nothing_and_is_hardened() {
     let site = Site::start();
-    // No token, or a wrong one: 401.
-    assert_eq!(status_of(&site.get("", "/api/status")), "401");
-    assert_eq!(status_of(&site.get("nope", "/api/jobs")), "401");
-    let code = site.code(ALICE);
-    let body = format!(r#"{{"code":"{code}"}}"#);
-    let (head, text) = site.post("", "/api/session", &body);
-    assert!(head.starts_with("HTTP/1.1 200"), "{head}{text}");
-    let session: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(
-        (session["user"].as_str(), session["admin"].as_bool()),
-        (Some("2001"), Some(false))
-    );
-    assert_eq!(session["token"].as_str().unwrap().len(), 64);
-    // The code worked once.
-    assert_eq!(status_of(&site.post("", "/api/session", &body)), "401");
-    let token = session["token"].as_str().unwrap();
-    let (head, text) = site.get(token, "/api/status");
-    assert_eq!(status_of(&(head, text.clone())), "200");
-    assert_eq!(
-        serde_json::from_str::<Value>(&text).unwrap()["gpus"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    // Logging out ends the session.
-    assert_eq!(
-        status_of(&web(
-            site.port,
-            &site.host,
-            "DELETE",
-            "/api/session",
-            token,
-            ""
-        )),
-        "200"
-    );
-    assert_eq!(status_of(&site.get(token, "/api/status")), "401");
+    submit_as(&site.d, ALICE, "alices", "sleep 30");
+    site.d.job_state(1, "running");
+    assert_eq!(site.json("/api/status")["gpus"][1]["index"], 1);
+    for path in ["", "/cancel", "/edit", "/log"] {
+        for method in ["POST", "PUT", "DELETE"] {
+            let path = format!("/api/jobs/1{path}");
+            let r = web(site.port, &site.host, method, &path, "");
+            assert!(["404", "405"].contains(&status_of(&r)), "{path}: {}", r.0);
+        }
+    }
+    let drain = web(site.port, &site.host, "POST", "/api/gpus/1/drain", "");
+    assert_eq!(status_of(&drain), "404");
+    let s = site.d.status().unwrap();
+    assert_eq!(job(&s, 1)["state"], "running", "{s}");
 
-    let page = site.get("", "/");
+    let page = site.get("/");
     assert_eq!(status_of(&page), "200");
     let lower = page.0.to_lowercase();
     for want in [
@@ -2485,21 +2423,23 @@ fn web_login_is_one_use_and_every_answer_is_hardened() {
     }
     assert!(page.1.contains("/assets/app.js"));
     assert!(!page.1.contains("<script>"));
-    assert_eq!(status_of(&site.get("", "/assets/app.js")), "200");
-    assert_eq!(status_of(&site.get("", "/assets/app.css")), "200");
-    assert_eq!(status_of(&site.get("", "/favicon.ico")), "204");
-    // A name pointing here from elsewhere is refused (DNS rebinding).
-    let alien = web(site.port, "evil.example", "GET", "/", "", "");
-    assert_eq!(status_of(&alien), "403");
-    assert_eq!(
-        status_of(&web(site.port, "localhost", "GET", "/favicon.ico", "", "")),
-        "204"
-    );
-    assert!(site.get("", "/metrics").1.contains("vramd_cpus"));
-    // No cookie, ever.
-    for r in [&page, &alien, &site.get("", "/api/status")] {
-        assert!(!r.0.to_lowercase().contains("set-cookie"), "{}", r.0);
+    assert_eq!(status_of(&site.get("/assets/app.js")), "200");
+    assert_eq!(status_of(&site.get("/assets/app.css")), "200");
+    assert_eq!(status_of(&site.get("/favicon.ico")), "204");
+    assert!(site.get("/metrics").1.contains("vramd_cpus"));
+    // A name pointing here from elsewhere is refused (DNS rebinding), and no
+    // other site may read an answer.
+    for path in ["/", "/api/status", "/api/jobs", "/metrics"] {
+        let alien = web(site.port, "evil.example", "GET", path, "");
+        assert_eq!(status_of(&alien), "403", "{path}");
+        assert_eq!(alien.1, "");
+        let ours = site.get(path).0.to_lowercase();
+        for bad in ["set-cookie", "access-control-"] {
+            assert!(!ours.contains(bad), "{ours}");
+        }
     }
+    let local = web(site.port, "localhost", "GET", "/api/status", "");
+    assert_eq!(status_of(&local), "200");
 }
 
 #[test]
@@ -2519,8 +2459,7 @@ fn web_usage_shows_the_shares_and_factors_that_why_uses() {
         let body = &reply[reply.find('{').unwrap()..];
         serde_json::from_str::<Value>(body).unwrap()["score"]["fair"].clone()
     };
-    let usage = site.get(&site.login(0), "/api/usage?days=7").1;
-    let usage: Value = serde_json::from_str(&usage).unwrap();
+    let usage = site.json("/api/usage?days=7");
     for (uid, id, share) in [(ALICE, 3, 1), (BOB, 4, 2)] {
         let users = usage["users"].as_array().unwrap();
         let name = uid.to_string();
@@ -2530,13 +2469,10 @@ fn web_usage_shows_the_shares_and_factors_that_why_uses() {
         assert_eq!(row["fair_factor"], why(uid, id), "{usage}");
     }
     assert!(why(ALICE, 3).as_f64().unwrap() < 0.5, "{usage}");
-    // Others' rows are not theirs to see.
-    let own = site.get(&site.login(BOB), "/api/usage?days=7").1;
-    assert!(!own.contains(&ALICE.to_string()), "{own}");
 }
 
 #[test]
-fn the_timeline_names_programs_only_to_those_who_may_see_them() {
+fn the_timeline_names_programs() {
     let mut site = Site::start();
     let flags = ["--name", "render", "--gpu", "0", "--vram", "20G"];
     let id = site.d.submit(&flags, "sleep 60");
@@ -2544,13 +2480,9 @@ fn the_timeline_names_programs_only_to_those_who_may_see_them() {
     submit_as(&site.d, ALICE, "alices", "true");
     // What runs is measured at the start and then once a minute.
     site.d.restart("-KILL");
-    let get = |uid, query: &str| -> Value {
-        let path = format!("/api/timeline{query}");
-        serde_json::from_str(&site.get(&site.login(uid), &path).1).unwrap()
-    };
     let start = Instant::now();
     let all = loop {
-        let all = get(0, "?hours=6");
+        let all = site.json("/api/timeline?hours=6");
         if all["now"][0]["name"] == "render" {
             break all;
         }
@@ -2566,175 +2498,63 @@ fn the_timeline_names_programs_only_to_those_who_may_see_them() {
     assert_eq!((ram.len(), all["steps"].as_u64()), (180, Some(180)));
     assert!(ram[0].is_null() && ram.iter().any(|n| n.is_u64()), "{all}");
     assert!(programs.iter().any(|p| p["kind"] == "outside"), "{all}");
-    // Others learn how much is taken, not by what.
-    let bob = get(BOB, "");
-    let names = |list: &Value| -> Vec<String> {
-        let list = list.as_array().unwrap().iter();
-        list.map(|p| p["name"].as_str().unwrap().into()).collect()
-    };
-    assert_eq!(names(&bob["now"]), ["Other programs"], "{bob}");
-    assert_eq!(names(&bob["programs"]), ["Other programs"], "{bob}");
-    assert_eq!(status_of(&site.get("", "/api/timeline")), "401");
 }
 
 #[test]
-fn web_sessions_see_only_their_own_jobs_and_only_admins_drain() {
+fn the_web_shows_jobs_but_not_their_commands_or_no_names_at_all() {
     let site = Site::start();
-    submit_as(
-        &site.d,
-        ALICE,
-        "alices-secret-name",
-        "echo alices-output; sleep 30",
-    );
-    submit_as(&site.d, ALICE, "alices-waiting", "true");
-    site.d.until("started", |_| {
-        site.d.output(&["logs", "1"]).1.contains("alices-output")
-    });
-    let (alice, bob, root) = (site.login(ALICE), site.login(BOB), site.login(0));
-
-    let nothing = site.get(&bob, "/api/jobs/999");
-    assert_eq!(status_of(&nothing), "404");
-    let routes = [
-        ("GET", "/api/jobs/{}", ""),
-        ("POST", "/api/jobs/{}/cancel", ""),
-        ("GET", "/api/jobs/{}/log", ""),
-        ("GET", "/api/jobs/{}/log?offset=0", ""),
-    ];
-    for (method, path, body) in routes {
-        let none = web(
-            site.port,
-            &site.host,
-            method,
-            &path.replace("{}", "999"),
-            &bob,
-            body,
-        );
-        assert_eq!(status_of(&none), "404", "{method} {path}");
-        for id in ["1", "2"] {
-            let hers = web(
-                site.port,
-                &site.host,
-                method,
-                &path.replace("{}", id),
-                &bob,
-                body,
-            );
-            assert_eq!(hers.1, none.1, "{method} {path} {id}");
-            assert_eq!(status_of(&hers), "404");
+    let show = |site: &Site| {
+        submit_as(&site.d, ALICE, "alices", "echo said; sleep 30");
+        submit_as(&site.d, ALICE, "alices-waiting", "true");
+        site.d.job_state(1, "running");
+        site.d.output(&["drain", "1", "--reason", "fan"]);
+        ["status", "jobs", "jobs/1", "usage?days=7", "timeline"]
+            .map(|p| site.get(&format!("/api/{p}")).1)
+    };
+    let all = show(&site);
+    for text in &all {
+        for secret in ["hunter2", "echo", "sleep 30", "\"cwd\""] {
+            assert!(!text.contains(secret), "{secret}: {text}");
         }
     }
-    // Bob's list is empty and the card shows as taken, nothing more.
+    let one: Value = serde_json::from_str(&all[2]).unwrap();
     assert_eq!(
-        site.get(&bob, "/api/jobs").1.replace(' ', ""),
-        r#"{"jobs":[],"next_before":null}"#
+        (&one["name"], &one["user"]),
+        (&"alices".into(), &"2001".into())
     );
-    let seen = site.get(&bob, "/api/status").1;
-    for secret in ["alice", "hunter2", "2001", "alices-"] {
-        assert!(!seen.contains(secret), "{secret}: {seen}");
+    assert!(one["started_at"].is_u64(), "{one}");
+    assert_eq!(status_of(&site.get("/api/jobs/999")), "404");
+    let page = site.json("/api/jobs?limit=1");
+    assert_eq!(page["jobs"][0]["id"], "2", "{page}");
+    assert_eq!(page["next_before"], "2", "{page}");
+
+    let site = Site::with("web_names = false\n");
+    let all = show(&site);
+    for text in &all {
+        for secret in ["alice", "2001", "hunter2"] {
+            assert!(!text.contains(secret), "{secret}: {text}");
+        }
     }
-    assert!(seen.contains(r#""job_id":null"#), "{seen}");
-    let s = site.d.status().unwrap();
-    assert_eq!(job(&s, 1)["state"], "running", "{s}");
-    assert_eq!(job(&s, 2)["state"], "queued", "{s}");
-
-    // Alice sees her own; a job that has not started has an empty log.
-    let one = site.get(&alice, "/api/jobs/1");
-    let one: Value = serde_json::from_str(&one.1).unwrap();
+    let status: Value = serde_json::from_str(&all[0]).unwrap();
+    assert_eq!(status["names"], false, "{status}");
     assert_eq!(
-        (one["id"].as_str(), one["name"].as_str()),
-        (Some("1"), Some("alices-secret-name"))
+        (&status["running"], &status["queued"]),
+        (&1.into(), &1.into())
     );
-    assert_eq!(one["cmd"][0], "sh");
-    assert!(one["started_at"].as_u64().is_some(), "{one}");
-    let waiting = site.get(&alice, "/api/jobs/2/log");
-    assert_eq!(status_of(&waiting), "200");
-    let waiting: Value = serde_json::from_str(&waiting.1).unwrap();
+    let taken = &status["gpus"][0]["allocations"][0];
+    assert!(taken.is_object() && taken["job_id"].is_null(), "{status}");
+    let drained = &status["gpus"][1]["drained"];
     assert_eq!(
-        (
-            waiting["data"].as_str(),
-            waiting["next_offset"].as_u64(),
-            waiting["eof"].as_bool()
-        ),
-        (Some(""), Some(0), Some(false))
+        (&drained["reason"], &drained["by"]),
+        (&"fan".into(), &"an admin".into())
     );
-    let list: Value = serde_json::from_str(&site.get(&alice, "/api/jobs?limit=1").1).unwrap();
-    assert_eq!(
-        (
-            list["jobs"].as_array().unwrap().len(),
-            list["next_before"].as_str()
-        ),
-        (1, Some("2"))
-    );
-    let usage = site.get(&alice, "/api/usage?days=7");
-    assert_eq!(status_of(&usage), "200");
-
-    // Draining is for admins.
-    for who in [&alice, &bob] {
-        assert_eq!(
-            status_of(&site.post(who, "/api/gpus/1/drain", r#"{"reason":"x"}"#)),
-            "403"
-        );
-        assert_eq!(status_of(&site.post(who, "/api/gpus/1/resume", "")), "403");
+    let list: Value = serde_json::from_str(&all[1]).unwrap();
+    assert_eq!(list["jobs"], serde_json::json!([]));
+    assert_eq!(status_of(&site.get("/api/jobs/1")), "404");
+    let timeline: Value = serde_json::from_str(&all[4]).unwrap();
+    for p in timeline["now"].as_array().unwrap() {
+        assert_eq!(p["name"], "Other programs", "{timeline}");
     }
-    assert_eq!(
-        status_of(&site.post(
-            &root,
-            "/api/gpus/1/drain",
-            r#"{"reason":"fan","now":false}"#
-        )),
-        "200"
-    );
-    let status: Value = serde_json::from_str(&site.get(&bob, "/api/status").1).unwrap();
-    assert_eq!(status["gpus"][1]["drained"]["reason"], "fan");
-    assert_eq!(
-        status_of(&site.post(&root, "/api/gpus/1/resume", "")),
-        "200"
-    );
-    assert_eq!(
-        status_of(&site.post(&root, "/api/gpus/9/resume", "")),
-        "404"
-    );
-    // An admin sees and may cancel it.
-    assert_eq!(status_of(&site.get(&root, "/api/jobs/1")), "200");
-    assert_eq!(
-        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
-        "200"
-    );
-    assert_eq!(
-        status_of(&site.post(&alice, "/api/jobs/2/cancel", "")),
-        "409"
-    );
-}
-
-#[test]
-fn web_log_pieces_end_on_a_character_boundary() {
-    let site = Site::start();
-    // 65535 bytes, then a two-byte letter that straddles the 64 KiB piece.
-    submit_as(&site.d, ALICE, "wide", "printf '%65535s' x; printf 'é\\n'");
-    site.d.job_state(1, "done");
-    let alice = site.login(ALICE);
-    let first: Value =
-        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=0").1).unwrap();
-    assert_eq!(first["data"].as_str().unwrap().len(), 65535);
-    assert_eq!(
-        (first["next_offset"].as_u64(), first["eof"].as_bool()),
-        (Some(65535), Some(false))
-    );
-    let second: Value =
-        serde_json::from_str(&site.get(&alice, "/api/jobs/1/log?offset=65535").1).unwrap();
-    assert_eq!(second["data"], "é\n");
-    assert_eq!(
-        (second["next_offset"].as_u64(), second["eof"].as_bool()),
-        (Some(65538), Some(true))
-    );
-    // Without an offset: the last 64 KiB, although the last piece read is 2 bytes.
-    let tail: Value = serde_json::from_str(&site.get(&alice, "/api/jobs/1/log").1).unwrap();
-    assert_eq!(tail["data"].as_str().unwrap().len(), 65536);
-    assert!(tail["data"].as_str().unwrap().ends_with("xé\n"), "{tail}");
-    assert_eq!(
-        (tail["next_offset"].as_u64(), tail["eof"].as_bool()),
-        (Some(65538), Some(true))
-    );
 }
 
 #[tokio::test]
@@ -3169,7 +2989,7 @@ fn spent_card_hours_do_not_hold_cpu_only_jobs() {
 
 /// Ports held by another program cost what listens on them, and nothing else.
 #[test]
-fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
+fn held_ports_are_reported_and_retried() {
     let hold = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let (web, gate) = (hold(), hold());
     let addr = |l: &std::net::TcpListener| l.local_addr().unwrap().to_string();
@@ -3186,7 +3006,6 @@ fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
         .unwrap()
         .contains("another program holds"));
     assert_eq!(s["services"][0]["state"], "unavailable");
-    assert_ne!(d.output(&["web"]).0, 0, "a link to someone else's port");
     let (code, said) = d.output(&["doctor"]);
     assert!(
         code != 0 && said.contains("another program holds"),
@@ -3197,7 +3016,9 @@ fn held_ports_are_reported_and_retried_and_no_login_link_is_handed_out() {
     d.job_state(id, "done");
 
     drop(web);
-    d.until("the web port is ours", |_| d.output(&["web"]).0 == 0);
+    d.until("the web port is ours", |s| {
+        s["error"].to_string().contains(&gate_at)
+    });
     assert_eq!(d.status().unwrap()["services"][0]["state"], "unavailable");
     drop(gate);
     let s = d.until("all ports ours", |s| s["error"].is_null());
@@ -3635,25 +3456,6 @@ fn a_whole_array_is_cancelled_at_once() {
     ended(id..id + 2);
 }
 
-#[test]
-fn the_web_interface_cancels_a_whole_array() {
-    let site = Site::start();
-    let body = r#"{"kind":"submit","name":"a","class":"batch","array":[0,1,1],"cmd":["sleep","30"],"cwd":"/","request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
-    assert!(request(&site.d, ALICE, "POST", "/v1/jobs", body).contains("\"id\":1"));
-    let (alice, bob) = (site.login(ALICE), site.login(BOB));
-    let (_, task) = site.get(&alice, "/api/jobs/2");
-    let task: Value = serde_json::from_str(&task).unwrap();
-    assert_eq!(task["array_id"], "1", "{task}");
-    let path = "/api/jobs/2/cancel?array=true";
-    assert_eq!(status_of(&site.post(&bob, path, "")), "404");
-    assert_eq!(status_of(&site.post(&alice, path, "")), "200");
-    site.d.until("both over", |s| {
-        [1, 2]
-            .iter()
-            .all(|&id| job(s, id)["state"] != "queued" && job(s, id)["state"] != "running")
-    });
-}
-
 /// Rewrite the configuration and have the daemon read it; what it said.
 fn reload(d: &Daemon, config: &str) -> (i32, String) {
     std::fs::write(d.path("config.toml"), config).unwrap();
@@ -3666,7 +3468,6 @@ fn reload(d: &Daemon, config: &str) -> (i32, String) {
 fn a_reload_changes_what_is_new_and_disturbs_nothing_that_runs() {
     let site = Site::start();
     let (d, base) = (&site.d, format!("[daemon]\ndashboard = '{}'\n", site.host));
-    let session = site.login(ALICE);
     let pid = |d: &Daemon| d.child.id();
     let before = pid(d);
     let two = d.submit(&["--gpus", "2"], "sleep 6");
@@ -3691,7 +3492,7 @@ fn a_reload_changes_what_is_new_and_disturbs_nothing_that_runs() {
     assert_eq!(job(&s, 4)["cpus"], 3);
     // Above the new limit, both go on; what only waited can never start now.
     assert_eq!(job(&s, two)["state"], "running", "{s}");
-    assert_eq!(status_of(&site.get(&session, "/api/status")), "200");
+    assert_eq!(status_of(&site.get("/api/status")), "200");
     assert_eq!(run.wait().unwrap().code(), Some(7));
     d.job_state(two, "done");
     let s = d.job_state(queued, "failed");
@@ -3730,7 +3531,7 @@ fn a_reload_changes_what_is_new_and_disturbs_nothing_that_runs() {
     );
     assert_eq!(d.output(&["submit", "--no-gpu", "--", "true"]).0, 0);
     assert_eq!(job(&d.job_state(6, "done"), 6)["cpus"], 4);
-    assert_eq!(status_of(&site.get(&session, "/api/status")), "200");
+    assert_eq!(status_of(&site.get("/api/status")), "200");
     assert_eq!(pid(d), before);
 }
 
@@ -3824,23 +3625,6 @@ fn drain_preempt_clears_a_card_of_what_may_be_stopped() {
     assert_eq!(s["services"][0]["state"], "stopped", "{s}");
     assert_eq!(d.output(&["undrain", "0"]).0, 0);
     assert!(wanted.join().unwrap().starts_with("HTTP/1.1 200"));
-}
-
-#[test]
-fn an_admin_may_clear_a_card_from_the_web() {
-    let site = Site::start();
-    submit_as(&site.d, ALICE, "stays", "sleep 30");
-    site.d.job_state(1, "running");
-    let clear = r#"{"reason":"fan","preempt":true}"#;
-    let (alice, root) = (site.login(ALICE), site.login(0));
-    let no = site.post(&alice, "/api/gpus/0/drain", clear);
-    assert_eq!(status_of(&no), "403");
-    let (_, left) = site.post(&root, "/api/gpus/0/drain", clear);
-    let left: Value = serde_json::from_str(&left).unwrap();
-    assert_eq!(
-        (&left["left"][0]["id"], &left["left"][0]["name"]),
-        (&"1".into(), &"stays".into())
-    );
 }
 
 #[test]
@@ -3969,18 +3753,12 @@ fn users_change_only_their_own_jobs_within_their_limits() {
     assert!(edit(ALICE, park).starts_with("HTTP/1.1 204"));
     assert!(edit(ALICE, unpark).contains("only an admin"));
     d.until("told why", |s| job(s, id)["detail"] == "parked by an admin");
-    let (alice, bob) = (site.login(ALICE), site.login(BOB));
-    let path = format!("/api/jobs/{id}/edit");
-    assert_eq!(status_of(&site.post(&bob, &path, unpark)), "404");
-    assert_eq!(status_of(&site.post(&alice, &path, unpark)), "403");
-    assert_eq!(status_of(&site.post(&alice, &path, r#"{"cpus":2}"#)), "200");
-    let shown: Value =
-        serde_json::from_str(&site.get(&alice, &format!("/api/jobs/{id}")).1).unwrap();
+    assert!(edit(ALICE, r#"{"cpus":2}"#).starts_with("HTTP/1.1 204"));
+    let shown = site.json(&format!("/api/jobs/{id}"));
     assert_eq!(shown["parked"], true, "{shown}");
     assert_eq!(shown["cpus"], 2, "{shown}");
-    let admin = site.login(0);
-    assert_eq!(status_of(&site.post(&admin, &path, unpark)), "200");
+    assert!(edit(0, unpark).starts_with("HTTP/1.1 204"));
     d.output(&["cancel", &busy.to_string()]);
     d.job_state(id, "done");
-    assert_eq!(status_of(&site.post(&alice, &path, park)), "409");
+    assert!(edit(ALICE, park).contains("already ended"));
 }

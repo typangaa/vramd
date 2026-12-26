@@ -8,6 +8,15 @@ use super::jobs::KEYS;
 use super::*;
 use crate::probe::GpuProcess;
 
+/// 256 random bits as hex, read from `source`.
+fn random(source: &str) -> Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 32];
+    let f = std::fs::File::open(source).and_then(|mut f| f.read_exact(&mut bytes));
+    f.context("no randomness")?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// The process behind a request, as the kernel names it.
 #[derive(Debug, Clone, Copy)]
 pub struct Caller {
@@ -47,19 +56,10 @@ pub fn user_name(uid: u32) -> String {
     name
 }
 
-fn id(what: &str, user: &str) -> Vec<String> {
-    let out = Command::new("id").args([what, "--", user]).output();
+pub(super) fn groups(user: &str) -> Vec<String> {
+    let out = Command::new("id").args(["-Gn", "--", user]).output();
     let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
     text.split_whitespace().map(str::to_string).collect()
-}
-
-pub(super) fn groups(user: &str) -> Vec<String> {
-    id("-Gn", user)
-}
-
-/// By number, for `admin_group` may be one.
-pub(super) fn member(user: &str, gid: u32) -> bool {
-    id("-G", user).contains(&gid.to_string())
 }
 
 /// An unknown group is an error: a typo must not go unnoticed.
@@ -312,7 +312,7 @@ impl Daemon {
     }
 
     pub fn new_key(&self, who: &Caller) -> Result<(i64, String)> {
-        let key = format!("vk_{}", crate::web::random(crate::web::URANDOM)?);
+        let key = format!("vk_{}", random("/dev/urandom")?);
         let hash = crate::gate::hash_key(&key);
         let mut inner = self.lock();
         // Each is a write on disk, so they count like submits.
@@ -352,5 +352,17 @@ impl Daemon {
             bail!("the backup needs an absolute path");
         }
         self.lock().store.backup(dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_randomness_is_an_error_not_a_panic() {
+        assert!(random("/nonexistent").is_err());
+        assert!(random("/dev/null").is_err());
+        assert_eq!(random("/dev/urandom").unwrap().len(), 64);
     }
 }

@@ -62,9 +62,9 @@ export async function mock(request, params) {
   expect(res.ok()).toBeTruthy()
 }
 
-export async function login(page, code = 'admin') {
-  await page.goto(`/#code=${code}`)
-  await expect(page.getByRole('button', { name: 'Log out' })).toBeVisible()
+export async function open(page) {
+  await page.goto('/')
+  await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
 }
 
 export async function checkNoOverflow(page, width, height = 844) {

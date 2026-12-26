@@ -1,5 +1,4 @@
-import { Component, createContext, useCallback, useContext, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
-import { api } from './api.js'
+import { Component, createContext, useContext, useEffect, useId, useState, useSyncExternalStore } from 'react'
 import { clockTime, fullTime, relativeTime } from './format.js'
 import { Button } from './shadcn.jsx'
 
@@ -59,45 +58,6 @@ export class ErrorBoundary extends Component {
       </main>
     )
   }
-}
-
-const ToastCtx = createContext(() => {})
-const useToast = () => useContext(ToastCtx)
-
-export function ToastProvider({ children }) {
-  const [items, setItems] = useState([])
-  const seq = useRef(0)
-  const timers = useRef(new Map())
-
-  const dismiss = useCallback((id) => {
-    clearTimeout(timers.current.get(id))
-    timers.current.delete(id)
-    setItems((list) => list.filter((item) => item.id !== id))
-  }, [])
-
-  const push = useCallback((text, tone = 'ok') => {
-    const id = ++seq.current
-    setItems((list) => [...list.slice(-3), { id, text, tone }])
-    timers.current.set(id, setTimeout(() => dismiss(id), 4500))
-  }, [dismiss])
-
-  useEffect(() => () => {
-    for (const t of timers.current.values()) clearTimeout(t)
-  }, [])
-
-  return (
-    <ToastCtx.Provider value={push}>
-      {children}
-      <div className="fixed right-4 bottom-4 z-40 grid max-w-[min(360px,calc(100vw-32px))] gap-2" role="status" aria-live="polite" aria-atomic="false">
-        {items.map((t) => (
-          <div key={t.id} className={`flex items-center justify-between gap-3 rounded-lg border bg-card py-2 pr-2 pl-4 shadow-lg ${t.tone === 'danger' ? 'text-destructive' : ''}`}>
-            <span className="wrap">{t.text}</span>
-            <Button variant="ghost" size="icon" aria-label="Dismiss notification" onClick={() => dismiss(t.id)}>×</Button>
-          </div>
-        ))}
-      </div>
-    </ToastCtx.Provider>
-  )
 }
 
 const NowCtx = createContext(Math.floor(Date.now() / 1000))
@@ -202,89 +162,5 @@ export function Meter({ label, value, max, text, tone }) {
       <div className="mb-1.5 flex flex-wrap justify-between gap-2 text-[13px]"><label htmlFor={id}>{label}</label><span>{text}</span></div>
       <progress id={id} className={cls} value={Math.min(value, max)} max={max || 1}>{text}</progress>
     </div>
-  )
-}
-
-export function CopyButton({ text, label = 'Copy', toast: toastMsg, disabled = false }) {
-  const [copied, setCopied] = useState(false)
-  const toast = useToast()
-  const timer = useRef(null)
-  useEffect(() => () => clearTimeout(timer.current), [])
-
-  if (!navigator.clipboard) return null
-  const onCopy = () => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopied(true)
-      if (toastMsg) toast(toastMsg)
-      clearTimeout(timer.current)
-      timer.current = setTimeout(() => setCopied(false), 1800)
-    }, () => {
-      toast('Could not copy to clipboard.', 'danger')
-    })
-  }
-  return (
-    <Button size="sm" disabled={disabled} onClick={onCopy}>{copied ? 'Copied' : label}</Button>
-  )
-}
-
-export function Confirm({ title, action, tone = 'danger', onConfirm, onClose, children }) {
-  const ref = useRef(null)
-  const titleId = useId()
-  useEffect(() => { if (!ref.current.open) ref.current.showModal() }, [])
-  return (
-    <dialog ref={ref} aria-labelledby={titleId} onClose={onClose}>
-      <h2 id={titleId}>{title}</h2>
-      <div className="mt-3 grid gap-2">{children}</div>
-      <div className="mt-5 flex flex-wrap justify-end gap-2">
-        <Button autoFocus onClick={() => ref.current.close()}>Back</Button>
-        <Button variant={tone === 'danger' ? 'destructive' : 'default'} onClick={() => { ref.current.close(); onConfirm() }}>{action}</Button>
-      </div>
-    </dialog>
-  )
-}
-
-// Runs a POST, keeping its error for display and firing an optional toast on success.
-export function useAction(after) {
-  const [error, setError] = useState(null)
-  const [busy, setBusy] = useState(false)
-  const toast = useToast()
-  const run = async (path, body, opts = {}) => {
-    setBusy(true)
-    setError(null)
-    let result = { ok: false, data: null }
-    try {
-      const data = await api(path, { method: 'POST', body })
-      result = { ok: true, data }
-      if (opts.toast) toast(opts.toast)
-    } catch (e) {
-      setError(e.message)
-    }
-    setBusy(false)
-    after?.()
-    return result
-  }
-  return { run, error, busy }
-}
-
-// With `array`, every unfinished task of the job's array.
-export function CancelButton({ job, action, array = false }) {
-  const [asking, setAsking] = useState(false)
-  const what = array ? `array ${job.array_id}` : `job ${job.id}`
-  const label = action.busy ? 'Cancelling…' : (array ? 'Cancel array' : 'Cancel')
-  return (
-    <>
-      <Button variant="destructive" size="sm" disabled={action.busy} aria-busy={action.busy || undefined}
-        onClick={() => setAsking(true)} aria-label={`Cancel ${what}`}>{label}</Button>
-      {asking && (
-        <Confirm title={`Cancel ${what}?`} action={array ? 'Cancel all tasks' : 'Cancel job'} onClose={() => setAsking(false)}
-          onConfirm={() => action.run(
-            `jobs/${encodeURIComponent(job.id)}/cancel${array ? '?array=true' : ''}`,
-            undefined,
-            { toast: `Cancelled ${what}` },
-          )}>
-          <p className="wrap">{job.name}</p>
-        </Confirm>
-      )}
-    </>
   )
 }

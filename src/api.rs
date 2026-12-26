@@ -428,7 +428,6 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/drains", get(drains).post(drain))
         .route("/v1/drains/{gpu}", delete(undrain))
         .route("/v1/jobs/{id}/log", get(log))
-        .route("/v1/web/code", post(crate::web::code))
         .route("/v1/lease", post(lease))
         .route("/v1/lease/{id}", post(reattach))
         .route("/v1/keys", post(key_new).get(key_list))

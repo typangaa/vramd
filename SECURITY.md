@@ -28,8 +28,8 @@ Parts and trust:
   state of a service named in `/etc/vramd/config.toml`. The helper takes the unit
   and its user from that file, and refuses if anyone but root can write it.
 
-What a user cannot do through vramd: see the name, command or log of another
-user's job, or cancel it. What any local user can see: the cards, how full they
+What a user cannot do through vramd: see the command or log of another user's
+job, or cancel it; nor its name, if `web_names = false` (see below). What any local user can see: the cards, how full they
 are, and anonymous occupancy.
 
 Known limits:
@@ -67,8 +67,10 @@ Known limits:
 
 ## Web interface
 
-Login is by a one-time code from `vramd web`, which gives a bearer token valid
-for 12 hours; there are no cookies. It listens on loopback unless configured
-otherwise, checks `Host`, and sends a strict Content-Security-Policy. `/metrics`
-needs no login and shows machine totals to any local user. Nor do the page itself
-and its docs, which hold nothing about the machine.
+It has no login and listens on loopback only. It only shows: no request to it
+changes anything. **Every local user, and every program on the machine, can read**
+the cards, LLM servers, usage, and the names, owners and resources of all jobs,
+also in single-user mode. It never shows commands, directories or logs. With
+`[daemon] web_names = false` it shows totals only. It checks `Host`, so that a
+web site cannot read it through your browser, and sends a strict
+Content-Security-Policy. `/metrics` has machine totals.

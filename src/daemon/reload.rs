@@ -73,10 +73,6 @@ impl Daemon {
             }
         }
         drop(inner);
-        if self.system {
-            let gid = new.daemon.admin_gid;
-            crate::web::regroup(|user| gid.is_some_and(|g| access::member(user, g)));
-        }
         self.kick.notify_one();
         Ok(())
     }
@@ -219,7 +215,5 @@ mod tests {
         assert!(admin());
         reload(SERVICE).unwrap();
         assert!(!admin());
-        // For web sessions the user database is asked, by number.
-        assert!(access::member("root", 0) && !access::member("root", 4242));
     }
 }

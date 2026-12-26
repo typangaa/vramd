@@ -18,7 +18,7 @@ it comes back afterwards.
   new ones wait while the server is away.
 - For one user or several: per-user limits, quotas, fair share, job arrays and
   dependencies.
-- A web interface (one-time login link) and Prometheus metrics.
+- A web interface to watch it all, without a login, and Prometheus metrics.
 
 It is not a cluster scheduler; see [compared with Slurm](compared-with-slurm.md).
 
