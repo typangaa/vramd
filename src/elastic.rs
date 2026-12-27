@@ -1,9 +1,3 @@
-//! Change the VRAM of a running server, and check that it happened.
-//!
-//! The caller drains the server first (Strata refuses, HTTP 400, while batch
-//! slots are decoding), stops it instead on any error, and resizes again when
-//! a restarted server has lost the setting (see `over`).
-
 use std::future::Future;
 use std::process::Stdio;
 use std::time::Duration;
@@ -19,21 +13,15 @@ use crate::config::{fill, Hook};
 use crate::probe::{GpuProcess, Snapshot};
 use crate::sched::RESIZE_MARGIN_MIB;
 
-/// Looks at the card this often after a shrink, this far apart.
 const SETTLE_TRIES: u32 = 8;
 const SETTLE: Duration = Duration::from_millis(250);
 
-/// What the server really holds, and could: per card, on whichever of its
-/// cards that is most.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Measured {
     pub server_mib: u64,
-    /// Its own memory and what is free beside it.
     pub room_mib: u64,
 }
 
-/// The processes on `cards` whose control group is `own`. `None` when a card
-/// cannot be read or nothing there is.
 pub fn measure(snap: &Snapshot, own: impl Fn(&str) -> bool, cards: &[u32]) -> Option<Measured> {
     let mut most = Measured::default();
     for index in cards {
@@ -46,15 +34,10 @@ pub fn measure(snap: &Snapshot, own: impl Fn(&str) -> bool, cards: &[u32]) -> Op
     (most.server_mib > 0).then_some(most)
 }
 
-/// Grown well past what it was asked to be, as after a restart. A server that
-/// landed a step high grows a little more while it decodes: that is not it.
 pub fn over(server_mib: u64, target_mib: u64) -> bool {
     server_mib > target_mib.saturating_add(2 * RESIZE_MARGIN_MIB)
 }
 
-/// Make the server use `target` on each of its cards, or with `None` run a
-/// `restore` hook. Returns its real size, which is an error if above `limit`: a server may say yes
-/// without getting there.
 pub async fn resize<F, Fut>(
     (backend, key): (&str, Option<&HeaderValue>),
     hook: &Hook,
@@ -82,7 +65,6 @@ where
                 return Ok(now.server_mib);
             }
             if now.room_mib > room + RESIZE_MARGIN_MIB {
-                // A job beside it ended: that much is free without shrinking.
                 room = now.room_mib;
                 call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
             }
@@ -97,7 +79,6 @@ where
         .map_err(|_| anyhow!("resize timed out after {timeout:?}"))?
 }
 
-/// Run the hook. Dropping this kills a command and closes a connection.
 async fn call(
     (backend, key): (&str, Option<&HeaderValue>),
     hook: &Hook,
@@ -155,9 +136,7 @@ mod tests {
         Works,
         Refuses,
         Hangs,
-        /// Says yes and does nothing.
         Lies,
-        /// Stops at the next 512 MiB step above what it was asked for.
         Coarse,
     }
 
@@ -165,8 +144,6 @@ mod tests {
         "Bearer llm-key".parse().unwrap()
     }
 
-    /// Like Strata: told how much to leave free, never below its floor. It
-    /// answers only to its key.
     async fn server(mood: Mood) -> (String, Arc<AtomicU64>) {
         let size = Arc::new(AtomicU64::new(FULL));
         let state = size.clone();
@@ -235,7 +212,6 @@ mod tests {
         let (backend, size) = server(Mood::Works).await;
         let looks = AtomicU64::new(0);
         let probe = || async {
-            // 6000 MiB more from the second look on.
             let gone = looks.fetch_add(1, SeqCst) > 0;
             Ok(Measured {
                 server_mib: size.load(SeqCst),
@@ -256,7 +232,6 @@ mod tests {
             shrink(&backend, &size, 10_000, SECOND).await.unwrap(),
             10_000
         );
-        // A restart loses the setting; asking again brings it back.
         size.store(FULL, SeqCst);
         assert!(over(size.load(SeqCst), 10_000));
         assert_eq!(
@@ -278,7 +253,6 @@ mod tests {
     #[tokio::test]
     async fn a_server_that_moves_in_steps_still_makes_room() {
         let (backend, size) = server(Mood::Coarse).await;
-        // The scheduler asks `RESIZE_MARGIN_MIB` below what must be free.
         for fits in [10_241, 10_500, 10_752] {
             let hook = hook("{\"reserve_mib\":{free_mib}}");
             let target = Some(fits - RESIZE_MARGIN_MIB);
@@ -299,7 +273,6 @@ mod tests {
             );
             let landed = got.await.unwrap();
             assert!(landed <= fits);
-            // Its buffers while decoding do not start another resize.
             assert!(!over(landed + 100, fits - RESIZE_MARGIN_MIB));
         }
     }
@@ -344,10 +317,8 @@ mod tests {
                 .map(|m| (m.server_mib, m.room_mib))
         };
         assert_eq!(on("llm.service", &[1]), Some((50, 90)));
-        // The most of each, though on different cards.
         assert_eq!(on("llm.service", &[1, 2]), Some((50, 100)));
         assert_eq!(on("llm.service", &[2, 1]), Some((50, 100)));
-        // Card 0 cannot be read: what is there is not known.
         assert_eq!(on("llm.service", &[1, 0]), None);
         assert_eq!(on("gone.service", &[1, 2]), None);
     }

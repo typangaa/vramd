@@ -1,8 +1,5 @@
-//! Making the queue agree with the machine: at start, and every tick.
-
 use super::*;
 
-/// The database, after checking that nothing from vramd 1.x would be lost.
 pub(super) fn open_store(dir: &Path) -> Result<Store> {
     #[derive(Deserialize)]
     struct Old {
@@ -47,17 +44,12 @@ pub(super) fn open_store(dir: &Path) -> Result<Store> {
 }
 
 const NOT_STARTED: &str = "queued again: it had not started";
-/// How long a start that was on its way when we died may take to show.
 const LATE_START: Duration = Duration::from_secs(5);
 
-/// A submitted job never ran if it has no output, or (a requeued one has a log)
-/// the marker of `grant` is still there.
 fn never_ran(log: &Path) -> bool {
     !log.exists() || log.with_extension("new").exists()
 }
 
-/// The unfinished jobs as they are now. `rebooted` says that the machine, and
-/// so every process, is new since they were recorded.
 pub(super) fn restore(
     store: &Store,
     log: impl Fn(u64, u32) -> PathBuf,
@@ -73,7 +65,6 @@ pub(super) fn restore(
         if rebooted && !submit {
             job.fail("lost in a reboot");
         } else if unstarted && !rebooted {
-            // Its unit may be starting right now: `reap` looks.
             job.unsure = Some(Instant::now());
         } else if unstarted || (interrupted && rec.ask.requeue) {
             job.requeue(match unstarted {
@@ -88,8 +79,6 @@ pub(super) fn restore(
 }
 
 impl Daemon {
-    /// Whether a submitted job is still running. When systemd cannot be asked,
-    /// only a recorded end counts as one.
     pub(super) fn alive(&self, job: &Job, usage: Option<&HashMap<String, Usage>>) -> bool {
         let seen = usage.and_then(|u| u.get(&job.unit())).map(|u| u.alive);
         seen.unwrap_or_else(|| !self.exit_path(job.rec.id).exists())
@@ -108,9 +97,7 @@ impl Daemon {
             for _ in 0..tries {
                 match runner.stop(&unit, force).await {
                     Err(e) if unreachable(&e) => tokio::time::sleep(TICK / 2).await,
-                    // A `run` whose command has ended leaves nothing to stop.
                     Err(e) if format!("{e:#}").contains(" not loaded") => return,
-                    // SIGKILL is sent again and again; say it once.
                     Err(e) if !force => return eprintln!("vramd: cannot stop {unit}: {e:#}"),
                     _ => return,
                 }
@@ -119,14 +106,12 @@ impl Daemon {
         });
     }
 
-    /// Between SIGTERM and SIGKILL for this job.
     pub(super) fn grace_s(&self, rec: &store::Job) -> u64 {
         rec.ask
             .grace_s
             .unwrap_or_else(|| self.config().daemon.grace_s)
     }
 
-    /// Tell a running job to leave, however it is run.
     pub(super) fn revoke(&self, job: &mut Job, why: &str) {
         job.stop(why);
         job.send(Event::Revoke {
@@ -137,7 +122,6 @@ impl Daemon {
         }
     }
 
-    /// Stop the command of a client that is gone.
     pub(super) fn abandon(&self, job: &mut Job) {
         job.rec.state = State::Stopping;
         job.rec.detail.clear();
@@ -145,12 +129,10 @@ impl Daemon {
         self.stop_unit(job, false);
     }
 
-    /// Notice ended jobs and kill those that outstayed their grace.
     pub(super) fn reap(&self, inner: &mut Inner, usage: &HashMap<String, Usage>, rebooting: bool) {
         for job in inner.jobs.values_mut() {
             let grace = Duration::from_secs(self.grace_s(&job.rec));
             let attached = job.rec.ask.kind != Kind::Submit;
-            // Not listening: it has gone, or has yet to find us after a restart.
             let away = attached
                 && job.events.is_none()
                 && job.exit.is_none()
@@ -162,8 +144,6 @@ impl Daemon {
                 continue;
             }
             let ran = job.run_since.map_or(0, |s| s.elapsed().as_secs());
-            // One that has ended (perhaps while we were away) did not outstay it.
-            // A listening client is proof too: a bare hold has no unit in user mode.
             let live = job.exit.is_none()
                 && (job.events.is_some()
                     || (attached || job.spawned) && self.alive(job, Some(usage)));
@@ -185,15 +165,12 @@ impl Daemon {
                     if job.events.is_some() || away {
                         continue;
                     }
-                    // A bare hold's scope, unlike a lease, may outlive its connection.
                     if alive && (self.system || !job.rec.ask.cmd.is_empty()) {
-                        // Its client died while we were away.
                         self.abandon(job);
                     } else {
                         job.settle();
                     }
                 } else if late && seen == Some(true) {
-                    // The client did not do it (suspended, perhaps).
                     self.stop_unit(job, true);
                 } else if !alive && (job.events.is_none() || late) {
                     job.events = None;
@@ -218,13 +195,11 @@ impl Daemon {
                 continue;
             }
             if rebooting && job.rec.ask.requeue && !job.rec.cancelled {
-                // Still `running` on disk, so queued again after the reboot.
                 continue;
             }
             let log = self.log_path(job.rec.id, job.rec.uid);
             let unsure = job.unsure.filter(|_| job.rec.state == State::Running);
             if let Some(since) = unsure.filter(|_| never_ran(&log)) {
-                // Without systemd what we had not let go died with us.
                 let direct = matches!(self.runner, Runner::Direct(_));
                 if direct || since.elapsed() > LATE_START {
                     job.requeue(NOT_STARTED);
@@ -232,7 +207,6 @@ impl Daemon {
                 }
                 continue;
             }
-            // The helper reports the end of a unit; otherwise the wrapper did.
             job.exit = seen.and_then(|u| u.exit).or_else(|| {
                 let text = std::fs::read_to_string(self.exit_path(job.rec.id)).ok()?;
                 text.trim().parse().ok()

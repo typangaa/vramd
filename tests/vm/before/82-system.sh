@@ -15,7 +15,6 @@ wait_for "system daemon" sys alice status
 eq "socket" "$(stat -c '%U:%G %a' /run/vramd/vramd.sock)" "vramd:vramd 666"
 eq "state dir" "$(stat -c '%U %a' /var/lib/vramd)" "vramd 700"
 
-# As alice, with her groups, cwd, environment and only her card.
 install -d -o alice -g alice /home/alice/work
 id=$(cd /home/alice/work && runuser -u alice -- env SECRET=hunter2 PATH=/usr/bin:/bin /usr/local/bin/vramd submit --cpus 1 --ram 200M --gpu 0 \
     -- sh -c 'id; pwd; echo "secret=$SECRET cards=$CUDA_VISIBLE_DEVICES"; python3 /usr/local/lib/probe.py')
@@ -27,7 +26,6 @@ nvidiactl ENXIO
 nvidia0 ENXIO
 nvidia1 EPERM"
 
-# A running job of hers, full of things that must not leak.
 id=$(cd /home/alice && runuser -u alice -- env SECRET=hunter2 PATH=/usr/bin:/bin /usr/local/bin/vramd submit --cpus 1 --ram 200M --gpu 0 \
     --name hush-name -- sh -c 'echo hush-output; exec sleep 8471.5; : hush-arg')
 wait_for "output" sh -c "runuser -u alice -- /usr/local/bin/vramd logs $id | grep -q hush-output"
@@ -53,7 +51,6 @@ for cmd in "logs" "logs -f" "cancel"; do
     grep -q 'no such job' <<<"$hers" || fail "$cmd: $hers"
 done
 
-# Raw requests, claiming to be someone else.
 cat >/usr/local/lib/raw.py <<'PY'
 import socket, sys
 method, path, body = sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else ""
@@ -82,7 +79,6 @@ done
 [[ $(raw POST /v1/admin/backup '{"path":"/var/lib/vramd/copy"}') == *'only an admin'* ]] || fail "bob backed up"
 eq "still running" "$(sjob "$id" state)" running
 
-# Nor anywhere else on the machine.
 unit=vramd-job-$id.service
 pid=$(systemctl show -p MainPID --value $unit)
 shown=$(runuser -u bob -- systemctl show --no-pager $unit)
@@ -99,7 +95,6 @@ for path in /var/lib/vramd /var/log/vramd /run/vramd-helper; do
 done
 grep -q 'hush-output' <<<"$(sys alice logs "$id")" || fail "alice lost her log"
 
-# Priority and the backup are for admins: root and the configured group.
 out=$(ssubmit bob --priority 1 --no-gpu -- true 2>&1) && fail "bob used priority"
 grep -q 'needs an admin' <<<"$out" || fail "priority: $out"
 swait "$(ssubmit carol --priority 1 --no-gpu -- true)" done
@@ -111,7 +106,6 @@ grep -q hush-name <<<"$(sys root status)" || fail "root is no admin"
 sys carol admin backup /var/lib/vramd/copy
 [ -f /var/lib/vramd/copy ] && rm /var/lib/vramd/copy
 
-# One user's connections are limited, and others are still served.
 cat >/usr/local/lib/flood.py <<'PY'
 import socket, time
 held, open_ = [], 0
@@ -146,11 +140,9 @@ sys carol cancel "$id"
 swait "$id" cancelled
 eq detail "$(sjob "$id" detail)" "cancelled, exit 143"
 
-# Ends that the unit reports.
 id=$(ssubmit alice --no-gpu -- sh -c 'exit 3')
 swait "$id" failed
 eq "exit code" "$(sjob "$id" detail)" "exit 3"
-# Also of those that end before systemd has seen their start through.
 id=$(ssubmit alice --no-gpu --array 0-39 -- sh -c 'exit 3')
 for task in $(seq "$id" $((id + 39))); do
     swait "$task" failed
@@ -168,7 +160,6 @@ eq "follow" "$(sys alice logs -f "$id")" "one
 two"
 wait_for "units reaped" no_units
 
-# A job's own grace is what its unit gets, through the helper; a whole array ends.
 id=$(ssubmit alice --no-gpu --grace 20s -- sleep 600)
 swait "$id" running
 stop_timeout() { [ "$(systemctl show -p TimeoutStopUSec --value "vramd-job-$1.service")" = 20s ]; }

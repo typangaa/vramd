@@ -1,6 +1,3 @@
-// The scenarios of "How it works", on two simulated 24 GB cards (23.5 GB usable each).
-// step: [heading, explanation, command, GPU 0, GPU 1, waiting]
-// job on a card: [name, GB, kind, note]; waiting job: [name, reason]
 export const FULL = 23.5
 const llm = (gb, note) => ['LLM server', gb, 'llm', note]
 const whole = (name, kind) => [name, FULL, kind || '', 'whole card']

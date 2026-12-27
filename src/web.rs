@@ -1,6 +1,3 @@
-//! The web interface (`/api`, the embedded page) and Prometheus metrics. It only
-//! shows: there is no login, and nothing can be changed through it.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -23,7 +20,6 @@ use crate::store::{self, Filter, State as Run};
 type App = State<Arc<Daemon>>;
 type Out = Result<Json<Value>, Fail>;
 
-/// Why there is no answer, as HTTP.
 struct Fail(StatusCode, String);
 
 impl From<anyhow::Error> for Fail {
@@ -42,8 +38,6 @@ impl IntoResponse for Fail {
     }
 }
 
-/// Whoever looks. Without `[daemon] web_names` it is a stranger, who sees how much
-/// is taken but not by whom.
 fn viewer(d: &Daemon) -> Caller {
     Caller {
         uid: u32::MAX,
@@ -57,7 +51,6 @@ async fn status(State(d): App) -> Out {
     let (c, all) = (&viewer(&d), d.status());
     let s = d.status_for(c);
     let count = |state: &str| all.jobs.iter().filter(|j| j.state == state).count();
-    // Only unfinished jobs hold memory, however many ended after they started.
     let mut users = BTreeMap::new();
     for state in [Run::Running, Run::Stopping] {
         let f = Filter {
@@ -74,7 +67,6 @@ async fn status(State(d): App) -> Out {
         };
         let allocations: Vec<Value> = s.jobs.iter().filter(held).map(|j| match users.get(&j.id) {
             Some(u) => json!({ "job_id": j.id.to_string(), "user": u, "label": j.name, "vram_mib": j.vram_mib }),
-            // Someone else's: only that the memory is taken.
             None => json!({ "job_id": null, "user": null, "label": null, "vram_mib": j.vram_mib }),
         }).collect();
         let drained = drains.iter().find(|x| x.gpu_uuid == g.uuid);
@@ -104,7 +96,6 @@ fn job(r: &store::Job) -> Value {
     })
 }
 
-/// Everything a query string may hold.
 #[derive(serde::Deserialize)]
 struct Q {
     state: Option<Run>,
@@ -176,8 +167,6 @@ async fn usage(State(d): App, Query(q): Query<Q>) -> Out {
     Ok(Json(json!({ "days": days, "users": users })))
 }
 
-/// What every program held over the last hours, in steps, and holds now. Without
-/// names, all but the services are one.
 async fn timeline(State(d): App, Query(q): Query<Q>) -> Out {
     let names = viewer(&d).admin;
     let (hours, step) = match q.hours {
@@ -250,7 +239,6 @@ async fn timeline(State(d): App, Query(q): Query<Q>) -> Out {
     })))
 }
 
-/// The three embedded files, under their fixed names.
 async fn assets(uri: axum::http::Uri) -> Response {
     let (kind, body) = match uri.path() {
         "/" => (
@@ -265,8 +253,6 @@ async fn assets(uri: axum::http::Uri) -> Response {
     ([(header::CONTENT_TYPE, kind)], body).into_response()
 }
 
-/// Refuse foreign hosts, or a web site could read this through a name of its own
-/// that points here (DNS rebinding), and set the headers every answer needs.
 async fn guard(State(d): App, req: Request, next: Next) -> Response {
     let ours = crate::api::is_local_host(req.headers())
         || req
@@ -304,14 +290,12 @@ pub fn router(d: Arc<Daemon>) -> Router {
         .with_state(d)
 }
 
-/// Escape a label value for the Prometheus text exposition format.
 fn escape_label(v: &str) -> String {
     v.replace('\\', "\\\\")
         .replace('"', "\\\"")
         .replace('\n', "\\n")
 }
 
-/// One metric with all its samples; HELP and TYPE may appear only once.
 fn family(out: &mut String, name: &str, help: &str, label: &str, samples: Vec<(String, u64)>) {
     out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
     for (value_of_label, value) in samples {
@@ -323,13 +307,11 @@ fn family(out: &mut String, name: &str, help: &str, label: &str, samples: Vec<(S
     }
 }
 
-/// Render the status as Prometheus text exposition format.
 #[rustfmt::skip]
 pub fn metrics(s: &Status) -> String {
     let mut out = String::new();
     let gpu = |f: fn(&GpuInfo) -> u64| s.gpus.iter().map(|g| (g.index.to_string(), f(g))).collect();
     let svc = |f: fn(&ServiceStatus) -> u64| s.services.iter().map(|v| (v.name.clone(), f(v))).collect();
-    // A card that does not report a value has no sample.
     let some = |f: fn(&GpuInfo) -> Option<u32>| s.gpus.iter().filter_map(|g| Some((g.index.to_string(), f(g)?.into()))).collect();
     let one = |v: u64| vec![(String::new(), v)];
     let count = |state: &str| s.jobs.iter().filter(|j| j.state == state).count() as u64;
@@ -430,7 +412,6 @@ mod tests {
         let mut s = sample();
         s.services[0].state = "stopped".into();
         let m = metrics(&s);
-        // The escaped name ends with a quote before the value; check via substring of state.
         assert!(m.contains("vramd_service_up{service=\"web\\n\\\"svc\\\"\"} 0"));
     }
 

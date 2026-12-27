@@ -55,7 +55,6 @@ function freeCards(s, nowSec, jobs) {
     || s.services.some((sv) => sv.state !== 'stopped' && sv.gpus.includes(g.index))
   ))
   if (busy.length < usable.length) return `${usable.length - busy.length} of ${s.gpus.length} cards free`
-  // When a card's jobs are all known and must all end, and nothing else is on it.
   const ends = busy.map((g) => {
     const here = g.allocations.map((a) => jobs.find((j) => j.id === a.job_id))
     const known = here.length && here.every((j) => j?.time_limit_s && j.vram_mib)
@@ -159,7 +158,6 @@ function Block({ run, on, pick, left, right, top, height, tall }) {
   const width = Math.max(right - left - 2, 3)
   const style = { left, width, top, height, background: run.color, color: 'var(--on-program)' }
   const about = `${label(run)}, ${hm(run.start)} to ${run.live ? 'now' : hm(run.end)}`
-  // Too narrow for a finger or a label: the history log in Usage has it too.
   if (width < 24) return <div className={`${BLOCK} cursor-pointer`} style={style} title={about} onClick={() => pick(run.key)} />
   return (
     <button type="button" aria-pressed={on} aria-label={about} title={about} style={style} onClick={() => pick(run.key)}
@@ -174,7 +172,6 @@ function Block({ run, on, pick, left, right, top, height, tall }) {
   )
 }
 
-// What is known to come on a card: until when its jobs may run, and what is expected to start then.
 function planned(gpu, t, queued, to) {
   const bounded = t.runs.filter((r) => r.mustEnd > t.nowSec && r.cards.includes(gpu.index)).sort((a, b) => b.mustEnd - a.mustEnd)
   if (!bounded.length) return []

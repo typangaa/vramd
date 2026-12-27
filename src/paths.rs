@@ -1,5 +1,3 @@
-//! Where the config, state and socket live. Each can be overridden.
-
 use std::path::{Path, PathBuf};
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -12,14 +10,12 @@ fn home() -> PathBuf {
     env_path("HOME").unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// The configuration of the system daemon.
 pub const SYSTEM_CONFIG: &str = "/etc/vramd/config.toml";
 
 pub fn named_config() -> Option<PathBuf> {
     env_path("VRAMD_CONFIG")
 }
 
-/// Whether a system daemon or its helper runs here.
 pub fn system_mode() -> bool {
     ["/run/vramd-helper", "/run/vramd/vramd.sock"]
         .iter()
@@ -49,8 +45,6 @@ pub fn state_dir() -> PathBuf {
     })
 }
 
-/// Where the command line looks: the system daemon's socket, which only root
-/// can create, goes before the user's own.
 pub fn client_socket() -> PathBuf {
     let system = PathBuf::from("/run/vramd/vramd.sock");
     match env_path("VRAMD_SOCKET") {
@@ -59,7 +53,6 @@ pub fn client_socket() -> PathBuf {
     }
 }
 
-/// Where the daemon listens.
 pub fn socket() -> PathBuf {
     env_path("VRAMD_SOCKET").unwrap_or_else(|| {
         env_path("XDG_RUNTIME_DIR")

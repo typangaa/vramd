@@ -1,5 +1,3 @@
-//! Reverse proxy in front of a server that may be stopped. See `service::Handle`.
-
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::os::fd::AsRawFd;
@@ -22,13 +20,8 @@ use crate::config::Service;
 use crate::service::{Handle, InFlight, State};
 
 const MAX_PER_USER: usize = 8;
-/// Open connections per address: whoever opens more, without a key even, must
-/// not use up the files of the whole daemon.
 const CONNECTIONS: usize = 256;
-/// As many of them for one other machine, so that it cannot take them all.
 const PER_CLIENT: usize = 128;
-/// A client that takes nothing for this long is gone (asleep, perhaps), and its
-/// request no longer keeps the server from resizing.
 const STALLED: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -43,19 +36,16 @@ pub fn hash_key(key: &str) -> String {
 pub struct Access {
     pub keys: Option<Keys>,
     pub backend_key: Option<HeaderValue>,
-    /// Requests per user, over all addresses of the service.
     pub counts: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
 struct Clients {
     tcp: TcpListener,
     free: Arc<Semaphore>,
-    /// Shared by the open connections of each other machine.
     peers: HashMap<IpAddr, Arc<()>>,
 }
 
 impl Clients {
-    /// `None` when `ip` has its share. Everyone on this machine has the same one.
     fn share(&mut self, ip: IpAddr) -> Option<Arc<()>> {
         self.peers.retain(|_, p| Arc::strong_count(p) > 1);
         if ip.is_loopback() {
@@ -66,7 +56,6 @@ impl Clients {
     }
 }
 
-/// Held for as long as the connection is open.
 #[derive(Clone, Debug)]
 struct Open {
     _one: Arc<(OwnedSemaphorePermit, Arc<()>)>,
@@ -149,12 +138,9 @@ struct Gate {
     backend: String,
     handle: Arc<Handle>,
     health_path: String,
-    /// Routes of the server that clients may not call.
     reserved: Vec<String>,
-    /// Comes back by itself: a request that only looks need not ask for it.
     resident: bool,
     client: Client<HttpConnector, Body>,
-    /// Listening on loopback: refuse other host names (DNS rebinding).
     local_only: bool,
     access: Access,
 }
@@ -189,7 +175,6 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let mut connector = HttpConnector::new();
     connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
-    // No idle connections are kept: the server comes and goes.
     let client = Client::builder(TokioExecutor::new())
         .pool_max_idle_per_host(0)
         .build(connector);
@@ -223,9 +208,6 @@ fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
-/// The path as a lenient server might route it: decoded and in lower case.
-/// `None` when that is anyone's guess (empty or dot segments, `\`, `;`,
-/// a bad or double escape, other than printable ASCII).
 pub(crate) fn canonical(path: &str) -> Option<String> {
     let mut out = String::new();
     let mut bytes = path.bytes();
@@ -248,7 +230,6 @@ pub(crate) fn canonical(path: &str) -> Option<String> {
     Some(out)
 }
 
-/// A browser sent this for a page that is neither the gate's nor this machine's.
 fn cross_site(headers: &HeaderMap) -> bool {
     let get = |name| headers.get(name).map(|v| v.to_str().unwrap_or(""));
     match get("origin") {
@@ -284,7 +265,6 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, mut request: Request) -> R
     }
     let looks = matches!(*request.method(), Method::GET | Method::HEAD);
     let health = looks && request.uri().path() == gate.health_path;
-    // A health check must not wake the server, and needs no key.
     let guard = if health {
         let state = gate.handle.state();
         if state != State::Running {
@@ -295,7 +275,6 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, mut request: Request) -> R
             };
             return axum::Json(serde_json::json!({ "status": status })).into_response();
         }
-        // Nor does it have a body, which could be sent for ever.
         *request.body_mut() = Body::empty();
         for name in [header::CONTENT_LENGTH, header::EXPECT] {
             request.headers_mut().remove(name);
@@ -353,7 +332,6 @@ async fn forward(
     if let Ok(host) = HeaderValue::from_str(&gate.backend) {
         request.headers_mut().insert(header::HOST, host);
     }
-    // Only up to the response headers: a stream may last as long as it likes.
     let limit = gate.handle.timeouts().response;
     let answer = tokio::time::timeout(limit, gate.client.request(request)).await;
     let Ok(answer) = answer else {
@@ -363,7 +341,6 @@ async fn forward(
         Ok(response) => {
             let (mut parts, body) = response.into_parts();
             strip_hop_by_hop(&mut parts.headers);
-            // Keeps the request counted until its response has been sent or abandoned.
             let body = body.map_frame(move |frame| {
                 let _held = &guard;
                 frame

@@ -93,7 +93,6 @@ test('search finds "grace"', async ({ page }) => {
 
   const results = page.locator('.pagefind-ui__result')
   await expect(results.first()).toBeVisible({ timeout: 10000 })
-  // Placeholders come first.
   await expect(page.locator('.pagefind-ui__results')).toContainText(/grace/i, { timeout: 10000 })
 
   watcher.assertClean('search')

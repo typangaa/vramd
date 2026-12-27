@@ -8,11 +8,9 @@ alice
 nvidiactl ENXIO
 nvidia0 ENXIO
 nvidia1 EPERM"
-# A hold with a command is limited like a job, by the defaults.
 limit=$(sys alice hold --gpu 1 -- sh -c 'cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.max' 2>/dev/null)
 eq "hold limit" "$limit" $((8192 << 20))
 
-# Ctrl-C from a terminal reaches the whole foreground group.
 cat >/usr/local/lib/ctrlc.py <<'PY'
 import os, signal, subprocess, sys, time
 flag, argv = sys.argv[1], sys.argv[2:]
@@ -28,7 +26,6 @@ ctrlc() { runuser -u alice -- python3 /usr/local/lib/ctrlc.py "$1" /usr/local/bi
 rm -f /tmp/up
 eq "Ctrl-C of run" "$(ctrlc /tmp/up run --no-gpu --cpus 1 --ram 200M -- sh -c 'touch /tmp/up; exec sleep 712')" 130
 
-# A hold without a command keeps the client itself in the scope.
 rm -f /tmp/go
 ctrlc /tmp/go hold --gpu 1 >/tmp/hold &
 holder=$!
@@ -46,7 +43,6 @@ eq "Ctrl-C of hold" "$(cat /tmp/hold)" 0
 swait "$behind" done
 rm -f /tmp/go /tmp/hold
 
-# Cancelling ends everything the command started; so does killing the client.
 for how in cancel kill; do
     sys alice run --gpu 0 --cpus 1 --ram 200M -- sh -c 'sleep 713 & sleep 714' >/tmp/run 2>&1 &
     runner=$!

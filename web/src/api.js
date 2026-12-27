@@ -17,8 +17,6 @@ async function api(path, signal) {
   return data
 }
 
-// Fetches `path` now and then every `ms` while the page is visible; requests never overlap.
-// Keeps the last data on failure and backs off up to 15 s. `ms` = 0 fetches once.
 export function usePoll(path, ms = 0, done) {
   const [state, setState] = useState({ path, data: null, error: null, updatedAt: null, retrying: false })
   const [tick, setTick] = useState(0)
@@ -69,6 +67,5 @@ export function usePoll(path, ms = 0, done) {
   }, [path, ms, tick])
 
   const refresh = useCallback(() => setTick((t) => t + 1), [])
-  // Never show one path's data under another.
   return state.path === path ? { ...state, refresh } : { data: null, error: null, updatedAt: null, retrying: false, refresh }
 }

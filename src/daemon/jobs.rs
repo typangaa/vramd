@@ -1,44 +1,28 @@
-//! The queue in memory and its persistence: every unfinished job, the requests
-//! that change one, and writing those changes to the store.
-
 use super::*;
 use crate::helper::UnitKind;
 use crate::job_exec::Spec;
 
 pub(super) struct Job {
     pub rec: store::Job,
-    /// The state and `cancelled` as the database has them.
     pub saved: (State, bool),
     pub events: Option<mpsc::UnboundedSender<Event>>,
     pub stop_since: Option<Instant>,
     pub run_since: Option<Instant>,
-    /// The unit has been started (submit only).
     pub spawned: bool,
-    /// What the command returned, when known.
     pub exit: Option<i32>,
     pub impossible_since: Option<Instant>,
-    /// `drain --preempt` wants it off its card: done by the next `schedule`,
-    /// which knows whether it has ended.
     pub evict: bool,
-    /// Recorded as started before we were, but perhaps it never was.
     pub unsure: Option<Instant>,
 }
 
-/// The detail of a job told to leave for someone else.
 pub(super) const PREEMPTED: &str = "preempted";
-/// The detail of a job stopped for its output.
 pub(super) const LOG_OVER: &str = "log larger than max_log";
-/// The detail of a job stopped for outstaying its time limit.
 pub(super) const TIMEOUT: &str = "time limit";
-/// Also the answer about another user's job.
 pub(super) const NO_SUCH_JOB: &str = "no such job";
 
-/// Submits one user may make at once, and how many come back each second.
 const BURST: f64 = 200.0;
 const PER_SECOND: f64 = 5.0;
-/// Most gate keys one user may have.
 pub(super) const KEYS: usize = 100;
-/// Most bytes of specs one user may have unfinished, each array task counted.
 const SPEC_BYTES: usize = 64 << 20;
 
 fn spec_bytes(ask: &Ask) -> usize {
@@ -56,7 +40,6 @@ fn may_ask(who: &Caller, priority: i32, time_s: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-/// `limited`: it gets a control group with limits, so it must say what they are.
 fn check_request(limited: bool, request: &Request) -> Result<()> {
     request.check()?;
     if limited && (request.ram_mib == 0 || request.cpus == 0) {
@@ -65,7 +48,6 @@ fn check_request(limited: bool, request: &Request) -> Result<()> {
     Ok(())
 }
 
-/// The `Instant` of a monotonic second noted before; now when there is none.
 fn since(at: Option<u64>) -> Instant {
     let ago = Duration::from_secs(at.map_or(0, |at| mono().saturating_sub(at)));
     Instant::now().checked_sub(ago).unwrap_or_else(Instant::now)
@@ -73,7 +55,6 @@ fn since(at: Option<u64>) -> Instant {
 
 impl Job {
     pub fn new(rec: store::Job, events: Option<mpsc::UnboundedSender<Event>>) -> Self {
-        // Grace and time limits run on over a restart.
         let stop_since = (rec.state == State::Stopping).then(|| since(rec.stopping));
         let run_since = (rec.state == State::Running).then(|| since(rec.started_mono));
         Job {
@@ -90,7 +71,6 @@ impl Job {
         }
     }
 
-    /// Gives way to more important work.
     pub fn yields(&self) -> bool {
         self.rec.ask.preemptible && self.rec.ask.class != Class::Interactive
     }
@@ -99,13 +79,10 @@ impl Job {
         self.rec.detail == PREEMPTED
     }
 
-    /// Being stopped for something it did, so never to be run again.
     pub fn at_fault(&self) -> bool {
         [LOG_OVER, TIMEOUT].contains(&self.rec.detail.as_str())
     }
 
-    /// The end of a job. Only an exit 0 that nobody forced, or letting go of a
-    /// hold without a command, is success.
     pub fn settle(&mut self) {
         let stopped = if self.rec.cancelled {
             Some("cancelled")
@@ -133,11 +110,9 @@ impl Job {
         self.stop_since = None;
         self.rec.state = state;
         self.rec.detail = detail;
-        // For whoever asks before it is on disk.
         self.rec.exit = self.exit;
     }
 
-    /// It has to leave, or could not stay, before its command ever ran.
     pub fn never_ran(&mut self) {
         if self.preempted() && self.rec.ask.requeue && !self.rec.cancelled {
             self.requeue("preempted, queued again");
@@ -146,14 +121,12 @@ impl Job {
         }
     }
 
-    /// Tell it to leave; grace runs from now.
     pub fn stop(&mut self, why: &str) {
         self.rec.state = State::Stopping;
         self.rec.detail = why.into();
         self.stop_since = Some(Instant::now());
     }
 
-    /// Back into the queue, without cards.
     pub fn requeue(&mut self, why: &str) {
         self.rec.state = State::Queued;
         self.rec.gpus.clear();
@@ -168,7 +141,6 @@ impl Job {
         self.rec.detail = detail.into();
     }
 
-    /// End a job that never got to run, and tell an attached client why.
     pub fn refuse(&mut self, reason: String) {
         self.send(Event::Waiting {
             reason: reason.clone(),
@@ -186,8 +158,6 @@ impl Job {
         kind.unit(self.rec.id)
     }
 
-    /// Its state for the journal: no name, command or environment. The detail may
-    /// quote a user's path, so it is escaped.
     pub fn report(&self) {
         let r = &self.rec;
         let (id, user, cards) = (r.id, &r.user, &r.gpus);
@@ -204,8 +174,6 @@ impl Job {
 }
 
 impl Inner {
-    /// Nothing is held, waits or changes, except parked jobs and servers that are
-    /// up and full.
     pub(super) fn idle(&self) -> bool {
         (self.jobs.values()).all(|j| j.rec.state.ended() || j.rec.parked.is_some())
             && self.reaping.is_empty()
@@ -215,7 +183,6 @@ impl Inner {
                 .all(|s| s.active && !s.busy && s.drain_since.is_none() && s.shrunk.is_none())
     }
 
-    /// Take one submit out of the user's bucket, if there is one.
     pub(super) fn may_submit(&mut self, uid: u32) -> bool {
         let at = Instant::now();
         let (left, then) = self.buckets.entry(uid).or_insert((BURST, at));
@@ -226,9 +193,6 @@ impl Inner {
         ok
     }
 
-    /// Write every job that differs from its row, and drop the ended ones.
-    /// False when that cannot be done: then nothing new is accepted or started
-    /// until a later call succeeds.
     pub(super) fn sync(&mut self) -> bool {
         let result = self.write();
         if let Err(e) = &result {
@@ -240,7 +204,6 @@ impl Inner {
         let before = self.jobs.len();
         self.jobs.retain(|_, j| !j.saved.0.ended());
         if self.jobs.len() != before {
-            // What was refused may fit now: a server must not come back before asking.
             (self.deps_dirty, self.refused) = (true, Default::default());
         }
         self.fault.is_none()
@@ -275,8 +238,6 @@ impl Inner {
         Ok(())
     }
 
-    /// The unfinished job `id` if `who` may act on it, `None` when it has ended.
-    /// Another user's job does not exist.
     pub(super) fn own(&mut self, who: &Caller, id: u64) -> Result<Option<&mut Job>> {
         let owner = match self.jobs.get(&id) {
             Some(j) => Some(j.rec.uid),
@@ -288,7 +249,6 @@ impl Inner {
         Ok(self.jobs.get_mut(&id))
     }
 
-    /// Job `id`, finished or not, if `who` may see it.
     pub(super) fn record(&mut self, who: &Caller, id: u64) -> Result<store::Job> {
         match self.own(who, id)? {
             Some(job) => Ok(job.rec.clone()),
@@ -303,13 +263,10 @@ impl Inner {
 }
 
 impl Daemon {
-    /// A person's session is reserved for, not fenced in: in system mode only a
-    /// hold without a command goes without limits.
     pub(super) fn limited(&self, ask: &Ask) -> bool {
         ask.kind != Kind::Hold || (self.system && !ask.cmd.is_empty())
     }
 
-    /// Put a request in the queue. `events` is set for attached clients.
     pub fn submit(
         &self,
         who: &Caller,
@@ -326,7 +283,6 @@ impl Daemon {
         if ask.kind == Kind::Hold && ask.class != Class::Interactive {
             bail!("a hold is interactive");
         }
-        // What was left out is ours to say.
         let limited = self.limited(&ask);
         if ask.use_defaults || (limited && ask.kind == Kind::Hold) {
             let d = &config.defaults;
@@ -355,7 +311,6 @@ impl Daemon {
                 bail!("jobs cannot run as root or a system account");
             }
             match ask.kind {
-                // Better refused now than when its turn comes.
                 Kind::Submit => Spec {
                     argv: ask.cmd.clone(),
                     cwd: ask.cwd.clone(),
@@ -367,7 +322,6 @@ impl Daemon {
             }
         }
         let user = access::user_name(who.uid);
-        // Outside the lock: the group lookup may be slow.
         let groups = access::groups(&user);
         let limits = config.limits.resolve(&user, &groups);
         let mut inner = self.lock();
@@ -378,7 +332,6 @@ impl Daemon {
             let why = inner.fault.as_deref().unwrap_or_default();
             bail!("cannot record new jobs: {why}");
         }
-        // Admins are trusted with both: scripts of theirs are not held back.
         if !who.admin {
             if !inner.may_submit(who.uid) {
                 bail!("submitting too fast: {BURST} at once, then {PER_SECOND} a second (an --array counts once)");
@@ -392,7 +345,6 @@ impl Daemon {
                 );
             }
         }
-        // Admitted by the configuration it arrived under, scheduled by the current.
         let current = self.config().limits.resolve(&user, &groups);
         inner.limits.insert(who.uid, current);
         let own = inner.jobs.values().filter(|j| j.rec.uid == who.uid);
@@ -404,7 +356,6 @@ impl Daemon {
         }
         for &(_, on) in &ask.after {
             inner.own(who, on)?;
-            // Its log may be on its way out already.
             if inner.store.has_expired(on, self.expiry())? {
                 bail!("job {on} ended too long ago to wait for");
             }
@@ -452,8 +403,6 @@ impl Daemon {
         Ok(first)
     }
 
-    /// How job `id` ended, or with `array` every task of its array; `None`
-    /// while there is something to wait for.
     pub fn ended(&self, who: &Caller, id: u64, array: bool) -> Result<Option<status::Ended>> {
         let mut inner = self.lock();
         let rec = inner.record(who, id)?;
@@ -461,7 +410,6 @@ impl Daemon {
         let tasks = match array {
             None => vec![rec],
             Some(of) => {
-                // Answered from memory, so that waiting on a big array is cheap.
                 let mut queue = inner.jobs.values();
                 if queue.any(|j| j.rec.array.is_some_and(|a| a.id == of) && !j.rec.state.ended()) {
                     return Ok(None);
@@ -477,7 +425,6 @@ impl Daemon {
         let bad: Vec<_> = tasks.iter().filter(|r| r.state != State::Done).collect();
         let how = |r: &store::Job| {
             let state = format!("{:?}", r.state).to_lowercase();
-            // The detail may quote a user's path: keep it to one line.
             let detail = r.detail.replace(char::is_control, " ");
             format!("job {}: {state} ({detail})", r.id)
         };
@@ -497,7 +444,6 @@ impl Daemon {
         Ok(Some(status::Ended { code, line }))
     }
 
-    /// An attached client says what its command returned, before it leaves.
     pub fn exited(&self, who: &Caller, id: u64, code: i32) -> Result<()> {
         let mut inner = self.lock();
         let job = inner.unfinished(who, id)?;
@@ -508,8 +454,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// An attached client is back after we restarted. `waiting` when it never
-    /// heard that it was granted.
     pub fn reattach(
         &self,
         who: &Caller,
@@ -527,7 +471,6 @@ impl Daemon {
         }
         match job.rec.state {
             s if s.ended() => bail!("job {id} has already ended"),
-            // Already in its scope: it only missed the news.
             State::Running
                 if waiting
                     && self.system
@@ -535,14 +478,12 @@ impl Daemon {
             {
                 let _ = events.send(system::granted(&job.rec, job.unit(), true));
             }
-            // Granted anew by the next tick.
             State::Running if waiting => {
                 job.rec.state = State::Queued;
                 job.rec.gpus.clear();
             }
             State::Stopping => {
                 let _ = events.send(Event::Revoke {
-                    // What is left of it: the client counts from now.
                     grace_s: (self.grace_s(&job.rec))
                         .saturating_sub(job.stop_since.map_or(0, |t| t.elapsed().as_secs())),
                 });
@@ -556,13 +497,10 @@ impl Daemon {
         Ok(())
     }
 
-    /// Stop touching leases: the streams close because we are going, not them.
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
     }
 
-    /// An attached client went away. Its command may still be running (the
-    /// client was killed), so the lease ends only when that has stopped.
     pub fn release(&self, id: u64) {
         if self.closing.load(Ordering::SeqCst) {
             return;
@@ -572,7 +510,6 @@ impl Daemon {
             job.events = None;
             match job.rec.state {
                 State::Queued => job.fail("client went away before it started"),
-                // In system mode the lease lasts as long as the scope.
                 State::Running if self.system || !job.rec.ask.cmd.is_empty() => self.abandon(job),
                 State::Running | State::Stopping if !self.system && job.rec.ask.cmd.is_empty() => {
                     job.settle();
@@ -585,8 +522,6 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    /// Change queued job `id`, or with `array` every queued task of its array: all
-    /// of them or none. They keep their place among jobs of the same priority.
     pub fn edit(&self, who: &Caller, id: u64, array: bool, e: &Edit) -> Result<()> {
         may_ask(who, e.priority.unwrap_or(0), e.time_s)?;
         let mut inner = self.lock();
@@ -602,7 +537,6 @@ impl Daemon {
             let why = inner.fault.as_deref().unwrap_or_default();
             bail!("cannot record a change: {why}");
         }
-        // Each is a write on disk, so they count like submits.
         if !who.admin && !inner.may_submit(who.uid) {
             bail!("changing jobs too fast: try again in a moment");
         }
@@ -632,14 +566,12 @@ impl Daemon {
             (job.rec.time_limit_s, job.rec.parked) = (new.time_limit_s, new.parked);
             (job.rec.estimated_start, job.impossible_since) = (None, None);
         }
-        // As in `sync`: what was refused may fit now.
         (inner.deps_dirty, inner.refused) = (true, Default::default());
         drop(inner);
         self.kick.notify_one();
         Ok(())
     }
 
-    /// Queued job `rec` as `e` would have it, checked like a new one.
     fn terms(
         &self,
         inner: &Inner,
@@ -669,7 +601,6 @@ impl Daemon {
             .map_err(anyhow::Error::msg)?;
         let parked = match (e.parked, rec.parked) {
             (None, by) => by,
-            // What an admin parked stays the admin's.
             (Some(true), Some(by)) if !who.admin => Some(by),
             (Some(true), _) => Some(who.uid),
             (Some(false), Some(by)) if by != rec.uid && !who.admin => {
@@ -698,8 +629,6 @@ impl Daemon {
         self.cancelled(inner, format_args!("job {id}"))
     }
 
-    /// Cancel every unfinished task of the array that `id` leads or is in, under
-    /// one lock, so that none starts in between.
     pub fn cancel_array(&self, who: &Caller, id: u64) -> Result<()> {
         let mut inner = self.lock();
         let array = inner.record(who, id)?.array;
@@ -731,7 +660,6 @@ impl Daemon {
         }
     }
 
-    /// Record a cancellation and wake the scheduler.
     fn cancelled(
         &self,
         mut inner: std::sync::MutexGuard<'_, Inner>,

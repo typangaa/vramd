@@ -1,6 +1,3 @@
-//! HTTP on two sockets: full control on a private unix socket, and the web
-//! interface on TCP.
-
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -27,20 +24,16 @@ use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Edit, Event, Kind};
 use crate::store::Filter;
 
-/// Connections one user may have open at once, in system mode. An attached
-/// job holds one for as long as it lasts.
 const PER_USER: usize = 128;
 
 type App = State<Arc<Daemon>>;
 
-/// The process at the other end of the control socket.
 #[derive(Debug, Clone)]
 struct Client {
     uid: u32,
     gid: u32,
     pid: Option<i32>,
     groups: Vec<u32>,
-    /// Given back when the connection is over.
     _slot: Arc<OwnedSemaphorePermit>,
 }
 
@@ -50,11 +43,9 @@ impl Connected<IncomingStream<'_, Capped>> for Client {
     }
 }
 
-/// The control socket, dropping what one user opens beyond `max`.
 struct Capped {
     socket: UnixListener,
     max: usize,
-    /// One semaphore of `max` slots for each user seen.
     open: HashMap<u32, Arc<Semaphore>>,
 }
 
@@ -98,7 +89,6 @@ impl axum::serve::Listener for Capped {
     }
 }
 
-/// Supplementary groups of the peer, as they were when it connected.
 fn peer_groups(stream: &UnixStream) -> Vec<u32> {
     let mut groups = vec![0u32; 1024];
     let mut len = std::mem::size_of_val(&groups[..]) as libc::socklen_t;
@@ -119,14 +109,12 @@ fn peer_groups(stream: &UnixStream) -> Vec<u32> {
     groups
 }
 
-/// Every handler on the control socket learns who is asking this way.
 impl FromRequestParts<Arc<Daemon>> for Caller {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, d: &Arc<Daemon>) -> Result<Self, StatusCode> {
         let client = parts.extensions.get::<ConnectInfo<Client>>();
         let ConnectInfo(c) = client.ok_or(StatusCode::FORBIDDEN)?;
-        // For tests, see `Daemon::caller`.
         let fake = parts.headers.get("x-vramd-uid");
         let fake = fake.and_then(|v| v.to_str().ok()?.parse().ok());
         Ok(d.caller(c.uid, c.gid, c.pid, &c.groups, fake))
@@ -152,7 +140,6 @@ async fn submit(State(d): App, who: Caller, Json(ask): Json<Ask>) -> Response {
     )
 }
 
-/// 204, or why not.
 fn done(result: Result<()>) -> Response {
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
@@ -221,7 +208,6 @@ struct Wait {
     array: bool,
 }
 
-/// Answers at once: the client asks again.
 async fn wait(
     State(d): App,
     who: Caller,
@@ -244,7 +230,6 @@ async fn drains(State(d): App, who: Caller) -> Response {
     reply(d.drains(&who))
 }
 
-/// `[card, reason, preempt]`; answers with the jobs that `preempt` left there.
 async fn drain(
     State(d): App,
     who: Caller,
@@ -270,7 +255,6 @@ async fn reload(State(d): App, who: Caller) -> Response {
     if !who.admin {
         return refuse(anyhow::anyhow!("only an admin may do that"));
     }
-    // It asks a directory service about every user.
     let result = tokio::task::spawn_blocking(move || d.reload()).await;
     done(result.unwrap_or_else(|e| Err(e.into())))
 }
@@ -307,7 +291,6 @@ struct Follow {
     follow: bool,
 }
 
-/// A submitted job's output so far; with `follow`, until it ends.
 async fn log(
     State(d): App,
     who: Caller,
@@ -338,7 +321,6 @@ async fn log(
                         continue;
                     }
                 }
-                // Following rides out a restart of the helper.
                 Err(e) if !q.follow || !crate::runner::unreachable(&e) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                     return;
@@ -386,7 +368,6 @@ async fn reattach(
     }
 }
 
-/// A stream of events; dropping it gives the lease back.
 fn stream(d: Arc<Daemon>, id: u64, rx: mpsc::UnboundedReceiver<Event>) -> Response {
     // Release when the client goes away, noticed through the pings.
     let lease = Lease(d, id);
@@ -432,7 +413,6 @@ fn control(d: Arc<Daemon>) -> Router {
         .route("/v1/lease/{id}", post(reattach))
         .route("/v1/keys", post(key_new).get(key_list))
         .route("/v1/keys/{id}", delete(key_revoke))
-        // A job must fit one request to the helper.
         .layer(DefaultBodyLimit::max(MAX_SPEC as usize - 65536))
         .with_state(d)
 }
@@ -445,7 +425,6 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
     is_local_name(host)
 }
 
-/// Whether `host[:port]` names this machine.
 pub(crate) fn is_local_name(host: &str) -> bool {
     let name = without_port(host);
     matches!(name, "127.0.0.1" | "[::1]") || name.eq_ignore_ascii_case("localhost")
@@ -458,8 +437,6 @@ pub(crate) fn without_port(host: &str) -> &str {
     }
 }
 
-/// Serve on `addr` once it is ours: another program holding it, perhaps another
-/// user's, costs only what listens there, and `status` says so.
 async fn listen<F, S>(d: &Arc<Daemon>, addr: String, serve: S)
 where
     S: FnOnce(TcpListener) -> F + Send + 'static,
@@ -482,11 +459,8 @@ where
     });
 }
 
-/// Bind everything, then schedule until SIGINT or SIGTERM. SIGHUP reloads the
-/// configuration.
 pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
-    // From here on it no longer ends us.
     let mut hangup = signal(SignalKind::hangup())?;
     if UnixStream::connect(socket).await.is_ok() {
         bail!("another vramd is listening on {}", socket.display());

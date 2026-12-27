@@ -42,7 +42,6 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-# Two packages for deb/*.sh: the current version and a newer one to upgrade to.
 mkdir "$run/deb"
 VRAMD_DEB_OUT=$run/deb "$repo/scripts/build-deb.sh" "$bin" >/dev/null
 version=$(dpkg-deb -f "$run"/deb/vramd_*.deb Version)
@@ -52,7 +51,6 @@ free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1
 http_port=$(free_port)
 ssh_port=$(free_port)
 
-# cloud-init reads its configuration over HTTP, so no seed ISO tool is needed.
 mkdir "$run/seed"
 ssh-keygen -q -t ed25519 -N '' -f "$run/key"
 sed "s|@KEY@|$(cat "$run/key.pub")|" "$here/user-data" >"$run/seed/user-data"
@@ -74,13 +72,11 @@ opts=(-i "$run/key" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
 vm() { ssh "${opts[@]}" -p "$ssh_port" root@127.0.0.1 "$@"; }
 boot_id() { vm cat /proc/sys/kernel/random/boot_id 2>/dev/null; }
 
-# wait_boot [old boot id]: until ssh answers from a fully started system.
 wait_boot() {
     local deadline=$((SECONDS + 300)) id
     while [ "$SECONDS" -lt "$deadline" ]; do
         kill -0 "$qemu" 2>/dev/null || break
         if id=$(boot_id) && [ "$id" != "${1:-}" ]; then
-            # 2 means "done, with warnings".
             vm 'cloud-init status --wait >/dev/null; [ $? != 1 ]' && return 0
             break
         fi

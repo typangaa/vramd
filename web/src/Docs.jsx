@@ -9,7 +9,6 @@ export const docTitle = (id) => (PAGES.find((p) => p.id === id) ?? PAGES[0]).tit
 
 function Code({ text }) {
   const [copied, setCopied] = useState(false)
-  // Browsers offer the clipboard only on localhost and https.
   const copy = () => navigator.clipboard.writeText(text).then(() => {
     setCopied(true)
     setTimeout(() => setCopied(false), 1800)
@@ -22,7 +21,6 @@ function Code({ text }) {
   )
 }
 
-// Nodes come from our own Markdown at build time (web/build/docs.js).
 function show(node, key) {
   if (typeof node === 'string') return node
   const [tag, props, ...children] = node

@@ -1,33 +1,23 @@
-//! Pure per-user policy: limits, admission, dependencies, fair-share and
-//! charging. No I/O, no clock: times are seconds handed in by the caller.
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Class, GpuSelect, Request};
 
 const DAY: u64 = 86_400;
-/// Half-life of past usage.
 pub const HALF_LIFE_S: u64 = 7 * DAY;
-/// Waiting time at which the age factor stops growing.
 pub const MAX_AGE_S: u64 = 7 * DAY;
 pub const WEIGHT_FAIR: f64 = 1.0;
 pub const WEIGHT_AGE: f64 = 0.3;
 
-/// What one user may do, after resolving user, group and default.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Limits {
     pub quota: Quota,
     pub max_queued: Option<u32>,
     pub max_time_s: Option<u64>,
     pub default_time_s: Option<u64>,
-    /// Bounds `hold` and interactive jobs.
     pub max_hold_s: Option<u64>,
-    /// Longest `--grace`; see [`grace_ceiling`].
     pub max_grace_s: Option<u64>,
-    /// Card-hours per window. 0 means no limit.
     pub gpu_hours: f64,
     pub window_days: u32,
-    /// May use the interactive class.
     pub interactive: bool,
     pub share: u32,
 }
@@ -49,7 +39,6 @@ impl Default for Limits {
     }
 }
 
-/// What one user may hold at once. `None` is unlimited.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Quota {
     pub max_gpus: Option<u32>,
@@ -58,7 +47,6 @@ pub struct Quota {
     pub max_running: Option<u32>,
 }
 
-/// What a user already holds or has claimed.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Tally {
     pub jobs: u32,
@@ -84,11 +72,9 @@ pub fn cards(req: &Request) -> u32 {
     }
 }
 
-/// Why starting `req` on top of `used` would break the quota.
 pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> {
     let mut after = used;
     after.add(req);
-    // Asking for none of something never breaks its limit.
     let over = |max: Option<u32>, asked: u32, total: u32| max.filter(|&m| asked > 0 && total > m);
     if let Some(n) = over(quota.max_running, 1, after.jobs) {
         Some(format!("waiting: at your limit of {n} running jobs"))
@@ -104,26 +90,18 @@ pub fn quota_block(quota: &Quota, used: Tally, req: &Request) -> Option<String> 
     }
 }
 
-/// Why the quota rules `req` out even for someone who holds nothing.
 fn above_quota(quota: &Quota, req: &Request) -> Option<String> {
     quota_block(quota, Tally::default(), req).map(|w| w.replace("waiting: at", "never fits: above"))
 }
 
-/// No grace is longer, whatever is configured: the helper refuses more.
 pub const MAX_GRACE_S: u64 = 3600;
-/// `max_grace` when it is not configured.
 const DEFAULT_MAX_GRACE_S: u64 = 600;
 
-/// The longest grace a user may ask for. A job told to leave keeps its cards
-/// for up to that long. The daemon's own `grace_s` is always allowed.
 pub fn grace_ceiling(limits: &Limits, grace_s: u64) -> u64 {
     let max = limits.max_grace_s.unwrap_or(DEFAULT_MAX_GRACE_S);
     max.max(grace_s).min(MAX_GRACE_S)
 }
 
-/// Check a submission against its owner's limits. Returns the time limit to
-/// give the job, or why it could never run. `queued` counts the user's
-/// unfinished queued jobs.
 pub fn admit(
     limits: &Limits,
     class: Class,
@@ -140,8 +118,6 @@ pub fn admit(
     Ok(time_s.or(default))
 }
 
-/// The longest such a job may run, or why it never may: also asked while it
-/// waits, for the limits may have changed.
 pub fn allow(
     limits: &Limits,
     class: Class,
@@ -166,7 +142,6 @@ pub fn allow(
     }
 }
 
-/// Why spent card-hours hold a request: only one that asks for a card.
 pub fn hours_block(limits: &Limits, used_hours: f64, req: &Request) -> Option<String> {
     (cards(req) > 0 && limits.gpu_hours > 0.0 && used_hours >= limits.gpu_hours).then(|| {
         format!(
@@ -188,7 +163,6 @@ pub enum Outcome {
     Unfinished,
     Ok,
     Failed,
-    /// Part of an array has failed and part is still to end.
     Failing,
 }
 
@@ -196,11 +170,9 @@ pub enum Outcome {
 pub enum Dependency {
     Ready,
     Waiting(String),
-    /// Can never be satisfied: fail the job now.
     Never(String),
 }
 
-/// Parse `ok:12,any:13`.
 pub fn parse_after(s: &str) -> Result<Vec<(After, u64)>, String> {
     s.split(',')
         .map(|item| {
@@ -216,8 +188,6 @@ pub fn parse_after(s: &str) -> Result<Vec<(After, u64)>, String> {
         .collect()
 }
 
-/// `outcome` returns `None` for a job that does not exist. One impossible
-/// dependency outweighs any number of open ones.
 pub fn dependencies(deps: &[(After, u64)], outcome: impl Fn(u64) -> Option<Outcome>) -> Dependency {
     let mut waiting = None;
     for &(kind, id) in deps {
@@ -235,8 +205,6 @@ pub fn dependencies(deps: &[(After, u64)], outcome: impl Fn(u64) -> Option<Outco
     waiting.map_or(Dependency::Ready, Dependency::Waiting)
 }
 
-/// Share of the machine a running job is charged for: its dominant reserved
-/// resource. `card_totals` are the sizes of the cards it holds.
 pub fn charge_rate(
     req: &Request,
     card_totals: &[u64],
@@ -250,7 +218,6 @@ pub fn charge_rate(
         .max(part(req.ram_mib as f64, host_ram_mib as f64))
 }
 
-/// Reserved cards, counting a partial one by its share of the VRAM.
 pub fn card_use(req: &Request, card_totals: &[u64]) -> f64 {
     card_totals
         .iter()
@@ -264,9 +231,6 @@ pub fn card_use(req: &Request, card_totals: &[u64]) -> f64 {
         .sum()
 }
 
-/// What is left at `now` of `rate` charged from `start` to `end` (still
-/// running: `None`), in decayed seconds. The closed form of the integral of
-/// `rate * 2^(-(now - t) / half_life)`.
 pub fn decayed_usage(rate: f64, start: u64, end: Option<u64>, now: u64) -> f64 {
     let end = end.unwrap_or(now).min(now);
     if start >= end {
@@ -277,26 +241,21 @@ pub fn decayed_usage(rate: f64, start: u64, end: Option<u64>, now: u64) -> f64 {
     rate * half / std::f64::consts::LN_2 * (weight(end) - weight(start))
 }
 
-/// Card-hours inside the last `window_days`, not decayed.
 pub fn card_hours(cards: f64, start: u64, end: Option<u64>, now: u64, window_days: u32) -> f64 {
     let from = start.max(now.saturating_sub(u64::from(window_days).saturating_mul(DAY)));
     let to = end.unwrap_or(now).min(now);
     cards * to.saturating_sub(from) as f64 / 3600.0
 }
 
-/// The terms of a job's score, as shown by `why`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Score {
-    /// The user's part of all shares in play.
     pub share: f64,
-    /// The user's part of all decayed usage.
     pub usage: f64,
     pub fair: f64,
     pub age: f64,
     pub total: f64,
 }
 
-/// `shares` and `total_usage` are summed over users with usage or jobs.
 pub fn score(share: u32, shares: u64, usage: f64, total_usage: f64, wait_s: u64) -> Score {
     let s = f64::from(share.max(1)) / shares.max(u64::from(share.max(1))) as f64;
     let u = if total_usage > 0.0 {

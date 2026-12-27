@@ -1,4 +1,3 @@
-// GPU-hours and CPU-hours per day, and by user.
 import { useId, useState } from 'react'
 import { usePoll } from './api.js'
 import { Table } from './shadcn.jsx'

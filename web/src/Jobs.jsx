@@ -18,7 +18,6 @@ const link = (state, before) => {
 
 const TAB = 'inline-flex min-h-8 items-center rounded-md px-3 font-medium capitalize no-underline aria-[current=true]:bg-card aria-[current=true]:shadow-sm'
 
-// Filter and page live in the URL, so back and forward work.
 export default function Jobs({ query, hideBanner = false }) {
   const state = STATES.find((s) => s === query.get('state')) ?? ''
   const before = query.get('before') ?? ''

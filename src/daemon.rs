@@ -1,6 +1,3 @@
-//! Owns the queue. Every tick: probe the machine, reap finished jobs, ask the
-//! scheduler what should happen and carry it out.
-
 mod access;
 mod jobs;
 mod limits;
@@ -41,73 +38,47 @@ use servers::{marker, shrunk_marker, Server};
 pub use system::CHUNK;
 
 const TICK: Duration = Duration::from_millis(500);
-/// With nothing to decide: asking the driver twice a second costs a tenth of a core.
 const IDLE_TICK: Duration = Duration::from_secs(5);
 const BACKOFF: Duration = Duration::from_secs(30);
 const WATCH: Duration = Duration::from_secs(2);
-/// How long after our start units may still be starting by themselves.
 const SETTLING: Duration = Duration::from_secs(300);
-/// Longest a resize and its check may take.
 const RESIZE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Longest that requests are held up to shrink a server for a batch job.
 const BATCH_HOLD_S: u64 = 30;
 const DRAIN_POLL: Duration = Duration::from_millis(50);
-/// Failed health checks in a row before a server counts as dead.
 const UNHEALTHY: u32 = 5;
-/// Extra time a client has to stop its command before the daemon does it.
 const CLIENT_SLACK: Duration = Duration::from_secs(5);
-/// Ended jobs shown by `status`.
 const HISTORY: u32 = 100;
-/// How often ended jobs past retention are looked for.
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
-/// Tries of a stop command before the server is given up as stopped.
 const STOP_TRIES: u32 = 3;
-/// How long a queued job must look impossible before it is failed.
 const NEVER_AFTER: Duration = Duration::from_secs(10);
-/// A card's total is `used + free`, which moves a little.
 const SLACK_MIB: u64 = 64;
-/// Desktop programs that use less are not worth a warning.
 const OUTSIDE_MIB: u64 = 512;
-/// How a warning about a running job's VRAM begins.
 const OVERUSE: &str = "using ";
 
 struct Inner {
     jobs: BTreeMap<u64, Job>,
     servers: Vec<Server>,
     store: Store,
-    /// Why the database cannot be written. Nothing new is accepted or started.
     fault: Option<String>,
-    /// This boot, until it has been noted on disk.
     boot: Option<String>,
     prune_at: Instant,
-    /// Until then a unit seen to be down is asked about again: during boot it
-    /// may start after us. Not for ever: that opens login sessions.
     settling: Instant,
     snapshot: Snapshot,
-    /// Total VRAM of every card ever read, so that one that stops answering is
-    /// not mistaken for one that does not exist.
     cards: BTreeMap<u32, u64>,
-    /// There has been a probe that read every card.
     cards_known: bool,
     error: Option<String>,
-    /// The error last written to the journal.
     reported: Option<String>,
-    /// Units being reaped.
     reaping: BTreeSet<u64>,
     limits: BTreeMap<u32, policy::Limits>,
-    /// Per uid: decayed usage, card-hours.
     charged: BTreeMap<u32, (f64, f64)>,
     charged_at: Option<Instant>,
     deps_dirty: bool,
     refused: BTreeSet<u64>,
     drained: BTreeSet<String>,
-    /// Per uid: submits still allowed, and as of when.
     buckets: BTreeMap<u32, (f64, Instant)>,
     meter: meter::Meter,
 }
 
-/// What `Config::parse` cannot know: the mode and the groups of this machine.
-/// Returns the id of `admin_group`.
 pub fn check_mode(config: &Config, system: bool) -> anyhow::Result<Option<u32>> {
     for s in &config.services {
         s.check_mode(system)?;
@@ -115,7 +86,6 @@ pub fn check_mode(config: &Config, system: bool) -> anyhow::Result<Option<u32>> 
     access::group_id(&config.daemon.admin_group)
 }
 
-/// The ids in a list like `0-7,16-23`; `0..count` if there are none.
 fn online_cpus(list: &str, count: u32) -> Vec<u32> {
     let range = |part: &str| {
         let (a, b) = part.split_once('-').unwrap_or((part, part));
@@ -129,57 +99,42 @@ fn online_cpus(list: &str, count: u32) -> Vec<u32> {
 }
 
 pub struct Daemon {
-    /// See [`Daemon::config`].
     config: RwLock<Arc<Config>>,
     reloading: Mutex<()>,
     runner: Runner,
     dir: PathBuf,
-    /// Multi-user: jobs are started by the root helper as whoever asked.
     system: bool,
-    /// In user mode, who every job belongs to.
     uid: u32,
-    /// Tests may claim to be another user, see [`Daemon::caller`].
     fake_users: bool,
     inner: Mutex<Inner>,
     pub keys: crate::gate::Keys,
-    /// Addresses of ours that we cannot listen on (yet).
     pub unbound: Mutex<BTreeSet<String>>,
-    /// What was last said of the units of the services, and when it was asked;
-    /// held while asking.
     #[allow(clippy::type_complexity)]
     units: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
-    /// Card access last sent to the helper, and when; held while sending.
     #[allow(clippy::type_complexity)]
     devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
     kick: Notify,
-    /// We are exiting: a dropped lease says nothing about its client.
     closing: AtomicBool,
-    /// Held for as long as we live: one daemon per state directory.
     _lock: std::fs::File,
 }
 
-/// Scheduler ids for services, well away from job ids.
 fn server_id(index: usize) -> u64 {
     u64::MAX - index as u64
 }
 
 static NOTIFY: OnceLock<Option<OsString>> = OnceLock::new();
 
-/// Keep systemd's socket from the programs we start: `systemctl` would report
-/// its own end there. Only while there is one thread.
 pub fn own_notify_socket() {
     NOTIFY.get_or_init(|| std::env::var_os("NOTIFY_SOCKET"));
     std::env::remove_var("NOTIFY_SOCKET");
 }
 
-/// Tell a systemd that asked (`Type=notify`) how we are.
 pub fn notify(state: &str) {
     if let Some(Some(socket)) = NOTIFY.get() {
         let _ = UnixDatagram::unbound().and_then(|s| s.send_to(state.as_bytes(), socket));
     }
 }
 
-/// MiB held on each card by the processes of `unit`.
 fn vram_of(snap: &Snapshot, own: impl Fn(&str) -> bool) -> BTreeMap<u32, u64> {
     let mut used = BTreeMap::new();
     for p in &snap.processes {
@@ -193,8 +148,6 @@ fn vram_of(snap: &Snapshot, own: impl Fn(&str) -> bool) -> BTreeMap<u32, u64> {
     used
 }
 
-/// The RAM and CPU time of the servers. The helper does not list their units, so
-/// they are found by their processes on the cards.
 fn server_usage(servers: &[Server], snap: &Snapshot, usage: &mut HashMap<String, Usage>) {
     for s in servers.iter().filter(|s| s.active) {
         let Some(unit) = s.unit() else { continue };
@@ -205,7 +158,6 @@ fn server_usage(servers: &[Server], snap: &Snapshot, usage: &mut HashMap<String,
     }
 }
 
-/// Seconds since boot without the time asleep, which no clock step moves.
 fn mono() -> u64 {
     let mut t = libc::timespec {
         tv_sec: 0,
@@ -244,7 +196,6 @@ impl Daemon {
         if rebooted {
             store.new_boot()?;
         }
-        // Where each job's output goes, to see whether it ever started.
         let log = |id, uid| system::log_file(system, &dir, id, uid);
         let jobs = reconcile::restore(&store, log, rebooted)?;
         let servers = config
@@ -256,7 +207,6 @@ impl Daemon {
                     let _ = std::fs::remove_file(&marker);
                     let _ = std::fs::remove_file(dir.join(shrunk_marker(&cfg.name)));
                 }
-                // Started before we restarted, so possibly still loading.
                 let up = marker.exists();
                 let state = if up { Svc::Starting } else { Svc::Stopped };
                 let handle = Handle::new(&cfg.name, state);
@@ -361,8 +311,6 @@ impl Daemon {
         self.dir.join(format!("jobs/{id}.exit"))
     }
 
-    /// Why this can never run here, or `None` when in doubt: nothing probed
-    /// yet, or cards that could not all be read.
     fn impossible(&self, inner: &Inner, req: &Request) -> Option<String> {
         let snap = &inner.snapshot;
         if snap.cpus == 0 {
@@ -388,8 +336,6 @@ impl Daemon {
         sched::never_fits(&host, &self.config().headroom.headroom(), &req)
     }
 
-    /// Fail queued jobs that got in before the machine was known, or that it
-    /// or their owner's limits have since become too small for.
     fn refuse_impossible(&self, inner: &mut Inner) {
         let verdicts: Vec<(u64, Option<String>)> = inner
             .jobs
@@ -429,7 +375,6 @@ impl Daemon {
         for i in loading {
             tokio::spawn(self.clone().start_server(i, false));
         }
-        // Know what is already up before handing out anything.
         self.check_servers(true).await;
         tokio::spawn(self.clone().watch());
         loop {
@@ -448,7 +393,6 @@ impl Daemon {
         }
     }
 
-    /// Returns what the units were found to use.
     async fn tick(self: &Arc<Self>) -> HashMap<String, Usage> {
         let probed_at = Instant::now();
         // What became ready while the probe ran is not in it.
@@ -474,7 +418,6 @@ impl Daemon {
         if let (Ok(usage), Ok(snap)) = (&mut usage, &probed) {
             server_usage(&self.lock().servers, snap, usage);
         }
-        // A reboot ends jobs before it ends us: leave those to be queued again.
         let ending = self.lock().jobs.values().any(|j| {
             j.rec.ask.requeue
                 && j.spawned
@@ -484,8 +427,6 @@ impl Daemon {
         let rebooting = ending && self.runner.shutting_down().await;
 
         let mut inner = self.lock();
-        // A failure costs only what depends on it: ending jobs, killing and
-        // handing out CPU and RAM go on.
         match probed {
             Ok(snapshot) => inner.snapshot = snapshot,
             Err(e) => {
@@ -495,7 +436,6 @@ impl Daemon {
             }
         }
         inner.error = inner.snapshot.error.clone();
-        // Without the helper nothing is known to have ended, and nothing starts.
         let degraded = self.system && usage.is_err();
         let usage = usage.unwrap_or_else(|e| {
             inner.error = Some(match degraded {
@@ -524,8 +464,6 @@ impl Daemon {
         self.refuse_impossible(&mut inner);
         self.warn_overuse(&mut inner);
         self.drain(&mut inner);
-        // A server resized since the probe is not as measured: the kick it sent
-        // brings a tick that knows.
         let stale = |s: &Server| s.resized_at.is_some_and(|t| t >= probed_at);
         let stale = inner.servers.iter().any(stale);
         // Nothing starts unless what has happened so far is on disk.
@@ -534,7 +472,6 @@ impl Daemon {
             self.schedule(&mut inner, &usage);
             inner.sync();
         } else if !stale {
-            // Nothing starts, so no start can be foreseen.
             for job in inner.jobs.values_mut() {
                 job.rec.estimated_start = None;
             }
@@ -543,14 +480,12 @@ impl Daemon {
         if self.system && !degraded {
             self.sweep(&mut inner, &usage);
         }
-        // Logs of pruned jobs are the helper's to delete.
         if !degraded {
             self.prune(&mut inner);
         }
         usage
     }
 
-    /// A reboot is noted only once what it did to the jobs is on disk.
     fn note_boot(&self, inner: &mut Inner) -> bool {
         if let Some(boot) = &inner.boot {
             // Never left half written: that would pass for another boot.
@@ -564,7 +499,6 @@ impl Daemon {
         inner.boot.is_none()
     }
 
-    /// Jobs that ended before this are past retention.
     fn expiry(&self) -> u64 {
         match self.config().daemon.history_days {
             0 => 0,
@@ -572,14 +506,11 @@ impl Daemon {
         }
     }
 
-    /// Forget jobs past retention, one batch per tick. In system mode the
-    /// helper removes their logs first, and until it has, their rows stay.
     fn prune(self: &Arc<Self>, inner: &mut Inner) {
         let before = self.expiry();
         if before == 0 || Instant::now() < inner.prune_at {
             return;
         }
-        // Also when to try again, should anything below fail or hang.
         inner.prune_at = Instant::now() + PRUNE_EVERY;
         let old = match inner.store.expired(before) {
             Ok(old) if old.is_empty() => return,
@@ -601,26 +532,21 @@ impl Daemon {
 
     fn forget(&self, inner: &mut Inner, old: &[store::Old]) {
         match inner.store.prune(old, &self.dir.join("jobs")) {
-            // There may be more.
             Ok(()) => inner.prune_at = Instant::now(),
             Err(e) => eprintln!("vramd: cannot prune old jobs: {e:#}"),
         }
     }
 
-    /// Say in its detail, never on disk, that a job sharing cards holds clearly
-    /// more VRAM than it declared. Nothing is done about it.
     fn warn_overuse(&self, inner: &mut Inner) {
         let snap = &inner.snapshot;
         for job in inner.jobs.values_mut() {
             let (req, detail) = (&job.rec.ask.request, &job.rec.detail);
-            // Any other detail matters more, and only a running job has none.
             let free = detail.is_empty() || detail.starts_with(OVERUSE);
             if job.rec.state != State::Running || req.exclusive || !free {
                 continue;
             }
             let used = vram_of(snap, self.of_job(&job.unit()));
             let used = used.into_values().max().unwrap_or(0);
-            // CUDA's own few hundred MiB are easily forgotten.
             let over = used > req.vram_mib + (req.vram_mib / 10).max(512);
             job.rec.detail = match over {
                 true => format!("{OVERUSE}{used} MiB of {} MiB declared", req.vram_mib),
@@ -647,7 +573,6 @@ impl Daemon {
                 class: job.rec.ask.class,
                 req: job.rec.ask.request.clone(),
                 gpus: job.rec.gpus.clone(),
-                // Jobs are only ours in the helper's slice; services run anywhere.
                 vram_used: vram_of(snap, self.of_job(&unit)),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
                 yields_to_higher: job.yields(),
@@ -663,7 +588,6 @@ impl Daemon {
             req.vram_mib = s.size(snap);
             let state = s.handle.state();
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
-            // A healthy server that cannot be attributed has what it asked for.
             let settled = state == Svc::Running && s.settled;
             let mut vram_used = vram_of(snap, |group| s.owns(group));
             if settled && vram_used.is_empty() {
@@ -694,12 +618,10 @@ impl Daemon {
     }
 
     fn waiters(&self, inner: &Inner, usage: &HashMap<String, Usage>) -> Vec<Waiter> {
-        // An attached client that is not listening cannot be granted anything.
         let queued = || {
             inner.jobs.values().filter(|j| {
                 j.rec.state == State::Queued
                     && (j.rec.ask.kind == Kind::Submit || j.events.is_some())
-                    // The unit of an earlier run is not reaped yet.
                     && !(self.system && usage.contains_key(&j.unit()))
                     && !inner.reaping.contains(&j.rec.id)
             })
@@ -720,7 +642,6 @@ impl Daemon {
                 user: j.rec.uid,
                 quota: inner.limits[&j.rec.uid].quota.clone(),
                 array: j.rec.array.map(|a| (a.id, a.limit)),
-                // Nothing starts before its dependencies are met.
                 held: match (j.rec.parked, j.rec.eligible) {
                     (Some(by), _) if by == j.rec.uid => Some("parked until `vramd unpark`".into()),
                     (Some(_), _) => Some("parked by an admin".into()),
@@ -739,8 +660,6 @@ impl Daemon {
             if owes.is_some_and(|j| j.rec.state == State::Queued && !held(j)) {
                 continue;
             }
-            // A resident server comes back once no job is waiting for its cards,
-            // or for RAM or CPUs that it would take.
             let job_waiting = queued().any(|j| {
                 let wants_card = match &j.rec.ask.request.gpus {
                     GpuSelect::None => false,
@@ -754,7 +673,6 @@ impl Daemon {
                 waiters.push(Waiter {
                     id: server_id(i),
                     class: Class::Service,
-                    // One with requests goes before one that is merely resident.
                     priority: i32::from(s.handle.waiting() > 0),
                     seq: i as u64,
                     req: s.cfg.request(),
@@ -850,12 +768,10 @@ impl Daemon {
             job.rec.estimated_start = eta.map(|s| at.saturating_add(*s));
         }
         for (id, mut reason) in decision.blocked {
-            // A card never read is not proof that it is missing.
             if snap_failed && reason.contains("cards of that size") {
                 reason = "waiting: GPUs cannot be read".into();
             }
             if let Some(s) = server_of(id).map(|i| &mut inner.servers[i]) {
-                // Say why, or clients just wait with nothing to go on.
                 if s.detail != reason {
                     eprintln!("vramd: {} cannot start: {reason}", s.cfg.name);
                     s.detail = reason;
@@ -983,7 +899,6 @@ impl Daemon {
             let Some(job) = inner.jobs.get_mut(&id) else {
                 return;
             };
-            // Cancelled or preempted since it was granted: do not start it.
             if job.rec.state != State::Running {
                 job.never_ran();
                 inner.sync();
@@ -1010,7 +925,6 @@ impl Daemon {
             exit_file: &exit_file,
             grace: Duration::from_secs(self.grace_s(&rec)),
         };
-        // Nothing starts on a machine that is going down: it stays queued.
         let mut result = None;
         let mut why = "waiting: shutting down";
         self.sync_devices().await;
@@ -1042,7 +956,6 @@ impl Daemon {
             match result {
                 Ok(()) => {
                     job.spawned = true;
-                    // Cancelled while it was starting.
                     if job.rec.state != State::Running {
                         self.stop_unit(job, false);
                     }
@@ -1068,7 +981,6 @@ mod tests {
         assert_eq!(online_cpus("", 3), [0, 1, 2]);
     }
 
-    /// A daemon that is not running: the test decides when anything happens.
     fn idle(dir: &Path) -> (Arc<Daemon>, Caller, Ask) {
         let mut daemon = Daemon::new(Config::default(), dir.into(), false).unwrap();
         Arc::get_mut(&mut daemon).unwrap().runner = Runner::Direct(dir.into());
@@ -1105,7 +1017,6 @@ mod tests {
         let (daemon, who, ask) = idle(dir.path());
         for (cancel, after) in [(true, State::Cancelled), (false, State::Queued)] {
             let id = daemon.submit(&who, ask.clone(), None).unwrap();
-            // The start runs only once this task yields.
             daemon.grant(&mut daemon.lock(), id, Vec::new());
             match cancel {
                 true => daemon.cancel(&who, id).unwrap(),
@@ -1166,7 +1077,6 @@ mod tests {
                     break;
                 }
             }
-            // It is not known yet whether it has ended.
             let left = daemon.set_drain(&who, "0", Some("fan".into()), true);
             assert_eq!(left.unwrap(), []);
             {

@@ -1,4 +1,3 @@
-/* Shared vramd visual identity: flat surfaces, 1px borders, 8px radius, 4px grid. */
 
 :root,
 :root[data-theme='dark'] {
@@ -114,12 +113,10 @@
   --sl-color-blue-high: #083d73;
 }
 
-/* Starlight's shortcut kbd inside the Search button violates WCAG 2.5.3 against aria-label="Search". */
 site-search button[data-open-modal] > kbd {
   display: none !important;
 }
 
-/* Remove Starlight gradients/glows; keep flat 1px bordered surfaces. */
 .hero,
 [data-has-hero] .page > .header,
 .card,
@@ -170,7 +167,6 @@ kbd,
   font-variant-numeric: tabular-nums;
 }
 
-/* Keep focus rings clearly visible and interactive targets >= 24px. */
 :focus-visible {
   outline: 2px solid var(--vramd-accent);
   outline-offset: 2px;
@@ -183,7 +179,6 @@ summary {
   min-height: 24px;
 }
 
-/* Ensure narrow screens (360px) never overflow horizontally. */
 html,
 body {
   overflow-x: clip;
@@ -218,7 +213,6 @@ body {
   overflow-wrap: anywhere;
 }
 
-/* Respect reduced-motion preferences. */
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -230,7 +224,6 @@ body {
   }
 }
 
-/* Landing page layout (flat, dense, no 3x3 icon cards). */
 [data-has-hero] .content-panel {
   padding-top: 20px;
 }
@@ -373,7 +366,6 @@ body {
   align-items: center;
 }
 
-/* Interactive "How it works" scenario component. */
 .hiw-card {
   background: var(--vramd-surface);
   border: 1px solid var(--vramd-line);

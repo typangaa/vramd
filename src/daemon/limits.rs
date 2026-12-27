@@ -1,12 +1,9 @@
-//! What each user may do, and who goes first.
-
 use super::*;
 
 const CHARGE_EVERY: Duration = Duration::from_secs(60);
 
 pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '_ {
     let score = by_user(inner);
-    // One time for all, or FIFO order breaks when the second turns mid-pass.
     let at = now();
     move |rec| {
         score(
@@ -16,7 +13,6 @@ pub(super) fn scorer(inner: &Inner) -> impl Fn(&store::Job) -> policy::Score + '
     }
 }
 
-/// The score of a job of user `uid` that has waited `wait_s`.
 fn by_user(inner: &Inner) -> impl Fn(u32, u64) -> policy::Score + '_ {
     let mut users: BTreeSet<u32> = inner.charged.keys().copied().collect();
     users.extend(inner.jobs.values().map(|j| j.rec.uid));
@@ -34,7 +30,6 @@ pub(super) fn hours_block(inner: &Inner, rec: &store::Job) -> Option<String> {
     policy::hours_block(&inner.limits[&rec.uid], used, &rec.ask.request)
 }
 
-/// The time limit job `rec` would start with now, or why it never may.
 pub(super) fn allow(inner: &Inner, rec: &store::Job) -> Result<Option<u64>, String> {
     let (limits, ask) = (&inner.limits[&rec.uid], &rec.ask);
     let hold = ask.kind == Kind::Hold;
@@ -43,7 +38,6 @@ pub(super) fn allow(inner: &Inner, rec: &store::Job) -> Result<Option<u64>, Stri
 }
 
 impl Daemon {
-    /// What users have used, worked out again now and then.
     pub(super) fn charge(&self, inner: &mut Inner) {
         if inner.charged_at.is_some_and(|t| t.elapsed() < CHARGE_EVERY) {
             return;
@@ -52,11 +46,9 @@ impl Daemon {
         let now = now();
         let days = self.config().limits.longest_window().max(60);
         let since = now.saturating_sub(u64::from(days) * 86_400);
-        // A failed write is noticed, and reported, by the next one that matters.
         let _ = inner.store.checkpoint(mono());
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
         for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
-            // Also of users with nothing queued: their share and window count.
             let limits = self.limits_of(inner, uid);
             let window = limits.window_days;
             let sum = charged.entry(uid).or_default();
@@ -73,8 +65,6 @@ impl Daemon {
         })
     }
 
-    /// Configured share and fair factor, as `why` scores them, of those of
-    /// `uids` that `who` may see.
     pub fn shares(&self, who: &Caller, mut uids: BTreeSet<u32>) -> BTreeMap<u32, (u32, f64)> {
         uids.retain(|uid| who.admin || *uid == who.uid);
         let mut inner = self.lock();
@@ -99,7 +89,6 @@ impl Daemon {
             .filter(|j| j.rec.state == State::Queued)
             .map(|j| j.rec.id)
             .collect();
-        // Every task of a submission waits for the same, so ask once.
         let mut verdicts = HashMap::new();
         for id in ids {
             let key = inner.jobs[&id].rec.array.map_or(id, |a| a.id);
@@ -136,9 +125,6 @@ impl Daemon {
         })
     }
 
-    /// Drain card `gpu` (index or UUID) with a reason; without, undrain it.
-    /// With `preempt`, what may be stopped has to leave the card, and the jobs
-    /// that stay are returned: id, user and name.
     pub fn set_drain(
         &self,
         who: &Caller,
@@ -169,7 +155,6 @@ impl Daemon {
         eprintln!("vramd: {uuid} {what} by uid {}", who.uid);
         let mut left = Vec::new();
         match reason {
-            // The reason given before stays.
             Some(reason) if reason.is_empty() && inner.drained.contains(&uuid) => {}
             Some(reason) => {
                 let since = now();
@@ -185,7 +170,6 @@ impl Daemon {
                 inner.store.resume(&uuid)?;
                 inner.drained.remove(&uuid);
                 for s in &mut inner.servers {
-                    // An index that is not known now could be any.
                     s.evict.retain(|g| index.is_some_and(|i| i != *g));
                 }
             }

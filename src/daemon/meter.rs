@@ -1,35 +1,25 @@
-//! What every program holds, measured once a minute, and the most that each job
-//! has held. Only shown to people: nothing is scheduled by it.
-
 use super::*;
 use crate::probe::Proc;
 use crate::store::{Peak, Sample};
 
 const EVERY: Duration = Duration::from_secs(60);
-/// CPU use is the difference of two measurements, so the first is only a start.
 const FIRST: Duration = Duration::from_secs(2);
-/// Programs that vramd did not start and that are named one by one.
 const NAMED: usize = 20;
 pub const OTHER: &str = "Other programs";
 
-/// One program, now.
 #[derive(Debug, Clone, Default)]
 pub struct Held {
-    /// "job", "service", "outside" (not started by vramd) or "other", the rest.
     pub kind: &'static str,
     pub name: String,
     pub job: Option<store::Job>,
-    /// MiB by card. A card that was granted is here even while unused.
     pub vram: BTreeMap<u32, u64>,
     pub ram_mib: u64,
-    /// Thousandths of a core, since the measurement before.
     pub cpu_milli: u64,
 }
 
 #[derive(Default)]
 pub(super) struct Meter {
     last: Option<Instant>,
-    /// CPU time by unit, or by pid and start time.
     cpu: HashMap<String, u64>,
     pub held: Vec<Held>,
     pub at: u64,
@@ -61,7 +51,6 @@ impl Daemon {
         }
     }
 
-    /// After a round of scheduling, which reading all of /proc must not hold up.
     pub(super) async fn measure(&self, usage: &HashMap<String, Usage>) {
         if !self.lock().meter.due() {
             return;
@@ -79,7 +68,6 @@ impl Daemon {
         let mut rate = |key: String, ms: u64| {
             let new = ms.saturating_sub(meter.cpu.get(&key).copied().unwrap_or(0));
             cpu.insert(key, ms);
-            // A unit that ran long before it was looked at used it over all that time.
             ((new as f64 / seconds) as u64).min(u64::from(snap.cpus) * 1000)
         };
         let mut held = Vec::new();
@@ -100,11 +88,9 @@ impl Daemon {
             units.push(unit);
         }
         for s in inner.servers.iter().filter(|s| s.active) {
-            // Without a unit its processes are not known to be its own.
             let Some(unit) = s.unit() else { continue };
             let seen = usage.get(unit).copied().unwrap_or_default();
             let own = (snap.processes.iter()).filter(|p| s.owns(&p.cgroup));
-            // Processes of one server lock the same file.
             let locked = own.map(|p| probe::locked_mib(p.pid)).max();
             held.push(Held {
                 kind: "service",
@@ -173,7 +159,6 @@ impl Daemon {
         }
     }
 
-    /// What the programs held when last measured, and when that was.
     pub fn held(&self) -> (u64, Vec<Held>) {
         let inner = self.lock();
         (inner.meter.at, inner.meter.held.clone())
@@ -196,13 +181,11 @@ fn told(result: Result<()>) {
     }
 }
 
-/// What no known program accounts for.
 fn left(used: u64, known: impl Iterator<Item = u64>) -> u64 {
     used.saturating_sub(known.sum())
 }
 
 impl Held {
-    /// How much it matters: a core counts as much as a GiB.
     fn weight(&self) -> u64 {
         self.ram_mib + self.vram.values().sum::<u64>() + self.cpu_milli
     }

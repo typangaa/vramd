@@ -1,5 +1,4 @@
 # Only granted cards open, for jobs and for adopted processes. The stand-in nodes
-# have no driver, so an allowed open fails with ENXIO and a denied one with EPERM.
 alice=$(id -u alice)
 install -d /dev/vramd-fake
 mknod -m 666 /dev/vramd-fake/nvidiactl c 195 255
@@ -7,7 +6,6 @@ mknod -m 666 /dev/vramd-fake/nvidia0 c 195 0
 mknod -m 666 /dev/vramd-fake/nvidia1 c 195 1
 cat >/usr/local/lib/probe.py <<'PY'
 import errno, os, sys, time
-# With a flag file: probe once it appears, then stay alive as `sleep 704`.
 if len(sys.argv) > 1:
     while not os.path.exists(sys.argv[1]):
         time.sleep(0.1)
@@ -43,13 +41,10 @@ refused "$(start_job 303 "$alice" / '["GPU-nope"]' '["true"]')"
 drop 301
 drop 302
 
-# Adoption: a process alice already runs moves into a limited scope.
 adopt() {
     printf '{"verb":"adopt","id":%s,"uid":%s,"pid":%s,"grant":{"class":"interactive","gpus":["GPU-a"],"limits":{"cpus":1,"ram_mib":200,"cpu_list":[0,1]}}}' "$@"
 }
 rm -f /tmp/go /tmp/probed
-# The process itself is moved; children it already had would stay where they were.
-# Its output is redirected so that a failing test cannot hang the ssh session.
 setpriv --reuid=alice --regid=alice --init-groups \
     python3 /usr/local/lib/probe.py /tmp/go >/tmp/probed 2>&1 </dev/null &
 pid=$!
@@ -73,7 +68,6 @@ wait_for "scope killed" dead
 ok '{"verb":"reap","id":304,"kind":"run"}'
 rm -f /tmp/go /tmp/probed
 
-# The daemon's own unit starts, unprivileged, next to the helper.
 printf 'daemon.dashboard = ""\n' >/etc/vramd/config.toml
 install -d /etc/systemd/system/vramd.service.d
 printf '[Service]\nEnvironment=VRAMD_FAKE_PROBE=/etc/vramd/probe.json\n' >/etc/systemd/system/vramd.service.d/test.conf
@@ -84,7 +78,6 @@ pid=$(systemctl show -p MainPID --value vramd)
 eq "daemon user" "$(ps -o user= -p "$pid")" vramd
 eq "daemon capabilities" "$(grep -E '^Cap(Eff|Bnd)' "/proc/$pid/status" | awk '{print $2}' | sort -u)" 0000000000000000
 helper_pid=$(systemctl show -p MainPID --value vramd-helper)
-# CAP_CHOWN (bit 0) and nothing else.
 eq "helper capabilities" "$(grep -E '^CapEff' "/proc/$helper_pid/status" | awk '{print $2}')" 0000000000000001
 eq "helper interfaces" "$(nsenter -t "$helper_pid" -n ip -o link | wc -l)" 1
 systemctl stop vramd

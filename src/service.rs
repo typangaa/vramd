@@ -1,6 +1,3 @@
-//! Shared state between the daemon, which starts and stops a server, and the
-//! gate, which holds and forwards its clients' requests.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,11 +9,8 @@ use tokio::sync::watch;
 pub enum State {
     Stopped,
     Starting,
-    /// Requests may be forwarded.
     Running,
-    /// New requests are held while the in-flight ones finish.
     Draining,
-    /// Held while its VRAM changes; the server is up.
     Resizing,
     Stopping,
 }
@@ -31,15 +25,12 @@ pub struct Handle {
     timeouts: Mutex<Timeouts>,
 }
 
-/// What the gate goes by for each new request.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timeouts {
     pub max_hold: Duration,
-    /// Longest wait for the server to begin its answer.
     pub response: Duration,
 }
 
-/// One forwarded request. Keep it alive until the response body ends.
 #[derive(Debug)]
 pub struct InFlight(Arc<Handle>);
 
@@ -89,7 +80,6 @@ impl Handle {
         self.turn(state);
     }
 
-    /// Running again after a resize, which is no sign of use.
     pub fn resume(&self) {
         self.turn(State::Running);
     }
@@ -105,12 +95,10 @@ impl Handle {
         self.in_flight.load(Ordering::SeqCst)
     }
 
-    /// Requests held until the server is running.
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    /// Zero while anything is in flight or waiting.
     pub fn idle_for(&self) -> Duration {
         if self.in_flight() > 0 || self.waiting() > 0 {
             return Duration::ZERO;
@@ -122,7 +110,6 @@ impl Handle {
         *self.last_active.lock().expect("lock") = Instant::now();
     }
 
-    /// Wait until the server is running, without counting as someone who needs it.
     pub async fn up(&self, max_hold: Duration) -> bool {
         let mut state = self.state.subscribe();
         let up = tokio::time::timeout(max_hold, state.wait_for(|s| *s == State::Running));
@@ -130,9 +117,6 @@ impl Handle {
         up
     }
 
-    /// Wait until the server is running, then count one request in flight.
-    /// Waiting is also how the daemon learns that the server is wanted.
-    /// `None` when it did not come within `max_hold`.
     pub async fn enter(self: &Arc<Self>, max_hold: Duration) -> Option<InFlight> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let _waiting = Waiting(self);

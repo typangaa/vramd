@@ -25,6 +25,5 @@ eq "job store" "$(stat -c '%i' /var/lib/vramd/vramd.db)" "$db"
 eq "history" "$(ids)" "$before"
 grep -qx '# edited by the admin' /etc/vramd/config.toml || fail "config replaced"
 
-# The upgraded system still takes jobs, with the next id.
 id=$(ssubmit alice --no-gpu -- true)
 wait_for "job $id done" has_done 2

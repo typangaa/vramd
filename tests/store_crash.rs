@@ -1,6 +1,3 @@
-//! `kill -9` a writer at random points: whatever it acknowledged must still be
-//! there, exactly once, and nothing may have started twice.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::Path;
@@ -52,7 +49,6 @@ fn new_job(name: &str, tasks: u32) -> NewJob {
     }
 }
 
-/// A line the parent may rely on: written only after the commit returned.
 fn ack(text: String) {
     use std::io::Write;
     let mut out = std::io::stdout();
@@ -60,7 +56,6 @@ fn ack(text: String) {
     out.flush().unwrap();
 }
 
-/// Not a test of its own: the writer that gets killed.
 #[test]
 fn crash_child() {
     let Ok(path) = std::env::var(CHILD_DB) else {
@@ -75,7 +70,6 @@ fn crash_child() {
         for id in &ids {
             ack(format!("ins {id} {name} {tasks}"));
         }
-        // Start and finish what is queued, including what earlier writers left.
         for job in store.live().unwrap() {
             let next = match job.state {
                 State::Queued => State::Running,
@@ -118,7 +112,6 @@ impl Random {
     }
 }
 
-/// Run the writer, kill it after `delay` and return its complete lines.
 fn kill_after(db: &Path, out: &Path, delay: Duration) -> Vec<String> {
     let mut child = spawn(db, out);
     std::thread::sleep(delay);
@@ -181,7 +174,6 @@ fn kill_9_loses_nothing_and_starts_nothing_twice() {
         }
     }
 
-    // Arrays are whole or absent, and each job ran at most once.
     let conn = rusqlite::Connection::open(&db).unwrap();
     let count = |sql: &str| -> u64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
     let torn = "SELECT count(*) FROM (SELECT 1 FROM job WHERE array_id IS NOT NULL \
@@ -193,7 +185,6 @@ fn kill_9_loses_nothing_and_starts_nothing_twice() {
                     HAVING count(*) > 1)";
     assert_eq!(count(repeated), 0);
     println!("200 kills, {wrote} acknowledged inserts");
-    // Far fewer than usual, so that a loaded machine passes.
     assert!(wrote > 50, "the writer hardly got to write: {wrote}");
 }
 
@@ -210,7 +201,6 @@ fn kill_9_while_creating_leaves_a_usable_database() {
     }
 }
 
-/// `cargo test --release --test store_crash -- --ignored --nocapture`
 #[test]
 #[ignore = "a measurement, not a check"]
 fn insert_latency() {

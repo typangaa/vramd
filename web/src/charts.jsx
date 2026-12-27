@@ -24,7 +24,6 @@ export function Areas({ data, values, max, label }) {
 }
 
 const DAY = 24
-// Times below or above a chart from `from` to `to`; "Now" always shows, and hides what it would touch.
 export function Axis({ from, to, now, width }) {
   const hours = (to - from) / 3600
   const every = [1, 2, 3, 6, 12, DAY].find((n) => width / (hours / n) > 64) ?? 2 * DAY

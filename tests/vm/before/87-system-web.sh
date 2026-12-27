@@ -1,5 +1,4 @@
 # The web interface in system mode: no login, nothing to change, no commands or
-# logs, and with `web_names = false` no names either.
 trap sys_reset EXIT
 sys_config </dev/null
 web=http://127.0.0.1:8788

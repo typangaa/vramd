@@ -611,7 +611,6 @@ async fn dispatch(cli: Cli) -> Result<i32> {
         }
         Cmd::Logs { id, follow } => client::logs(&socket, id, follow).await?,
         Cmd::CheckConfig { config, system } => {
-            // A file that was named is judged as --system says, unless it is the system's.
             let named = config.or_else(paths::named_config);
             let system = system
                 || match &named {
@@ -693,7 +692,6 @@ fn main() -> ExitCode {
     let runtime = runtime.enable_all().build().expect("start the runtime");
     let end = runtime.block_on(dispatch(cli));
     if daemon {
-        // A read that hangs must not hold up a restart.
         runtime.shutdown_timeout(std::time::Duration::from_secs(5));
     }
     match end {

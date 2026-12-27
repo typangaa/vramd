@@ -7,7 +7,6 @@ use tokio::sync::oneshot;
 use vramd::gate::{hash_key, Access, Keys};
 use vramd::service::{Handle, State};
 
-/// Answers every request; `/stream` keeps its body open until told to finish.
 async fn backend() -> (String, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -19,7 +18,6 @@ async fn backend() -> (String, oneshot::Sender<()>) {
             let mut buf = [0; 4096];
             let n = s.read(&mut buf).await.unwrap();
             if buf[..n].starts_with(b"POST /echo") {
-                // Say which Authorization header arrived.
                 let text = String::from_utf8_lossy(&buf[..n]).to_lowercase();
                 let auth = text.lines().find(|l| l.starts_with("authorization:"));
                 let body = format!("auth=[{}]", auth.unwrap_or("none"));
@@ -106,7 +104,6 @@ async fn holds_while_stopped_then_forwards() {
     let health = read_all(send(&addr, "/health").await).await;
     assert!(health.contains("stopped"), "{health}");
     assert_eq!(handle.waiting(), 0);
-    // Not resident, so somebody has to ask for it: a request that only looks will do.
     let mut request = TcpStream::connect(&addr).await.unwrap();
     let look = b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n";
     request.write_all(look).await.unwrap();
@@ -145,7 +142,6 @@ async fn a_stream_is_in_flight_until_it_ends() {
         seen.extend_from_slice(&buf[..n]);
     }
     assert_eq!(handle.in_flight(), 1);
-    // Longer than the response timeout: that one ends with the headers.
     tokio::time::sleep(Duration::from_millis(1200)).await;
     finish.send(()).unwrap();
     read_all(s).await;
@@ -194,12 +190,10 @@ async fn a_key_is_needed_and_not_forwarded() {
     assert!(no.starts_with("HTTP/1.1 401"), "{no}");
     let bad = read_all(send_with(&addr, "/echo", &bearer("nope")).await).await;
     assert!(bad.starts_with("HTTP/1.1 401"), "{bad}");
-    // Health stays open.
     let health = read_all(send(&addr, "/health").await).await;
     assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     let ok = read_all(send_with(&addr, "/echo", &bearer("k1")).await).await;
     assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
-    // The backend sees its own key, never the client's.
     assert!(ok.ends_with("auth=[authorization: bearer secret]"), "{ok}");
     assert!(!ok.contains("k1"), "{ok}");
     keys.write().unwrap().clear();
@@ -226,7 +220,6 @@ async fn one_users_cap_leaves_the_others_alone() {
     keys.write().unwrap().insert(hash_key("b"), 1001);
     let access = keyed(&keys, None);
     let (addr, handle) = gate_with(backend, State::Stopped, Duration::from_secs(10), access).await;
-    // A's eight requests are held.
     let mut held = Vec::new();
     for _ in 0..8 {
         held.push(send_with(&addr, "/v1/chat", &bearer("a")).await);
@@ -236,7 +229,6 @@ async fn one_users_cap_leaves_the_others_alone() {
     }
     let more = read_all(send_with(&addr, "/v1/chat", &bearer("a")).await).await;
     assert!(more.starts_with("HTTP/1.1 429"), "{more}");
-    // B is let in, and everyone is served once the server runs.
     let other = send_with(&addr, "/v1/chat", &bearer("b")).await;
     while handle.waiting() < 9 {
         tokio::task::yield_now().await;

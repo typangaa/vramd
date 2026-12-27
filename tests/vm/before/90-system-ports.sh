@@ -1,5 +1,4 @@
 # Another user holds our ports: the daemon runs without what listens there, says
-# so, hands out no link to their server, and takes the ports once they are free.
 trap 'pkill -u bob -f hold.py || true; sys_reset' EXIT
 cat >/usr/local/lib/hold.py <<'PY'
 import socket, time

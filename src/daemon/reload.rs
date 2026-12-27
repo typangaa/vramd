@@ -1,9 +1,5 @@
-//! Reading the configuration file again while everything goes on.
-
 use super::*;
 
-/// What `Config::parse` cannot know: the mode, the groups of this machine and
-/// the keys of the servers.
 pub(super) fn complete(mut config: Config, system: bool) -> Result<Config> {
     config.daemon.admin_gid = check_mode(&config, system)?;
     for s in &mut config.services {
@@ -13,13 +9,10 @@ pub(super) fn complete(mut config: Config, system: bool) -> Result<Config> {
 }
 
 impl Daemon {
-    /// The configuration in force. It changes only under the lock of `inner`:
-    /// whoever holds that sees one and the same throughout.
     pub fn config(&self) -> Arc<Config> {
         self.config.read().expect("lock").clone()
     }
 
-    /// Apply the file as it is now, or change nothing and say why not.
     pub fn reload(&self) -> Result<()> {
         let result = self.read_again();
         match &result {
@@ -37,7 +30,6 @@ impl Daemon {
         if !fixed.is_empty() {
             bail!("only a restart can change {}", fixed.join(", "));
         }
-        // Looked up outside the lock: a directory service may be slow.
         let known: Vec<u32> = self.lock().limits.keys().copied().collect();
         let resolve = |uid| {
             let user = user_name(uid);
@@ -48,15 +40,12 @@ impl Daemon {
         let mut inner = self.lock();
         *self.config.write().expect("lock") = new.clone();
         for uid in std::mem::replace(&mut inner.limits, limits).into_keys() {
-            // Only those that came in meanwhile are looked up here.
             self.limits_of(&mut inner, uid);
         }
         inner.charged_at = None;
-        // Who is leaving already keeps the time that was promised.
         let keep = |at: &mut Option<Instant>, old: u64, new: u64| {
             *at = at.map(|t| t + Duration::from_secs(old.saturating_sub(new)));
         };
-        // One with a grace of its own is not touched by ours.
         let ours = |j: &&mut Job| j.rec.ask.grace_s.is_none();
         for job in inner.jobs.values_mut().filter(ours) {
             keep(&mut job.stop_since, old.daemon.grace_s, new.daemon.grace_s);
@@ -85,7 +74,6 @@ mod tests {
     const SERVICE: &str = "[[service]]\nname = 'llm'\ngpus = [0]\nvram = '8G'\n\
          listen = '127.0.0.1:1'\nbackend = '127.0.0.1:2'\ncontrol = { systemd = 'x' }\n";
 
-    /// A daemon with one service whose file the test may write.
     fn daemon(dir: &Path, system: bool) -> (Arc<Daemon>, impl Fn(&str) -> Result<()>) {
         let file = dir.join("config.toml");
         std::fs::write(&file, SERVICE).unwrap();
@@ -123,11 +111,9 @@ mod tests {
         assert!(left() > Duration::from_secs(25));
         let new = format!("[limits]\nmax_gpus = 1\n[daemon]\ngrace_s = 1\n{SERVICE}");
         reload(&new).unwrap();
-        // Known since the submit, and not only after the next one.
         assert_eq!(daemon.lock().limits[&who.uid].quota.max_gpus, Some(1));
         assert_eq!(daemon.config().daemon.grace_s, 1);
         assert!(left() > Duration::from_secs(25));
-        // A job with a grace of its own has nothing to do with ours.
         let own = || {
             let mut inner = daemon.lock();
             let job = inner.jobs.get_mut(&id).unwrap();
@@ -207,7 +193,6 @@ mod tests {
     fn admin_group_applies_to_callers_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let (daemon, reload) = daemon(dir.path(), true);
-        // A group that every system has.
         let gid = access::group_id("daemon").unwrap().unwrap();
         let admin = || daemon.caller(4242, 4242, None, &[gid], None).admin;
         assert!(!admin());

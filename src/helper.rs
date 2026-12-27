@@ -1,23 +1,3 @@
-//! `vramd helper`: the only part that runs as root. It serves a few fixed verbs
-//! to the `vramd` user over a unix socket and assumes that caller may be
-//! compromised. Such a caller can run code as any ordinary user. For a member of
-//! `docker`, `lxd`, `disk`, `sudo` or a similar group that can mean root, unless
-//! the group is listed with `--refuse-group`.
-//!
-//! Adopting a process limits it from then on only: device files it opened before
-//! stay open. Unit device filters also do not reach processes outside a job
-//! (ssh, cron, `systemd-run --user`). `--enforce-devices` covers those: the
-//! `devices` verb keeps ACLs on the NVIDIA nodes, and no other file, in step.
-//!
-//! Wire format: one request per connection, one line of JSON tagged by `verb`,
-//! answered by one line of JSON ([`Reply`]). After a `log` reply, `len` raw
-//! bytes follow.
-//!
-//! Every path and unit name is built from an integer (or, for device nodes, from
-//! what the kernel reports), and no request string reaches systemd or a shell:
-//! a job's command, cwd and environment only go into a root-only file that
-//! `job-exec` reads after systemd has changed uid.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -48,7 +28,6 @@ const USER: &str = "vramd";
 const MIN_UID: u32 = 1000;
 const MAX_LOG_CHUNK: u32 = 1 << 20;
 const TASKS_MAX: u64 = 16384;
-/// NVIDIA nodes that every card needs.
 const SHARED_NODES: [&str; 4] = [
     "nvidiactl",
     "nvidia-uvm",
@@ -56,12 +35,10 @@ const SHARED_NODES: [&str; 4] = [
     "nvidia-modeset",
 ];
 
-/// What a unit may use. Zero cpus or RAM means no limit, as in [`Limits`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Grant {
     pub class: Class,
-    /// Cards by UUID.
     pub gpus: Vec<String>,
     pub limits: Limits,
 }
@@ -95,8 +72,6 @@ impl UnitKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "verb", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Request {
-    /// Start a submitted job as `uid`, with the primary group `gid` that its
-    /// submitter had (one of the user's groups).
     Start {
         id: u64,
         uid: u32,
@@ -105,38 +80,35 @@ pub enum Request {
         grace_s: u64,
         spec: Spec,
     },
-    /// Move a waiting `run`/`hold` client of `uid` into a scope.
     Adopt {
         id: u64,
         uid: u32,
         pid: u32,
         grant: Grant,
-        /// A `hold` without a command: the only unit that may go without limits.
         #[serde(default)]
         bare_hold: bool,
     },
-    /// SIGTERM, or SIGKILL when `force`, to every process of the unit.
     Signal {
         id: u64,
         kind: UnitKind,
         force: bool,
     },
-    /// Kill what is left and forget the unit. An error means "not gone yet":
-    /// ask again.
-    Reap { id: u64, kind: UnitKind },
-    /// Delete the logs of jobs, each (id, uid); a missing one is fine. An
-    /// error means at least one is still there.
-    Unlog { logs: Vec<(u64, u32)> },
-    /// Who may open which card (by UUID): the complete state, so repeating it
-    /// repairs anything. Unnamed cards close; ignored unless enforcing.
-    Devices { cards: BTreeMap<String, Vec<u32>> },
-    /// Start or stop the server of a configured service, by its name there.
-    Service { name: String, start: bool },
-    /// Every vramd unit systemd knows.
+    Reap {
+        id: u64,
+        kind: UnitKind,
+    },
+    Unlog {
+        logs: Vec<(u64, u32)>,
+    },
+    Devices {
+        cards: BTreeMap<String, Vec<u32>>,
+    },
+    Service {
+        name: String,
+        start: bool,
+    },
     Show {},
-    /// The state of the unit of every configured service. No name is taken.
     Services {},
-    /// Part of a job's log, from `offset`.
     Log {
         id: u64,
         uid: u32,
@@ -151,15 +123,11 @@ pub struct Unit {
     pub id: u64,
     pub name: String,
     pub active: String,
-    /// `running`, `exited` (finished, status kept until reaped), `failed`, ...
     pub sub: String,
     pub result: String,
-    /// How the main process ended: 1 exited, 2 killed, 3 dumped, 0 not yet.
     pub code: i32,
-    /// Exit code or signal number.
     pub status: i32,
     pub cgroup: String,
-    /// The user of a job, and how large its log has grown.
     pub uid: Option<u32>,
     pub log_bytes: u64,
 }
@@ -169,39 +137,28 @@ pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
-    /// It failed because a disk is full.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disk_full: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub units: Vec<Unit>,
-    /// `services`: the `ActiveState` by service name, without those that
-    /// systemd did not tell.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub services: BTreeMap<String, String>,
-    /// `log`: where the chunk starts and how long it is.
     #[serde(default)]
     pub offset: u64,
     #[serde(default)]
     pub len: u64,
-    /// `devices`: whether the nodes were changed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub enforced: bool,
 }
 
-/// Fixed by root (unit file or command line), never by a request.
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub run_dir: PathBuf,
     pub log_dir: PathBuf,
-    /// `/proc/driver/nvidia/gpus`
     pub gpu_proc: PathBuf,
-    /// `/dev`
     pub dev: PathBuf,
-    /// The cgroup of `vramd.slice`, where running jobs are.
     pub slice: PathBuf,
-    /// The daemon's configuration, for the units it may have started and stopped.
     pub config: PathBuf,
-    /// Enforce device access, always admitting these users.
     pub enforce: Option<Vec<String>>,
 }
 
@@ -209,18 +166,14 @@ struct Helper {
     set: Settings,
     exe: PathBuf,
     allowed_uid: u32,
-    /// Members of these groups get no jobs.
     refused_gids: Vec<u32>,
-    /// Uids that may always open every card; `None` leaves the nodes alone.
     keep: Option<BTreeSet<u32>>,
-    /// One `devices` change at a time.
     nodes: std::sync::Mutex<()>,
 }
 
 pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
     let allowed_uid = passwd(USER).await?.0;
     let mut refused_gids = Vec::new();
-    // An unknown name stops the helper: a typo must not switch the check off.
     for name in refuse_groups {
         let line = exec("/usr/bin/getent", &["group".into(), name.into()])
             .await
@@ -230,7 +183,6 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
     let keep = match &set.enforce {
         None => None,
         Some(names) => {
-            // The daemon needs the cards for `nvidia-smi`.
             let mut uids = BTreeSet::from([allowed_uid]);
             for name in names {
                 uids.insert(passwd(name).await?.0);
@@ -275,7 +227,6 @@ pub async fn run(set: Settings, refuse_groups: &[String]) -> Result<()> {
     serve(helper, listener).await
 }
 
-/// Requests served at once.
 const SLOTS: usize = 32;
 
 async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
@@ -298,14 +249,12 @@ async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
             drop(slot);
         });
     }
-    // Finish what was asked: a job left half started would count as failed.
     drop(listener);
     let rest = slots.acquire_many(SLOTS as u32);
     let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
     Ok(())
 }
 
-/// Send one request to the helper; the bytes are the chunk of a `log` reply.
 pub async fn call(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
     let mut stream = UnixStream::connect(socket)
         .await
@@ -367,7 +316,6 @@ impl Helper {
         let mut out = serde_json::to_vec(&reply)?;
         out.push(b'\n');
         out.extend(data);
-        // A caller that does not read must not keep its slot.
         let send = async {
             stream.write_all(&out).await?;
             stream.shutdown().await
@@ -476,7 +424,6 @@ impl Helper {
                 }
             }
             Request::Services {} => {
-                // All at once: a user's manager that hangs costs only that user.
                 let mut asked = tokio::task::JoinSet::new();
                 for s in self.services()? {
                     asked.spawn(async move {
@@ -502,7 +449,6 @@ impl Helper {
         Ok((reply, data))
     }
 
-    /// Units and their users come from a file only root can write.
     fn services(&self) -> Result<Vec<Service>> {
         let file = &self.set.config;
         std::fs::metadata(file)?;
@@ -519,7 +465,6 @@ impl Helper {
         let mut services = self.services()?.into_iter();
         let found = services.find(|s| s.name == name);
         let s = found.with_context(|| format!("no service {name:?} in the configuration"))?;
-        // A start blocks, so that a failure says why, for as long as the config allows.
         let (verb, limit) = match start {
             true => ("start", s.start_timeout_s),
             false => ("stop", EXEC_S),
@@ -527,7 +472,6 @@ impl Helper {
         control(&s.control, limit, &[verb]).await.map(drop)
     }
 
-    /// The owner is in the name, so a reused id never shows another user's log.
     fn log(&self, id: u64, uid: u32) -> PathBuf {
         self.set.log_dir.join(format!("{id}.{uid}.log"))
     }
@@ -554,7 +498,6 @@ impl Helper {
             .mode(0o600)
             .open(&path)
             .context("create job spec")?;
-        // Whatever happens in here, the spec is removed afterwards.
         let result = async {
             file.write_all(&serde_json::to_vec(spec)?)?;
             let log = self.log(id, uid);
@@ -571,7 +514,6 @@ impl Helper {
                     file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
                     fchown(&file, Some(uid), None).context("chown log")?;
                 }
-                // A requeue: left as it is, and systemd appends to it.
                 Err(e)
                     if e.kind() == ErrorKind::AlreadyExists
                         && std::fs::symlink_metadata(&log)?.is_file() => {}
@@ -616,7 +558,6 @@ impl Helper {
                     let unit = UnitKind::Job.unit(id);
                     let show = ["show", "-p", "Id,ExecMainCode,ExecMainStatus", &unit];
                     let units = parse_units(&systemctl(&show).await?);
-                    // 200 to 245: systemd could not set the process up.
                     let ran =
                         |u: &Unit| u.code > 1 || u.code == 1 && !(200..=245).contains(&u.status);
                     units.iter().any(ran).then_some(()).ok_or(e)
@@ -629,8 +570,6 @@ impl Helper {
         result
     }
 
-    /// Never waits for systemd to finish: a process stuck in the kernel (a hung
-    /// GPU) can keep a unit stopping for a long time.
     async fn reap(&self, id: u64, kind: UnitKind) -> Result<()> {
         let unit = kind.unit(id);
         // Each fails harmlessly on a unit that is already gone; the loop checks.
@@ -651,7 +590,6 @@ impl Helper {
         if state.trim() != "inactive" {
             bail!("{unit} is still {}", state.trim());
         }
-        // Only this kind's: the other unit of the id may still be there.
         let _ = std::fs::remove_file(match kind {
             UnitKind::Job => self.spec(id),
             UnitKind::Run => self.taint(id),
@@ -659,7 +597,6 @@ impl Helper {
         Ok(())
     }
 
-    /// The groups of a user who may have jobs.
     async fn groups(&self, uid: u32) -> Result<Vec<u32>> {
         let user = check_user(uid).await?;
         let groups = exec("/usr/bin/id", &["-G".into(), "--".into(), user]).await?;
@@ -672,8 +609,6 @@ impl Helper {
         Ok(groups)
     }
 
-    /// Only unlinks: a link in a log's place goes, not what it points at. A job
-    /// that is starting or still has processes keeps its log.
     fn unlog(&self, logs: &[(u64, u32)]) -> Result<()> {
         if logs.len() > PRUNE_BATCH as usize {
             bail!("too many logs");
@@ -696,8 +631,6 @@ impl Helper {
         failed.map_or(Ok(()), Err)
     }
 
-    /// Run `adoption` with the scope tainted, so that a helper that dies on the
-    /// way leaves it alone; the mark goes if the pid turns out to have lived.
     async fn marked(
         &self,
         id: u64,
@@ -716,7 +649,6 @@ impl Helper {
         result
     }
 
-    /// Marks a scope that may hold some other process than the one asked for.
     fn taint(&self, id: u64) -> PathBuf {
         self.set.run_dir.join("spec").join(format!("{id}.taint"))
     }
@@ -725,8 +657,6 @@ impl Helper {
         matches!(kind, UnitKind::Run) && self.taint(id).exists()
     }
 
-    /// `keep` may open every NVIDIA node, and each uid in `wanted` its cards
-    /// and the shared nodes. `keep_grants` leaves closed nodes with an ACL alone.
     fn set_access(
         &self,
         keep: &BTreeSet<u32>,
@@ -734,7 +664,6 @@ impl Helper {
         keep_grants: bool,
     ) -> Result<()> {
         let _one = self.nodes.lock().unwrap();
-        // Without the driver's list no card can be named, so all of them close.
         let found = cards(&self.set.gpu_proc);
         let known = found.as_deref().unwrap_or_default();
         let of = |minor: u32| {
@@ -766,8 +695,6 @@ impl Helper {
         }
     }
 
-    /// Device nodes a unit with these cards may open. None on a machine without
-    /// NVIDIA devices; the policy stays closed there too.
     fn devices(&self, gpus: &[String]) -> Result<Vec<String>> {
         let dev = &self.set.dev;
         if gpus.is_empty() || !dev.join("nvidiactl").exists() {
@@ -789,7 +716,6 @@ impl Helper {
                 bail!("{} is missing", node.display());
             }
             nodes.push(node);
-            // The render node of the same PCI device, for Vulkan and EGL.
             if let Ok(entries) = std::fs::read_dir(format!("/sys/bus/pci/devices/{bus}/drm")) {
                 for name in entries.flatten().map(|e| e.file_name()) {
                     let node = dev.join("dri").join(&name);
@@ -805,7 +731,6 @@ impl Helper {
     }
 }
 
-/// (UUID, device minor, PCI address) of each card, as the driver reports them.
 fn cards(proc: &Path) -> Result<Vec<(String, u32, String)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(proc).context("list cards")? {
@@ -824,7 +749,6 @@ fn cards(proc: &Path) -> Result<Vec<(String, u32, String)>> {
     Ok(out)
 }
 
-/// The NVIDIA nodes under `dev`, with the card's minor for a per-card one.
 pub(crate) fn nvidia_nodes(dev: &Path) -> Result<Vec<(String, Option<u32>)>> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(dev).with_context(|| dev.display().to_string())? {
@@ -840,9 +764,6 @@ pub(crate) fn nvidia_nodes(dev: &Path) -> Result<Vec<(String, Option<u32>)>> {
     Ok(out)
 }
 
-/// Set a node's ACL to: root and `uids` read and write, nobody else. Its mode
-/// then reads 0660 (the group bits show the mask), which `nvidia-modprobe`
-/// leaves alone if the driver is configured for 0660 root:root.
 fn restrict(node: &Path, uids: &BTreeSet<u32>, keep_grants: bool) -> Result<()> {
     let meta = std::fs::symlink_metadata(node).with_context(|| node.display().to_string())?;
     if !meta.file_type().is_char_device() {
@@ -895,12 +816,10 @@ fn check_id(id: u64) -> Result<()> {
     Ok(())
 }
 
-/// Not root, not a system account, not `nobody`, not a systemd dynamic user.
 pub(crate) fn ordinary(uid: u32) -> bool {
     uid >= MIN_UID && !(61184..=65535).contains(&uid) && uid < i32::MAX as u32
 }
 
-/// The user's name, if jobs may run as `uid`.
 async fn check_user(uid: u32) -> Result<String> {
     if !ordinary(uid) {
         bail!("uid {uid} is not an ordinary user");
@@ -912,7 +831,6 @@ async fn check_user(uid: u32) -> Result<String> {
     Ok(name)
 }
 
-/// (uid, primary gid, name) by name or uid. `getent` also sees LDAP and friends.
 async fn passwd(key: &str) -> Result<(u32, u32, String)> {
     let line = exec("/usr/bin/getent", &["passwd".into(), key.into()])
         .await
@@ -942,8 +860,6 @@ fn check_grant(grant: &Grant, unlimited_ok: bool) -> Result<()> {
     Ok(())
 }
 
-/// A live process of `uid`: real, effective, saved and
-/// filesystem uid must all match, so a setuid program is left alone.
 fn check_process(pid: u32, uid: u32) -> Result<()> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).context("no process")?;
     let field = |key: &str| status.lines().find_map(|l| l.strip_prefix(key));
@@ -968,7 +884,6 @@ fn exited(pidfd: &OwnedFd) -> bool {
     unsafe { libc::poll(&mut fd, 1, 0) != 0 }
 }
 
-/// Children would stay outside the scope when their parent is moved.
 fn childless(pid: u32) -> Result<()> {
     for task in std::fs::read_dir(format!("/proc/{pid}/task")).context("no process")? {
         if !std::fs::read_to_string(task?.path().join("children"))?.is_empty() {
@@ -978,14 +893,11 @@ fn childless(pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Whether only root can change what this file says, or put another in its place.
 pub(crate) fn root_only(file: &Path) -> bool {
     let safe = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0);
-    // By either name, should it be a link.
     (file.canonicalize()).is_ok_and(|real| file.ancestors().chain(real.ancestors()).all(safe))
 }
 
-/// A handle that keeps naming this process even if its pid is used again.
 fn pidfd(pid: u32) -> Result<OwnedFd> {
     // SAFETY: pidfd_open takes two integers and touches no memory of ours.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
@@ -996,7 +908,6 @@ fn pidfd(pid: u32) -> Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-/// `systemd-run --scope` cannot take an existing process, so ask PID 1 directly.
 async fn adopt(id: u64, uid: u32, pid: u32, grant: &Grant, devices: &[String]) -> Result<()> {
     if pid <= 1 {
         bail!("bad pid");
@@ -1115,7 +1026,6 @@ fn parse_units(text: &str) -> Vec<Unit> {
         .collect()
 }
 
-/// `systemctl ARGS` on the unit of a configured service, as whoever runs it.
 async fn control(control: &Control, limit_s: u64, args: &[&str]) -> Result<String> {
     let Control::Systemd { systemd, user } = control else {
         bail!("not a systemd service");
@@ -1133,12 +1043,9 @@ async fn systemctl(args: &[&str]) -> Result<String> {
     exec("/usr/bin/systemctl", &args).await
 }
 
-/// Longer than systemd's own start timeout; nothing but a server waits longer.
 const EXEC_S: u64 = 120;
-/// For the state of a service: less than the daemon waits for all of them.
 const STATE_S: u64 = 8;
 
-/// An absolute program, no inherited environment, no shell.
 async fn exec(program: &str, args: &[String]) -> Result<String> {
     exec_within(EXEC_S, program, args).await
 }
@@ -1313,7 +1220,6 @@ mod tests {
             keep: None,
             nodes: Default::default(),
         };
-        // A helper that dies here has left the mark behind.
         let adoption = async {
             assert!(helper.is_tainted(7, UnitKind::Run));
             Ok(())
@@ -1321,11 +1227,9 @@ mod tests {
         let me = pidfd(std::process::id()).unwrap();
         helper.marked(7, &me, adoption).await.unwrap();
         assert!(!helper.is_tainted(7, UnitKind::Run));
-        // An older mark stays.
         std::fs::write(helper.taint(7), b"").unwrap();
         helper.marked(7, &me, async { Ok(()) }).await.unwrap();
         assert!(helper.is_tainted(7, UnitKind::Run));
-        // So does the mark of a process that did not last.
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let gone = pidfd(child.id()).unwrap();
         child.wait().unwrap();
@@ -1359,7 +1263,6 @@ mod tests {
             std::fs::write(at(name), "x").unwrap();
         }
         std::os::unix::fs::symlink(at("victim"), at("4.1000.log")).unwrap();
-        // Job 2 has processes and job 3 is being started: the rest still goes.
         std::fs::create_dir(at("vramd-job-2.service")).unwrap();
         std::fs::write(at("spec/3"), "").unwrap();
         let logs = vec![(2, 1000), (3, 1000), (1, 1000), (4, 1000), (5, 1000)];
@@ -1368,7 +1271,6 @@ mod tests {
         assert!(at("2.1000.log").exists() && at("3.1000.log").exists());
         assert!(!at("1.1000.log").exists() && at("4.1000.log").symlink_metadata().is_err());
         assert!(at("victim").exists());
-        // A missing log is fine; a batch has a bound.
         unlog(vec![(1, 1000), (5, 1000)]).await.unwrap();
         assert!(unlog(vec![(9, 1000); PRUNE_BATCH as usize + 1])
             .await
