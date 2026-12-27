@@ -855,6 +855,23 @@ fn leases_keep_their_cards_over_a_restart() {
     }
 }
 
+/// As if we had died between starting it and hearing that it began.
+#[test]
+fn a_job_that_was_just_starting_is_not_started_twice() {
+    let mut d = Daemon::start(PLAIN);
+    let ran = d.path("ran");
+    let script = format!("echo x >>{}; sleep 4", ran.display());
+    let id = d.submit(&["--gpu", "0"], &script);
+    d.job_state(id, "running");
+    pause(500);
+    std::fs::write(d.path(&format!("state/jobs/{id}.new")), "").unwrap();
+    d.restart("-KILL");
+    let s = d.status().unwrap();
+    assert_eq!(job(&s, id)["state"], "running", "{s}");
+    d.job_state(id, "done");
+    assert_eq!(std::fs::read_to_string(ran).unwrap(), "x\n");
+}
+
 #[test]
 fn a_waiting_run_is_still_served_after_a_restart() {
     let mut d = Daemon::start(PLAIN);
@@ -1453,6 +1470,8 @@ fn every_route_answers_only_for_your_own_jobs() {
     assert!(submit(BOB, "x", "true", 1).contains("needs an admin"));
     let lease = r#"{"kind":"run","name":"x","class":"batch","priority":1,"cmd":["true"],"request":{"gpus":"none","vram_mib":0,"ram_mib":100,"cpus":1}}"#;
     assert!(request(&d, BOB, "POST", "/v1/lease", lease).contains("needs an admin"));
+    let hold = lease.replace("run", "hold").replace(r#""priority":1,"#, "");
+    assert!(request(&d, BOB, "POST", "/v1/lease", &hold).contains("a hold is interactive"));
 
     // Hers to see and end.
     assert!(request(&d, ALICE, "GET", "/v1/status", "").contains("alices-waiting"));
@@ -1908,6 +1927,34 @@ fn other_machines_need_a_key_where_this_one_does_not() {
     d.restart("-KILL");
     d.until("back", |s| s["services"][0]["state"] == "running");
     answers(&remote);
+}
+
+#[test]
+fn strangers_cannot_use_up_the_gate() {
+    use std::io::{Read, Write};
+    let (d, _llm, listen) = elastic(Mood::Works);
+    let connect = || {
+        let s = std::net::TcpStream::connect(&listen).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    };
+    // A health check needs no key: a body that never comes must not hold it.
+    let mut health = connect();
+    let head = "GET /health HTTP/1.1\r\nhost: localhost\r\ncontent-length: 9999\r\n\r\n";
+    health.write_all(head.as_bytes()).unwrap();
+    let mut start = [0; 15];
+    health.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200 OK");
+    drop(health);
+    // Only so many connections: more are closed at once, and freed ones count.
+    let mut open: Vec<_> = (0..300).map(|_| connect()).collect();
+    let mut last = open.pop().unwrap();
+    assert_eq!(last.read(&mut [0]).unwrap(), 0);
+    assert!(d.status().is_some());
+    drop(open);
+    pause(500);
+    let answer = through(&listen, "/v1/x").join().unwrap();
+    assert!(answer.contains(" 200 OK"), "{answer}");
 }
 
 #[test]

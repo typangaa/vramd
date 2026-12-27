@@ -70,20 +70,26 @@ where
     let work = async {
         // Counted on the card with the most room: leaving that much free, the
         // server is above `target` on none.
-        let room = probe().await?.room_mib;
+        let mut room = probe().await?.room_mib;
         let asked = target.unwrap_or(0);
         call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
-        let mut size = probe().await?.server_mib;
+        let mut now = probe().await?;
         let Some(target) = target else {
-            return Ok(size);
+            return Ok(now.server_mib);
         };
         for _ in 1..SETTLE_TRIES {
-            if size <= limit {
-                return Ok(size);
+            if now.server_mib <= limit {
+                return Ok(now.server_mib);
+            }
+            if now.room_mib > room + RESIZE_MARGIN_MIB {
+                // A job beside it ended: that much is free without shrinking.
+                room = now.room_mib;
+                call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
             }
             tokio::time::sleep(SETTLE).await;
-            size = probe().await?.server_mib;
+            now = probe().await?;
         }
+        let size = now.server_mib;
         bail!("still {size} MiB after asking for {target} MiB (at most {limit})")
     };
     tokio::time::timeout(timeout, work)
@@ -222,6 +228,25 @@ mod tests {
             },
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_job_that_ends_beside_it_does_not_spoil_a_shrink() {
+        let (backend, size) = server(Mood::Works).await;
+        let looks = AtomicU64::new(0);
+        let probe = || async {
+            // 6000 MiB more from the second look on.
+            let gone = looks.fetch_add(1, SeqCst) > 0;
+            Ok(Measured {
+                server_mib: size.load(SeqCst),
+                room_mib: if gone { CARD } else { CARD - 6_000 },
+            })
+        };
+        let (key, hook) = (key(), hook("{\"reserve_mib\":{free_mib}}"));
+        let limit = 10_000 + RESIZE_MARGIN_MIB;
+        let to = (&*backend, Some(&key));
+        let done = resize(to, &hook, Some(10_000), limit, 5 * SECOND, probe).await;
+        assert_eq!(done.unwrap(), 10_000);
     }
 
     #[tokio::test]

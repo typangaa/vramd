@@ -278,8 +278,10 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let status = loop {
         tokio::select! {
             status = child.wait() => break status?,
-            // Ctrl-C reaches the child from the terminal by itself.
-            _ = interrupt.recv() => {}
+            // Ctrl-C reaches the child from the terminal by itself; `kill` does not.
+            _ = interrupt.recv() => if !in_foreground() {
+                send_signal(systemd, &grant, pid, libc::SIGTERM).await;
+            },
             _ = terminate.recv() => send_signal(systemd, &grant, pid, libc::SIGTERM).await,
             e = events.next(), if connected => match e {
                 Some(Event::Revoke { grace_s }) => {
@@ -333,6 +335,15 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
 }
 
 /// Signal the command: its whole unit or scope where there is one.
+/// Whether a terminal sends its Ctrl-C to us, and so to our child.
+fn in_foreground() -> bool {
+    use std::os::fd::AsRawFd;
+    std::fs::File::open("/dev/tty").is_ok_and(|tty| {
+        // SAFETY: both only take and return integers.
+        unsafe { libc::tcgetpgrp(tty.as_raw_fd()) == libc::getpgrp() }
+    })
+}
+
 async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     if systemd {
         let force = sig == libc::SIGKILL;

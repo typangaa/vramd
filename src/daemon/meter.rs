@@ -103,11 +103,14 @@ impl Daemon {
             // Without a unit its processes are not known to be its own.
             let Some(unit) = s.unit() else { continue };
             let seen = usage.get(unit).copied().unwrap_or_default();
+            let own = (snap.processes.iter()).filter(|p| system::in_group(&p.cgroup, unit, false));
+            // Processes of one server lock the same file.
+            let locked = own.map(|p| probe::locked_mib(p.pid)).max();
             held.push(Held {
                 kind: "service",
                 name: s.cfg.name.clone(),
                 vram: vram_of(snap, unit, false),
-                ram_mib: seen.ram_mib,
+                ram_mib: seen.ram_mib + locked.unwrap_or(0),
                 cpu_milli: rate(unit.into(), seen.cpu_ms),
                 job: None,
             });

@@ -1,6 +1,7 @@
 //! Reverse proxy in front of a server that may be stopped. See `service::Handle`.
 
 use std::collections::HashMap;
+use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -8,16 +9,24 @@ use axum::body::Body;
 use axum::extract::{Request, State as AxumState};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
+use axum::serve::IncomingStream;
 use axum::Router;
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
 use hyper_util::rt::TokioExecutor;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::config::Service;
 use crate::service::{Handle, InFlight, State};
 
 const MAX_PER_USER: usize = 8;
+/// Open connections per address: whoever opens more, without a key even, must
+/// not use up the files of the whole daemon.
+const CONNECTIONS: usize = 256;
+/// A client that takes nothing for this long is gone (asleep, perhaps), and its
+/// request no longer keeps the server from resizing.
+const STALLED: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub type Keys = Arc<RwLock<HashMap<String, u32>>>;
@@ -33,6 +42,71 @@ pub struct Access {
     pub backend_key: Option<HeaderValue>,
     /// Requests per user, over all addresses of the service.
     pub counts: Arc<Mutex<HashMap<u32, usize>>>,
+}
+
+struct Clients {
+    tcp: TcpListener,
+    free: Arc<Semaphore>,
+}
+
+/// Held for as long as the connection is open.
+#[derive(Clone, Debug)]
+struct Open {
+    _one: Arc<OwnedSemaphorePermit>,
+}
+
+impl axum::extract::connect_info::Connected<IncomingStream<'_, Clients>> for Open {
+    fn connect_info(stream: IncomingStream<'_, Clients>) -> Self {
+        stream.remote_addr().clone()
+    }
+}
+
+impl axum::serve::Listener for Clients {
+    type Io = TcpStream;
+    type Addr = Open;
+
+    async fn accept(&mut self) -> (TcpStream, Open) {
+        loop {
+            match self.tcp.accept().await {
+                Ok((stream, _)) => {
+                    let Ok(one) = self.free.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    drop_when_stalled(&stream);
+                    let _one = Arc::new(one);
+                    return (stream, Open { _one });
+                }
+                Err(e) => {
+                    eprintln!("vramd: accept: {e}");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Open> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
+fn drop_when_stalled(stream: &TcpStream) {
+    let set = |level, name, value: libc::c_int| {
+        let len = std::mem::size_of_val(&value) as libc::socklen_t;
+        // SAFETY: the pointer is to `len` readable bytes.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                name,
+                (&raw const value).cast(),
+                len,
+            )
+        }
+    };
+    set(libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    set(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, 60);
+    let ms = STALLED.as_millis() as libc::c_int;
+    set(libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, ms);
 }
 
 struct Slot(Option<(Arc<Gate>, u32)>);
@@ -114,7 +188,13 @@ pub async fn serve(
         client,
         access,
     });
-    axum::serve(listener, Router::new().fallback(proxy).with_state(gate)).await
+    let app = Router::new().fallback(proxy).with_state(gate);
+    let free = Arc::new(Semaphore::new(CONNECTIONS));
+    let clients = Clients {
+        tcp: listener,
+        free,
+    };
+    axum::serve(clients, app.into_make_service_with_connect_info::<Open>()).await
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -159,7 +239,7 @@ fn cross_site(headers: &HeaderMap) -> bool {
     }
 }
 
-async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
+async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, mut request: Request) -> Response {
     if gate.local_only && !crate::api::is_local_host(request.headers()) {
         return error(StatusCode::FORBIDDEN, "unexpected Host header");
     }
@@ -193,6 +273,11 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Respo
                 "stopped"
             };
             return axum::Json(serde_json::json!({ "status": status })).into_response();
+        }
+        // Nor does it have a body, which could be sent for ever.
+        *request.body_mut() = Body::empty();
+        for name in [header::CONTENT_LENGTH, header::EXPECT] {
+            request.headers_mut().remove(name);
         }
         None
     } else {

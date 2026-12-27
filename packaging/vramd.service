@@ -12,6 +12,7 @@ ExecReload=%h/.local/bin/vramd admin reload
 Environment=VRAMD_SOCKET=%t/vramd.sock
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 Restart=on-failure
+LimitNOFILE=65536
 
 [Install]
 WantedBy=default.target

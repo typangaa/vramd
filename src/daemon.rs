@@ -197,13 +197,10 @@ fn vram_of(snap: &Snapshot, unit: &str, strict: bool) -> BTreeMap<u32, u64> {
 /// they are found by their processes on the cards.
 fn server_usage(servers: &[Server], snap: &Snapshot, usage: &mut HashMap<String, Usage>) {
     for unit in servers.iter().filter(|s| s.active).filter_map(Server::unit) {
-        let mine = |p: &probe::GpuProcess| Some((p.pid, system::group_of(&p.cgroup, unit)?.into()));
-        let pids: BTreeMap<u32, String> = snap.processes.iter().filter_map(mine).collect();
-        let Some(group) = pids.values().next() else {
-            continue;
-        };
-        let seen = (usage.entry(unit.into())).or_insert_with(|| crate::runner::group_usage(group));
-        seen.ram_mib += pids.keys().map(|p| probe::locked_mib(*p)).sum::<u64>();
+        let mut groups = snap.processes.iter();
+        if let Some(group) = groups.find_map(|p| system::group_of(&p.cgroup, unit)) {
+            (usage.entry(unit.into())).or_insert_with(|| crate::runner::group_usage(group));
+        }
     }
 }
 
@@ -901,9 +898,7 @@ impl Daemon {
             return;
         };
         let ask = &job.rec.ask;
-        // A person's session is reserved for, not fenced in.
-        // In system mode only a hold without a command goes without limits.
-        let limits = if ask.kind == Kind::Hold && (!self.system || ask.cmd.is_empty()) {
+        let limits = if !self.limited(ask) {
             Limits::default()
         } else {
             let cpu_list = if self.config().daemon.pin_cpus {

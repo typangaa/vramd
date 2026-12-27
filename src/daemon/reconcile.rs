@@ -46,6 +46,16 @@ pub(super) fn open_store(dir: &Path) -> Result<Store> {
     Ok(store)
 }
 
+const NOT_STARTED: &str = "queued again: it had not started";
+/// How long a start that was on its way when we died may take to show.
+const LATE_START: Duration = Duration::from_secs(5);
+
+/// A submitted job never ran if it has no output, or (a requeued one has a log)
+/// the marker of `grant` is still there.
+fn never_ran(log: &Path) -> bool {
+    !log.exists() || log.with_extension("new").exists()
+}
+
 /// The unfinished jobs as they are now. `rebooted` says that the machine, and
 /// so every process, is new since they were recorded.
 pub(super) fn restore(
@@ -58,19 +68,16 @@ pub(super) fn restore(
         let mut job = Job::new(rec, None);
         let rec = &job.rec;
         let submit = rec.ask.kind == Kind::Submit;
-        // Recorded as started, but it never ran: no output, or (a requeued job
-        // has a log) the marker of `grant` is still there. System mode tells by
-        // the unit, in `reap`.
-        let log = log(id, rec.uid);
-        let unstarted = submit
-            && rec.state == State::Running
-            && (!log.exists() || log.with_extension("new").exists());
+        let unstarted = submit && rec.state == State::Running && never_ran(&log(id, rec.uid));
         let interrupted = rebooted && rec.state.holds() && !rec.cancelled && !job.at_fault();
         if rebooted && !submit {
             job.fail("lost in a reboot");
+        } else if unstarted && !rebooted {
+            // Its unit may be starting right now: `reap` looks.
+            job.unsure = Some(Instant::now());
         } else if unstarted || (interrupted && rec.ask.requeue) {
             job.requeue(match unstarted {
-                true => "queued again: it had not started",
+                true => NOT_STARTED,
                 false => "queued again after a reboot",
             });
             job.spawned = false;
@@ -193,6 +200,7 @@ impl Daemon {
             }
             let seen = usage.get(&job.unit());
             if self.alive(job, Some(usage)) {
+                job.unsure = None;
                 let max = self.config().daemon.max_log;
                 let size = self.log_bytes(job, seen);
                 if overdue {
@@ -208,6 +216,15 @@ impl Daemon {
                 // Still `running` on disk, so queued again after the reboot.
                 continue;
             }
+            let log = self.log_path(job.rec.id, job.rec.uid);
+            let unsure = job.unsure.filter(|_| job.rec.state == State::Running);
+            if let Some(since) = unsure.filter(|_| never_ran(&log)) {
+                if since.elapsed() > LATE_START {
+                    job.requeue(NOT_STARTED);
+                    (job.spawned, job.unsure) = (false, None);
+                }
+                continue;
+            }
             // The helper reports the end of a unit; otherwise the wrapper did.
             job.exit = seen.and_then(|u| u.exit).or_else(|| {
                 let text = std::fs::read_to_string(self.exit_path(job.rec.id)).ok()?;
@@ -221,7 +238,7 @@ impl Daemon {
             let requeue = job.rec.ask.requeue && !job.rec.cancelled && !job.at_fault();
             if requeue && (job.preempted() || unknown) {
                 job.requeue(match unknown && !job.preempted() {
-                    true => "queued again: it had not started",
+                    true => NOT_STARTED,
                     false => "preempted, queued again",
                 });
             } else {

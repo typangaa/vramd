@@ -234,13 +234,14 @@ impl Daemon {
         batch: bool,
     ) {
         // Growing back is not worth holding up a request.
-        let patient = waiter.is_none() || batch && s.hold_after.is_some_and(|t| t > Instant::now());
+        let patient =
+            target >= s.cfg.vram || batch && s.hold_after.is_some_and(|t| t > Instant::now());
         let streaming = patient && s.handle.in_flight() > 0;
         let unread = s.unsure && !s.settled;
         if s.busy || s.handle.state() != Svc::Running || streaming || unread {
             return;
         }
-        let was_full = s.shrunk.is_none();
+        let before = s.shrunk;
         if target < s.cfg.vram {
             // On disk first: we may die with the server small.
             let marker = self.dir.join(shrunk_marker(&s.cfg.name));
@@ -256,7 +257,7 @@ impl Daemon {
         let waiter = waiter.map(|id| (id, batch));
         tokio::spawn(
             self.clone()
-                .resize_server(index, target, limit, waiter, was_full),
+                .resize_server(index, target, limit, waiter, before),
         );
     }
 
@@ -266,7 +267,7 @@ impl Daemon {
         target: u64,
         limit: u64,
         waiter: Option<(u64, bool)>,
-        was_full: bool,
+        before: Option<u64>,
     ) {
         let (cfg, handle) = {
             let s = &self.lock().servers[index];
@@ -307,10 +308,13 @@ impl Daemon {
         s.resized_at = Some(Instant::now());
         match done {
             Err(_) if streaming && batch => {
-                if was_full {
-                    let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&cfg.name)));
-                    s.shrunk = None;
-                }
+                // Nothing was asked of it: it is still as it was.
+                let marker = self.dir.join(shrunk_marker(&cfg.name));
+                let _ = match before {
+                    Some(mib) => std::fs::write(marker, mib.to_string()),
+                    None => std::fs::remove_file(marker),
+                };
+                s.shrunk = before;
                 s.fails += 1;
                 s.hold_after = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
                 s.handle.resume();

@@ -20,6 +20,8 @@ pub(super) struct Job {
     /// `drain --preempt` wants it off its card: done by the next `schedule`,
     /// which knows whether it has ended.
     pub evict: bool,
+    /// Recorded as started before we were, but perhaps it never was.
+    pub unsure: Option<Instant>,
 }
 
 /// The detail of a job told to leave for someone else.
@@ -54,10 +56,10 @@ fn may_ask(who: &Caller, priority: i32, time_s: Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn check_request(kind: Kind, request: &Request) -> Result<()> {
+/// `limited`: it gets a control group with limits, so it must say what they are.
+fn check_request(limited: bool, request: &Request) -> Result<()> {
     request.check()?;
-    // A hold has no limits, so it may leave RAM and CPUs out.
-    if kind != Kind::Hold && (request.ram_mib == 0 || request.cpus == 0) {
+    if limited && (request.ram_mib == 0 || request.cpus == 0) {
         bail!("--ram and --cpus must be above 0");
     }
     Ok(())
@@ -83,6 +85,7 @@ impl Job {
             exit: None,
             impossible_since: None,
             evict: false,
+            unsure: None,
             rec,
         }
     }
@@ -300,6 +303,12 @@ impl Inner {
 }
 
 impl Daemon {
+    /// A person's session is reserved for, not fenced in: in system mode only a
+    /// hold without a command goes without limits.
+    pub(super) fn limited(&self, ask: &Ask) -> bool {
+        ask.kind != Kind::Hold || (self.system && !ask.cmd.is_empty())
+    }
+
     /// Put a request in the queue. `events` is set for attached clients.
     pub fn submit(
         &self,
@@ -314,9 +323,12 @@ impl Daemon {
         if ask.class == Class::Service {
             bail!("the service class is for configured services");
         }
-        // What was left out is ours to say. A hold with a command is limited like
-        // any job in system mode.
-        if ask.use_defaults || (self.system && ask.kind == Kind::Hold && !ask.cmd.is_empty()) {
+        if ask.kind == Kind::Hold && ask.class != Class::Interactive {
+            bail!("a hold is interactive");
+        }
+        // What was left out is ours to say.
+        let limited = self.limited(&ask);
+        if ask.use_defaults || (limited && ask.kind == Kind::Hold) {
             let d = &config.defaults;
             if ask.request.ram_mib == 0 {
                 ask.request.ram_mib = d.ram;
@@ -326,7 +338,7 @@ impl Daemon {
             }
         }
         may_ask(who, ask.priority, ask.time_s)?;
-        check_request(ask.kind, &ask.request)?;
+        check_request(limited, &ask.request)?;
         let tasks = config::array_tasks(ask.array).context("bad array")?;
         if ask.kind != Kind::Submit && (ask.array.is_some() || !ask.after.is_empty()) {
             bail!("only submit takes --array and --after");
@@ -642,7 +654,7 @@ impl Daemon {
         }
         request.ram_mib = e.ram_mib.unwrap_or(request.ram_mib);
         request.cpus = e.cpus.unwrap_or(request.cpus);
-        check_request(rec.ask.kind, &request)?;
+        check_request(self.limited(&rec.ask), &request)?;
         if let Some(why) = self.impossible(inner, &request) {
             bail!("{why}");
         }
