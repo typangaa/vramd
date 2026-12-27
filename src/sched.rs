@@ -958,6 +958,17 @@ mod tests {
         // A job that now fits is granted, and the server stays small.
         let d = run(&h, &job(8_000));
         assert_eq!((d.grants.len(), d.resize.len()), (1, 0));
+        // So is a resident server without requests; one that does not fit does
+        // not keep this one small for nothing.
+        let idle = |mib| {
+            let card = GpuSelect::Pinned(vec![0]);
+            let mut w = waiter(1, Class::Service, req(card, mib));
+            w.may_preempt = false;
+            run(&h, &[w])
+        };
+        let (fits, too_big) = (idle(17_000), idle(20_000));
+        assert_eq!((fits.grants.len(), fits.resize.len()), (1, 0));
+        assert_eq!((too_big.grants.len(), too_big.resize.len()), (0, 1));
         // Someone else is in the way.
         h.gpus[0].free_mib = 10_000;
         assert!(run(&h, &[]).resize.is_empty());

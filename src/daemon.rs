@@ -564,16 +564,23 @@ impl Daemon {
         inner.boot.is_none()
     }
 
+    /// Jobs that ended before this are past retention.
+    fn expiry(&self) -> u64 {
+        match self.config().daemon.history_days {
+            0 => 0,
+            days => now().saturating_sub(days.saturating_mul(86_400)),
+        }
+    }
+
     /// Forget jobs past retention, one batch per tick. In system mode the
     /// helper removes their logs first, and until it has, their rows stay.
     fn prune(self: &Arc<Self>, inner: &mut Inner) {
-        let days = self.config().daemon.history_days;
-        if days == 0 || Instant::now() < inner.prune_at {
+        let before = self.expiry();
+        if before == 0 || Instant::now() < inner.prune_at {
             return;
         }
         // Also when to try again, should anything below fail or hang.
         inner.prune_at = Instant::now() + PRUNE_EVERY;
-        let before = now().saturating_sub(days.saturating_mul(86_400));
         let old = match inner.store.expired(before) {
             Ok(old) if old.is_empty() => return,
             Ok(old) => old,

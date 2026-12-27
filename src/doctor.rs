@@ -1,7 +1,7 @@
 //! `vramd doctor`: read-only checks, in plain words. It changes nothing.
 
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -90,11 +90,19 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
 /// `live`: the helper reads this file, so not a draft.
 fn config_checks(r: &mut Report, path: &Path, live: bool, config: &Config, system: bool) {
     let shown = path.display();
-    let meta = std::fs::metadata(path);
-    if system && live && meta.is_ok_and(|m| !helper::root_only(&m)) {
+    if system && live && path.exists() && !helper::root_only(path) {
         r.fail(format!(
-            "{shown} must be owned by root and writable by no one else, or the helper starts no service"
+            "{shown} and its directories must be owned by root and writable by no one else, or the helper starts no service"
         ));
+    }
+    for key in config
+        .services
+        .iter()
+        .filter_map(|s| s.backend_key_file.as_ref())
+    {
+        if std::fs::metadata(key).is_ok_and(|m| m.mode() & 0o004 != 0) {
+            r.warn(format!("every user can read {}", key.display()));
+        }
     }
     if let Err(e) = check_mode(config, system) {
         r.fail(format!("configuration {shown}: {e:#}"));

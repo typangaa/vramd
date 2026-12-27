@@ -26,7 +26,7 @@ share = 2
 
 | Key | Effect |
 |---|---|
-| `max_gpus`, `max_cpus`, `max_ram`, `max_running` | held at once; more waits. A single request above one is refused |
+| `max_gpus`, `max_cpus`, `max_ram`, `max_running` | held at once; more waits. A single request above one is refused. `max_gpus = 0` forbids GPU jobs |
 | `max_queued` | waiting jobs; more are refused |
 | `max_time`, `default_time` | longest time limit, and the one used without `--time` |
 | `max_hold` | the same ceiling for `hold` and interactive jobs |

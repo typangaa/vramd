@@ -9,7 +9,7 @@
 [daemon]
 dashboard = "127.0.0.1:8787"   # web interface (view only, no login) and /metrics; "" disables
 web_names = true               # false: the web shows totals, without jobs, users and programs
-grace_s = 30                   # between SIGTERM and SIGKILL
+grace_s = 30                   # between SIGTERM and SIGKILL, at most 3600
 pin_cpus = false               # give each job its own CPU cores
 history_days = 30              # ended jobs and logs older than this go; 0 keeps them
 max_log = "1G"                 # a job with a larger log is stopped; 0: no limit; lower: restart

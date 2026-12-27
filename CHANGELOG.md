@@ -37,7 +37,12 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
 - Elastic LLM servers (`min_vram`, `resize`, `restore`), on one or more cards:
   shrunk for a job instead of stopped.
 - Limits of the LLM gate against clients without a key or that stop reading: 256
-  connections for each address, and 5 minutes for one that takes nothing.
+  connections for each address, 128 for one other machine, and 5 minutes for one
+  that takes nothing.
+- The configuration is refused where it would silently do something else: a card
+  named twice, a path in `block_paths` that no request can match, `grace_s` above
+  an hour, an unknown key in a service's `command`. `doctor` also looks at the
+  directories of the configuration and at who can read `backend_key_file`.
 - In system mode a unit that some user gives the name of an LLM service no longer
   counts as that service.
 - The web interface names the 20 largest programs outside vramd, with the VRAM of

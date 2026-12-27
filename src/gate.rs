@@ -1,6 +1,7 @@
 //! Reverse proxy in front of a server that may be stopped. See `service::Handle`.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -24,6 +25,8 @@ const MAX_PER_USER: usize = 8;
 /// Open connections per address: whoever opens more, without a key even, must
 /// not use up the files of the whole daemon.
 const CONNECTIONS: usize = 256;
+/// As many of them for one other machine, so that it cannot take them all.
+const PER_CLIENT: usize = 128;
 /// A client that takes nothing for this long is gone (asleep, perhaps), and its
 /// request no longer keeps the server from resizing.
 const STALLED: Duration = Duration::from_secs(300);
@@ -47,12 +50,26 @@ pub struct Access {
 struct Clients {
     tcp: TcpListener,
     free: Arc<Semaphore>,
+    /// Shared by the open connections of each other machine.
+    peers: HashMap<IpAddr, Arc<()>>,
+}
+
+impl Clients {
+    /// `None` when `ip` has its share. Everyone on this machine has the same one.
+    fn share(&mut self, ip: IpAddr) -> Option<Arc<()>> {
+        self.peers.retain(|_, p| Arc::strong_count(p) > 1);
+        if ip.is_loopback() {
+            return Some(Arc::default());
+        }
+        let peer = self.peers.entry(ip).or_default();
+        (Arc::strong_count(peer) <= PER_CLIENT).then(|| peer.clone())
+    }
 }
 
 /// Held for as long as the connection is open.
 #[derive(Clone, Debug)]
 struct Open {
-    _one: Arc<OwnedSemaphorePermit>,
+    _one: Arc<(OwnedSemaphorePermit, Arc<()>)>,
 }
 
 impl axum::extract::connect_info::Connected<IncomingStream<'_, Clients>> for Open {
@@ -68,12 +85,15 @@ impl axum::serve::Listener for Clients {
     async fn accept(&mut self) -> (TcpStream, Open) {
         loop {
             match self.tcp.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, from)) => {
+                    let Some(share) = self.share(from.ip().to_canonical()) else {
+                        continue;
+                    };
                     let Ok(one) = self.free.clone().try_acquire_owned() else {
                         continue;
                     };
                     drop_when_stalled(&stream);
-                    let _one = Arc::new(one);
+                    let _one = Arc::new((one, share));
                     return (stream, Open { _one });
                 }
                 Err(e) => {
@@ -180,7 +200,7 @@ pub async fn serve(
         reserved: ([&cfg.resize, &cfg.restore].into_iter().flatten())
             .filter_map(|h| h.path_prefix())
             .chain(cfg.block_paths)
-            .map(|r| canonical(&r).unwrap_or(r))
+            .filter_map(|r| canonical(&r)) // all: the configuration is checked
             .collect(),
         backend: cfg.backend,
         health_path: cfg.health_path,
@@ -193,6 +213,7 @@ pub async fn serve(
     let clients = Clients {
         tcp: listener,
         free,
+        peers: HashMap::new(),
     };
     axum::serve(clients, app.into_make_service_with_connect_info::<Open>()).await
 }
@@ -205,7 +226,7 @@ fn error(status: StatusCode, message: &str) -> Response {
 /// The path as a lenient server might route it: decoded and in lower case.
 /// `None` when that is anyone's guess (empty or dot segments, `\`, `;`,
 /// a bad or double escape, other than printable ASCII).
-fn canonical(path: &str) -> Option<String> {
+pub(crate) fn canonical(path: &str) -> Option<String> {
     let mut out = String::new();
     let mut bytes = path.bytes();
     while let Some(mut b) = bytes.next() {
@@ -375,5 +396,31 @@ fn strip_hop_by_hop(headers: &mut HeaderMap) {
         "upgrade",
     ] {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_machine_cannot_take_all_connections() {
+        let mut clients = Clients {
+            tcp: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            free: Arc::new(Semaphore::new(CONNECTIONS)),
+            peers: HashMap::new(),
+        };
+        let (a, b) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
+        let mut open: Vec<_> = (0..PER_CLIENT).map(|_| clients.share(a).unwrap()).collect();
+        assert!(clients.share(a).is_none());
+        assert!(clients.share(b).is_some());
+        open.pop();
+        assert!(clients.share(a).is_some());
+        drop(open);
+        clients.share(b);
+        assert!(!clients.peers.contains_key(&a));
+        let local = [127, 0, 0, 1].into();
+        let open: Vec<_> = (0..CONNECTIONS).map(|_| clients.share(local)).collect();
+        assert!(open.iter().all(Option::is_some));
     }
 }
