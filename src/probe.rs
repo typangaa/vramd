@@ -49,6 +49,8 @@ pub struct Snapshot {
     pub error: Option<String>,
 }
 
+const CSV: &str = "--format=csv,noheader,nounits";
+
 pub async fn snapshot() -> Result<Snapshot> {
     if let Some(path) = std::env::var_os("VRAMD_FAKE_PROBE") {
         let text = tokio::fs::read(path).await.context("read fake probe")?;
@@ -61,10 +63,10 @@ pub async fn snapshot() -> Result<Snapshot> {
         out
     };
     let query = "--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw";
-    let csv = read(smi(query).await);
+    let csv = read(smi(&[query, CSV]).await);
     // Graphics programs do not show up here; their memory still counts as not free.
     let mut processes = parse_processes(&read(
-        smi("--query-compute-apps=gpu_uuid,pid,used_memory").await,
+        smi(&["--query-compute-apps=gpu_uuid,pid,used_memory", CSV]).await,
     ));
     let (gpus, bad_row) = parse_gpus(&csv);
     error = error.or(bad_row);
@@ -93,9 +95,9 @@ pub async fn snapshot() -> Result<Snapshot> {
 
 /// The output, and why `nvidia-smi` failed if it did: it may still have listed
 /// the cards that work.
-async fn smi(query: &str) -> Result<(String, Option<String>)> {
+async fn smi(args: &[&str]) -> Result<(String, Option<String>)> {
     let run = Command::new("nvidia-smi")
-        .args([query, "--format=csv,noheader,nounits"])
+        .args(args)
         .kill_on_drop(true)
         .output();
     let out = match tokio::time::timeout(std::time::Duration::from_secs(10), run).await {
@@ -107,6 +109,36 @@ async fn smi(query: &str) -> Result<(String, Option<String>)> {
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let failed = (!out.status.success()).then(|| format!("nvidia-smi failed: {}", text.trim()));
     Ok((text, failed))
+}
+
+/// MiB by pid and card, of graphics programs too. Only for people: a driver
+/// that cannot tell gives none.
+pub async fn on_cards() -> Vec<((u32, u32), u64)> {
+    if std::env::var_os("VRAMD_FAKE_PROBE").is_some() {
+        return Vec::new();
+    }
+    let out = smi(&["pmon", "-c", "1", "-s", "m"]).await;
+    parse_pmon(&out.unwrap_or_default().0)
+}
+
+/// Lines of: card, pid, type, MiB, ...
+fn parse_pmon(text: &str) -> Vec<((u32, u32), u64)> {
+    let row = |line: &str| {
+        let f: Vec<&str> = line.split_whitespace().take(4).collect();
+        let [card, pid, _, mib] = f[..] else {
+            return None;
+        };
+        Some(((pid.parse().ok()?, card.parse().ok()?), mib.parse().ok()?))
+    };
+    text.lines().filter_map(row).collect()
+}
+
+/// Locked file pages: the kernel cannot take them back, and a control group
+/// counts them as page cache.
+pub fn locked_mib(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let mib = |key| meminfo_mib(&status, key).unwrap_or(0);
+    mib("VmLck:").min(mib("RssFile:"))
 }
 
 /// Every card that can be read, and the first line that could not be.
@@ -232,6 +264,16 @@ fn meminfo_mib(text: &str, key: &str) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_the_programs_on_the_cards() {
+        let text = "# gpu         pid   type     fb   ccpm    command\n\
+            # Idx           #    C/G     MB     MB    name\n    \
+            0       5115     G     43      0    Xorg\n    \
+            1       6831   C+G    111      0    a b\n    \
+            2          -     -      -      -    -\n";
+        assert_eq!(parse_pmon(text), [((5115, 0), 43), ((6831, 1), 111)]);
+    }
 
     #[test]
     fn parses_nvidia_smi() {

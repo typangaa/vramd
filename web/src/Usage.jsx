@@ -154,7 +154,7 @@ function Now({ t }) {
         </tbody>
       </Table>
       <p className="muted mt-3 text-[13px]">
-        {t.measuredAt ? `Measured at ${hm(t.measuredAt)}. ` : ''}RAM is what only that program holds; what programs share, and the system’s own, is under “Other programs”.
+        {t.measuredAt ? `Measured at ${hm(t.measuredAt)}. ` : ''}RAM is what only that program holds. “Other programs” is the rest: programs too small to list, what programs share, and the system’s own.
       </p>
     </>
   )
