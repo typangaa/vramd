@@ -193,6 +193,20 @@ fn vram_of(snap: &Snapshot, unit: &str, strict: bool) -> BTreeMap<u32, u64> {
     used
 }
 
+/// The RAM and CPU time of the servers. The helper does not list their units, so
+/// they are found by their processes on the cards.
+fn server_usage(servers: &[Server], snap: &Snapshot, usage: &mut HashMap<String, Usage>) {
+    for unit in servers.iter().filter(|s| s.active).filter_map(Server::unit) {
+        let mine = |p: &probe::GpuProcess| Some((p.pid, system::group_of(&p.cgroup, unit)?.into()));
+        let pids: BTreeMap<u32, String> = snap.processes.iter().filter_map(mine).collect();
+        let Some(group) = pids.values().next() else {
+            continue;
+        };
+        let seen = (usage.entry(unit.into())).or_insert_with(|| crate::runner::group_usage(group));
+        seen.ram_mib += pids.keys().map(|p| probe::locked_mib(*p)).sum::<u64>();
+    }
+}
+
 /// Seconds since boot without the time asleep, which no clock step moves.
 fn mono() -> u64 {
     let mut t = libc::timespec {
@@ -457,7 +471,10 @@ impl Daemon {
                 .filter_map(|s| s.unit().map(str::to_string));
             jobs.chain(servers).collect()
         };
-        let usage = self.runner.usage(&units).await;
+        let mut usage = self.runner.usage(&units).await;
+        if let (Ok(usage), Ok(snap)) = (&mut usage, &probed) {
+            server_usage(&self.lock().servers, snap, usage);
+        }
         // A reboot ends jobs before it ends us: leave those to be queued again.
         let ending = self.lock().jobs.values().any(|j| {
             j.rec.ask.requeue

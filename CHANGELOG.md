@@ -36,6 +36,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   job or a whole array.
 - Elastic LLM servers (`min_vram`, `resize`, `restore`), on one or more cards:
   shrunk for a job instead of stopped.
+- The web interface names the 20 largest programs outside vramd, with the VRAM of
+  desktop programs too, and shows the RAM and CPU of LLM servers in system mode.
 - A batch job shrinks an elastic LLM server between two requests; it need not
   wait until the server is idle. `block_paths` keeps clients from some routes.
 - `vramd status`, `status --json` and the web interface warn of programs that

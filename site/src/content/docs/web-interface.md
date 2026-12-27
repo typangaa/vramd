@@ -22,8 +22,10 @@ with its peaks, and hours per day. The sun and moon switch between light and
 dark; the screen follows the system until you choose.
 
 vramd measures once a minute: jobs, LLM servers that are systemd units, and the
-largest programs it did not start (such as a browser). Of the last it records only
-the name of the program's file, never its arguments or owner. Measurements are deleted after 7 days, a job's
+20 largest programs it did not start (such as a browser). Of the last it records
+only the name of the program's file, never its arguments or owner. **Other
+programs** is the rest of what is in use: programs too small to list, memory that
+programs share, and the system's own. Measurements are deleted after 7 days, a job's
 peak together with the job (`history_days`). A program that starts and ends
 between two measurements is not seen unless it is a job.
 

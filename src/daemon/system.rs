@@ -39,6 +39,14 @@ pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
     rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
+/// The control group of the unit that `cgroup` is in.
+pub(super) fn group_of<'a>(cgroup: &'a str, unit: &str) -> Option<&'a str> {
+    let mut parts = cgroup.split('/');
+    parts.find(|part| *part == unit)?;
+    let below: usize = parts.map(|part| part.len() + 1).sum();
+    Some(&cgroup[..cgroup.len() - below])
+}
+
 /// What a granted job is told about its cards. A CPU-only job must not see any.
 pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
     Event::Granted(crate::proto::Grant {
@@ -219,6 +227,16 @@ mod tests {
                       vram = '20000M'\nlisten = '127.0.0.1:1'\nbackend = '127.0.0.1:2'\n\
                       control = { systemd = 'llm.service' }\n";
         Daemon::new(Config::parse(config).unwrap(), dir.into(), true).unwrap()
+    }
+
+    #[test]
+    fn the_group_of_a_unit_ends_at_its_name() {
+        for below in ["", "/child", "/a/b"] {
+            let group = format!("/user.slice/app.slice/llm.service{below}");
+            let unit = "/user.slice/app.slice/llm.service";
+            assert_eq!(group_of(&group, "llm.service"), Some(unit));
+        }
+        assert_eq!(group_of("/x/llm.service.d/y", "llm.service"), None);
     }
 
     #[test]

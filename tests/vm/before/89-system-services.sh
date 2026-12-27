@@ -107,6 +107,13 @@ sys_pid=$(ask 8800) || fail "no answer from the system unit: $(sys carol status)
 eq "system unit" "$(systemctl show -p MainPID --value fake-llm)" "$sys_pid"
 my_pid=$(ask 8810) || fail "no answer from alice's unit: $(sys carol status)"
 eq "alice's unit" "$(alice_unit show -p MainPID --value)" "$my_pid"
+# What they hold is known, though the helper lists only jobs.
+holds_ram() {
+    curl -s http://127.0.0.1:8788/api/timeline | python3 -c 'import json,sys
+sys.exit(not any(p["name"] == "sys" and p["ram_mib"] > 0 for p in json.load(sys.stdin)["now"]))'
+}
+sys_restart
+wait_for "the RAM of the system unit" holds_ram
 # Without a key on loopback only: at the machine's own address it takes one.
 lan=http://$(hostname -I | awk '{print $1}'):8812/v1/chat/completions
 eq "local, no key" "$(curl -s --max-time 40 -X POST http://127.0.0.1:8810/v1/chat/completions)" "$my_pid"

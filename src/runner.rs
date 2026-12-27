@@ -430,6 +430,16 @@ fn unit_usage(u: &helper::Unit) -> Usage {
     }
 }
 
+/// Of a unit that the helper does not list: a service's.
+pub fn group_usage(group: &str) -> Usage {
+    Usage {
+        alive: true,
+        ram_mib: cgroup_mib(group),
+        cpu_ms: cgroup_cpu_ms(group),
+        ..Usage::default()
+    }
+}
+
 fn cgroup_file(group: &str, file: &str) -> String {
     if group.is_empty() {
         return String::new();

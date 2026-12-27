@@ -8,7 +8,7 @@ const COLORS = 7
 const ON_CARD_MIB = 1024
 
 export const isOurs = (kind) => kind === 'job' || kind === 'service'
-export const KINDS = { job: 'Job', service: 'LLM server', outside: 'Outside vramd', other: 'Outside vramd' }
+export const KINDS = { job: 'Job', service: 'LLM server', outside: 'Outside vramd', other: 'Small programs and the system' }
 
 // A program keeps its color for as long as the page is open. A new one gets the color that the fewest
 // others have; `names` starts with what runs now, so that those differ first.

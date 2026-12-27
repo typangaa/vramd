@@ -9,7 +9,7 @@ const EVERY: Duration = Duration::from_secs(60);
 /// CPU use is the difference of two measurements, so the first is only a start.
 const FIRST: Duration = Duration::from_secs(2);
 /// Programs that vramd did not start and that are named one by one.
-const NAMED: usize = 8;
+const NAMED: usize = 20;
 pub const OTHER: &str = "Other programs";
 
 /// One program, now.
@@ -69,6 +69,7 @@ impl Daemon {
         let Ok(procs) = tokio::task::spawn_blocking(probe::processes).await else {
             return;
         };
+        let graphics = probe::on_cards().await;
         let inner = &mut *self.lock();
         let (jobs, snap, meter) = (&inner.jobs, &inner.snapshot, &mut inner.meter);
         let seconds = meter
@@ -116,15 +117,20 @@ impl Daemon {
             let of = |(unit, strict): &(String, bool)| system::in_group(&p.cgroup, unit, *strict);
             !units.iter().any(of)
         };
+        let mut on_cards = BTreeMap::new();
+        for p in &snap.processes {
+            if let Some(card) = snap.gpus.iter().find(|c| c.uuid == p.uuid) {
+                on_cards.insert((p.pid, card.index), p.used_mib);
+            }
+        }
+        on_cards.extend(graphics);
         let mut outside: BTreeMap<&str, (Held, u64)> = BTreeMap::new();
         for p in procs.iter().filter(alien) {
             let (h, kib) = outside.entry(&p.name).or_default();
             *kib += p.ram_kib;
             h.cpu_milli += rate(format!("{} {}", p.pid, p.start), p.cpu_ms);
-            for g in snap.processes.iter().filter(|g| g.pid == p.pid) {
-                if let Some(card) = snap.gpus.iter().find(|c| c.uuid == g.uuid) {
-                    *h.vram.entry(card.index).or_default() += g.used_mib;
-                }
+            for ((_, card), mib) in on_cards.range((p.pid, 0)..=(p.pid, u32::MAX)) {
+                *h.vram.entry(*card).or_default() += mib;
             }
         }
         let named = outside.into_iter().map(|(name, (h, kib))| Held {
