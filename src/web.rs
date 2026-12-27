@@ -297,7 +297,12 @@ fn escape_label(v: &str) -> String {
 }
 
 fn family(out: &mut String, name: &str, help: &str, label: &str, samples: Vec<(String, u64)>) {
-    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} gauge\n"));
+    let kind = if name.ends_with("_total") {
+        "counter"
+    } else {
+        "gauge"
+    };
+    out.push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
     for (value_of_label, value) in samples {
         let labels = match label {
             "" => String::new(),
@@ -330,6 +335,17 @@ pub fn metrics(s: &Status) -> String {
     family(o, "vramd_service_up", "1 while the server is running.", "service", svc(|v| u64::from(v.state == "running")));
     family(o, "vramd_service_in_flight", "Requests being served.", "service", svc(|v| v.in_flight as u64));
     family(o, "vramd_service_waiting", "Requests being held.", "service", svc(|v| v.waiting as u64));
+    let ended = s.ended.iter().map(|(state, n)| (state.clone(), *n)).collect();
+    family(o, "vramd_jobs_ended_total", "Jobs that ended since vramd started.", "state", ended);
+    family(o, "vramd_build_info", "The running version.", "version", vec![(s.version.clone(), 1)]);
+    family(o, "vramd_error", "1 while `vramd status` shows an error.", "", one(s.error.is_some().into()));
+    family(o, "vramd_service_answers_total", "Answers of the gate by HTTP status.", "", vec![]);
+    for v in &s.services {
+        for (code, n) in &v.answers {
+            let name = escape_label(&v.name);
+            o.push_str(&format!("vramd_service_answers_total{{service=\"{name}\",code=\"{code}\"}} {n}\n"));
+        }
+    }
     out
 }
 
@@ -340,6 +356,7 @@ mod tests {
 
     fn sample() -> Status {
         Status {
+            ended: [("done".into(), 2)].into(),
             version: "1".into(),
             outside: vec![],
             gpus: vec![GpuInfo {
@@ -382,6 +399,7 @@ mod tests {
                 in_flight: 3,
                 waiting: 2,
                 listen: String::new(),
+                answers: [(200, 3)].into(),
                 detail: String::new(),
             }],
             error: None,

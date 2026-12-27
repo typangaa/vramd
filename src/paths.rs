@@ -17,9 +17,13 @@ pub fn named_config() -> Option<PathBuf> {
 }
 
 pub fn system_mode() -> bool {
-    ["/run/vramd-helper", "/run/vramd/vramd.sock"]
-        .iter()
-        .any(|p| Path::new(p).exists())
+    [
+        "/run/vramd-helper",
+        "/run/vramd/vramd.sock",
+        "/etc/systemd/system/multi-user.target.wants/vramd-helper.service",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists())
 }
 
 pub fn config_for(system: bool) -> PathBuf {

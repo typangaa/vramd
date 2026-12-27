@@ -6,13 +6,11 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use axum::body::{Body, Bytes};
-use axum::extract::connect_info::{ConnectInfo, Connected};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path as UrlPath, Query, State};
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
-use axum::serve::IncomingStream;
 use axum::{Json, Router};
 use tokio::net::{TcpListener, UnixListener, UnixStream};
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
@@ -20,6 +18,7 @@ use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
 use tokio_stream::StreamExt;
 
 use crate::daemon::{Caller, Daemon, CHUNK};
+use crate::gate::{serve_http, Clients};
 use crate::job_exec::MAX_SPEC;
 use crate::proto::{Ask, Edit, Event, Kind};
 use crate::store::Filter;
@@ -35,12 +34,6 @@ struct Client {
     pid: Option<i32>,
     groups: Vec<u32>,
     _slot: Arc<OwnedSemaphorePermit>,
-}
-
-impl Connected<IncomingStream<'_, Capped>> for Client {
-    fn connect_info(stream: IncomingStream<'_, Capped>) -> Self {
-        stream.remote_addr().clone()
-    }
 }
 
 struct Capped {
@@ -113,8 +106,8 @@ impl FromRequestParts<Arc<Daemon>> for Caller {
     type Rejection = StatusCode;
 
     async fn from_request_parts(parts: &mut Parts, d: &Arc<Daemon>) -> Result<Self, StatusCode> {
-        let client = parts.extensions.get::<ConnectInfo<Client>>();
-        let ConnectInfo(c) = client.ok_or(StatusCode::FORBIDDEN)?;
+        let c = parts.extensions.get::<Client>();
+        let c = c.ok_or(StatusCode::FORBIDDEN)?;
         let fake = parts.headers.get("x-vramd-uid");
         let fake = fake.and_then(|v| v.to_str().ok()?.parse().ok());
         Ok(d.caller(c.uid, c.gid, c.pid, &c.groups, fake))
@@ -179,7 +172,7 @@ async fn edit(
 struct Page {
     state: Option<crate::store::State>,
     before: Option<u64>,
-    limit: u32,
+    limit: Option<u32>,
 }
 
 async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Response {
@@ -187,7 +180,7 @@ async fn history(State(d): App, who: Caller, Query(page): Query<Page>) -> Respon
         uid: None,
         state: page.state,
         before: page.before,
-        limit: page.limit.min(1000),
+        limit: page.limit.unwrap_or(50).min(1000),
     };
     reply(d.history(&who, filter))
 }
@@ -203,22 +196,18 @@ async fn why(State(d): App, who: Caller, UrlPath(id): UrlPath<u64>) -> Response 
     reply(d.why(&who, id))
 }
 
-#[derive(serde::Deserialize)]
-struct Wait {
-    array: bool,
-}
-
 async fn wait(
     State(d): App,
     who: Caller,
     UrlPath(id): UrlPath<u64>,
-    Query(q): Query<Wait>,
+    Query(q): Query<Whole>,
 ) -> Response {
     reply(d.ended(&who, id, q.array))
 }
 
 #[derive(serde::Deserialize)]
 struct Since {
+    #[serde(default)]
     since: u64,
 }
 
@@ -248,7 +237,8 @@ struct Backup {
 }
 
 async fn backup(State(d): App, who: Caller, Json(to): Json<Backup>) -> Response {
-    done(d.backup(&who, &to.path))
+    let result = tokio::task::spawn_blocking(move || d.backup(&who, &to.path)).await;
+    done(result.unwrap_or_else(|e| Err(e.into())))
 }
 
 async fn reload(State(d): App, who: Caller) -> Response {
@@ -440,7 +430,7 @@ pub(crate) fn without_port(host: &str) -> &str {
 async fn listen<F, S>(d: &Arc<Daemon>, addr: String, serve: S)
 where
     S: FnOnce(TcpListener) -> F + Send + 'static,
-    F: std::future::IntoFuture<IntoFuture: Send> + Send + 'static,
+    F: std::future::Future + Send,
 {
     let mut bound = TcpListener::bind(&addr).await;
     if let Err(e) = &bound {
@@ -455,7 +445,7 @@ where
         }
         d.unbound.lock().expect("lock").remove(&addr);
         eprintln!("vramd: listening on {addr}");
-        let _ = serve(bound.expect("bound")).into_future().await;
+        let _ = serve(bound.expect("bound")).await;
     });
 }
 
@@ -476,7 +466,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     let addr = daemon.config().daemon.dashboard.clone();
     if !addr.is_empty() {
         let app = crate::web::router(daemon.clone());
-        listen(&daemon, addr, |tcp| axum::serve(tcp, app)).await;
+        listen(&daemon, addr, |tcp| serve_http(Clients::new(tcp), app)).await;
     }
 
     for (cfg, handle) in daemon.handles() {
@@ -505,7 +495,6 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     }
 
     tokio::spawn(daemon.clone().run());
-    let app = control(daemon.clone()).into_make_service_with_connect_info::<Client>();
     let unix = Capped {
         socket: unix,
         max: if daemon.system() {
@@ -515,7 +504,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
         },
         open: HashMap::new(),
     };
-    tokio::spawn(async move { axum::serve(unix, app).await });
+    tokio::spawn(serve_http(unix, control(daemon.clone())));
     let version = env!("CARGO_PKG_VERSION");
     eprintln!("vramd: {version}, control socket {}", socket.display());
     crate::daemon::notify("READY=1");

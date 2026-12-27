@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -8,11 +8,11 @@ use axum::body::Body;
 use axum::extract::{Request, State as AxumState};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
-use axum::serve::IncomingStream;
 use axum::Router;
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::{connect::HttpConnector, Client};
-use hyper_util::rt::TokioExecutor;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -22,6 +22,7 @@ use crate::service::{Handle, InFlight, State};
 const MAX_PER_USER: usize = 8;
 const CONNECTIONS: usize = 256;
 const PER_CLIENT: usize = 128;
+const HEAD: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 const STALLED: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -39,39 +40,59 @@ pub struct Access {
     pub counts: Arc<Mutex<HashMap<u32, usize>>>,
 }
 
-struct Clients {
+pub struct Clients {
     tcp: TcpListener,
     free: Arc<Semaphore>,
     peers: HashMap<IpAddr, Arc<()>>,
 }
 
 impl Clients {
+    pub fn new(tcp: TcpListener) -> Self {
+        Self {
+            tcp,
+            free: Arc::new(Semaphore::new(CONNECTIONS)),
+            peers: HashMap::new(),
+        }
+    }
+
     fn share(&mut self, ip: IpAddr) -> Option<Arc<()>> {
         self.peers.retain(|_, p| Arc::strong_count(p) > 1);
         if ip.is_loopback() {
             return Some(Arc::default());
         }
+        let ip = match ip {
+            IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+            ip => ip,
+        };
         let peer = self.peers.entry(ip).or_default();
         (Arc::strong_count(peer) <= PER_CLIENT).then(|| peer.clone())
     }
 }
 
-#[derive(Clone, Debug)]
-struct Open {
-    _one: Arc<(OwnedSemaphorePermit, Arc<()>)>,
-}
-
-impl axum::extract::connect_info::Connected<IncomingStream<'_, Clients>> for Open {
-    fn connect_info(stream: IncomingStream<'_, Clients>) -> Self {
-        stream.remote_addr().clone()
+/// Axum's own `serve` has no timer, so a client could sit on a connection
+/// without ever finishing its request.
+pub async fn serve_http<L>(mut listener: L, app: Router)
+where
+    L: axum::serve::Listener<Addr: Clone + Sync>,
+{
+    loop {
+        let (io, from) = listener.accept().await;
+        let app = app.clone().layer(axum::Extension(from.clone()));
+        tokio::spawn(async move {
+            let _open = from;
+            let mut http = hyper::server::conn::http1::Builder::new();
+            let http = http.timer(TokioTimer::new()).header_read_timeout(HEAD);
+            let app = TowerToHyperService::new(app);
+            let _ = http.serve_connection(TokioIo::new(io), app).await;
+        });
     }
 }
 
 impl axum::serve::Listener for Clients {
     type Io = TcpStream;
-    type Addr = Open;
+    type Addr = Arc<(OwnedSemaphorePermit, Arc<()>)>;
 
-    async fn accept(&mut self) -> (TcpStream, Open) {
+    async fn accept(&mut self) -> (TcpStream, Self::Addr) {
         loop {
             match self.tcp.accept().await {
                 Ok((stream, from)) => {
@@ -82,8 +103,7 @@ impl axum::serve::Listener for Clients {
                         continue;
                     };
                     drop_when_stalled(&stream);
-                    let _one = Arc::new((one, share));
-                    return (stream, Open { _one });
+                    return (stream, Arc::new((one, share)));
                 }
                 Err(e) => {
                     eprintln!("vramd: accept: {e}");
@@ -93,7 +113,7 @@ impl axum::serve::Listener for Clients {
         }
     }
 
-    fn local_addr(&self) -> std::io::Result<Open> {
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
         Err(std::io::ErrorKind::Unsupported.into())
     }
 }
@@ -194,13 +214,8 @@ pub async fn serve(
         access,
     });
     let app = Router::new().fallback(proxy).with_state(gate);
-    let free = Arc::new(Semaphore::new(CONNECTIONS));
-    let clients = Clients {
-        tcp: listener,
-        free,
-        peers: HashMap::new(),
-    };
-    axum::serve(clients, app.into_make_service_with_connect_info::<Open>()).await
+    serve_http(Clients::new(listener), app).await;
+    Ok(())
 }
 
 fn error(status: StatusCode, message: &str) -> Response {
@@ -235,13 +250,22 @@ fn cross_site(headers: &HeaderMap) -> bool {
     match get("origin") {
         Some(origin) => {
             let page = origin.split_once("://").map_or("", |o| o.1);
-            get("host") != Some(page) && !crate::api::is_local_name(page)
+            // A page that had its own name rebound to us shows that name as host.
+            let ip = crate::api::without_port(page).trim_matches(['[', ']']);
+            let ours = get("host") == Some(page) && ip.parse::<IpAddr>().is_ok();
+            !ours && !crate::api::is_local_name(page)
         }
         None => get("sec-fetch-site") == Some("cross-site"),
     }
 }
 
-async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, mut request: Request) -> Response {
+async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, request: Request) -> Response {
+    let response = admitted(&gate, request).await;
+    gate.handle.answered(response.status().as_u16());
+    response
+}
+
+async fn admitted(gate: &Arc<Gate>, mut request: Request) -> Response {
     if gate.local_only && !crate::api::is_local_host(request.headers()) {
         return error(StatusCode::FORBIDDEN, "unexpected Host header");
     }
@@ -306,7 +330,7 @@ async fn proxy(AxumState(gate): AxumState<Arc<Gate>>, mut request: Request) -> R
             }
         }
     };
-    forward(&gate, request, guard).await
+    forward(gate, request, guard).await
 }
 
 async fn forward(
@@ -382,11 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_machine_cannot_take_all_connections() {
-        let mut clients = Clients {
-            tcp: TcpListener::bind("127.0.0.1:0").await.unwrap(),
-            free: Arc::new(Semaphore::new(CONNECTIONS)),
-            peers: HashMap::new(),
-        };
+        let mut clients = Clients::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let (a, b) = ([10, 0, 0, 1].into(), [10, 0, 0, 2].into());
         let mut open: Vec<_> = (0..PER_CLIENT).map(|_| clients.share(a).unwrap()).collect();
         assert!(clients.share(a).is_none());
@@ -399,5 +419,47 @@ mod tests {
         let local = [127, 0, 0, 1].into();
         let open: Vec<_> = (0..CONNECTIONS).map(|_| clients.share(local)).collect();
         assert!(open.iter().all(Option::is_some));
+        let v6 = |n: u16| IpAddr::from([0x2001, 0xdb8, 0, 1, n, 0, 0, 1]);
+        let _open: Vec<_> = (1..=PER_CLIENT)
+            .map(|n| clients.share(v6(n as u16)))
+            .collect();
+        assert!(clients.share(v6(9999)).is_none());
+        assert!(clients
+            .share([0x2001, 0xdb8, 0, 2, 0, 0, 0, 1].into())
+            .is_some());
+    }
+
+    #[test]
+    fn a_name_rebound_to_this_machine_is_another_site() {
+        let asked = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", host.parse().unwrap());
+            let origin = format!("http://{host}").parse().unwrap();
+            headers.insert("origin", origin);
+            cross_site(&headers)
+        };
+        assert!(asked("evil.example:8080"));
+        assert!(!asked("192.168.1.2:8080") && !asked("[fd00::1]:8080") && !asked("localhost"));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_never_finishes_its_request_is_dropped() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let clients = Clients::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let (at, free) = (clients.tcp.local_addr().unwrap(), clients.free.clone());
+        tokio::spawn(serve_http(clients, Router::new()));
+        let mut silent = TcpStream::connect(at).await.unwrap();
+        let mut slow = TcpStream::connect(at).await.unwrap();
+        let drip = async {
+            while slow.write_all(b"GET / HTTP/1.1\r\nx: y\r\n").await.is_ok() {
+                tokio::time::sleep(HEAD / 5).await;
+            }
+        };
+        tokio::time::timeout(HEAD * 4, drip).await.unwrap();
+        tokio::time::timeout(HEAD, silent.read_to_end(&mut Vec::new()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(free.available_permits(), CONNECTIONS);
     }
 }

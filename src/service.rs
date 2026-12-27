@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +24,7 @@ pub struct Handle {
     waiting: AtomicUsize,
     last_active: Mutex<Instant>,
     timeouts: Mutex<Timeouts>,
+    answers: Mutex<BTreeMap<u16, u64>>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -58,6 +60,7 @@ impl Handle {
             waiting: AtomicUsize::new(0),
             last_active: Mutex::new(Instant::now()),
             timeouts: Mutex::default(),
+            answers: Mutex::default(),
         })
     }
 
@@ -67,6 +70,16 @@ impl Handle {
 
     pub fn set_timeouts(&self, new: Timeouts) {
         *self.timeouts.lock().expect("lock") = new;
+    }
+
+    pub fn answered(&self, status: u16) {
+        *(self.answers.lock().expect("lock"))
+            .entry(status)
+            .or_default() += 1;
+    }
+
+    pub fn answers(&self) -> BTreeMap<u16, u64> {
+        self.answers.lock().expect("lock").clone()
     }
 
     pub fn state(&self) -> State {

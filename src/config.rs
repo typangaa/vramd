@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -467,9 +468,8 @@ impl Service {
     }
 
     pub fn open_to_all(&self, system: bool) -> bool {
-        let local = self.listen.starts_with("localhost:")
-            || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
-        !self.keyed(system) && !local
+        let local = |at: Address| at.0.is_ok_and(|ip| ip.is_loopback());
+        !self.keyed(system) && !address(&self.listen).is_ok_and(local)
     }
 
     pub fn check_mode(&self, system: bool) -> Result<()> {
@@ -509,6 +509,26 @@ impl Service {
     }
 }
 
+type Address = (Result<IpAddr, String>, u16);
+
+fn address(text: &str) -> Result<Address> {
+    let parts = text.rsplit_once(':').filter(|(host, _)| !host.is_empty());
+    let port = parts.and_then(|(_, port)| port.parse().ok());
+    let (Some((host, _)), Some(port)) = (parts, port) else {
+        bail!("{text:?} is not HOST:PORT");
+    };
+    let ip = match host.trim_matches(['[', ']']) {
+        "localhost" => Ok(Ipv4Addr::LOCALHOST.into()),
+        ip => ip.parse().map_err(|_| host.to_string()),
+    };
+    Ok((ip, port))
+}
+
+fn clash(a: &Address, b: &Address) -> bool {
+    let all = |at: &Address| at.0.as_ref().is_ok_and(IpAddr::is_unspecified);
+    a.1 == b.1 && (a.0 == b.0 || all(a) || all(b))
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text).context("invalid config")?;
@@ -524,17 +544,18 @@ impl Config {
         if d.grace_s > policy::MAX_GRACE_S {
             bail!("[daemon] grace_s must be at most 3600");
         }
-        let host = d.dashboard.rsplit_once(':').map_or("", |h| h.0);
-        let host = host.trim_matches(['[', ']']);
-        let local = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|a| a.is_loopback());
-        if !d.dashboard.is_empty() && !local {
-            bail!("dashboard {host:?} is not on loopback, and the web interface has no login");
+        if config.defaults.cpus > MAX_CPUS || config.headroom.cpus > MAX_CPUS {
+            bail!("[defaults] and [headroom] cpus must be at most {MAX_CPUS}");
+        }
+        let mut listens = Vec::new();
+        if !d.dashboard.is_empty() {
+            let at = address(&d.dashboard).context("[daemon] dashboard")?;
+            if !at.0.as_ref().is_ok_and(IpAddr::is_loopback) {
+                bail!("the dashboard is not on loopback, and the web interface has no login");
+            }
+            listens.push(at);
         }
         let mut names = std::collections::BTreeSet::new();
-        let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
             let ok = !s.name.is_empty()
                 && s.name
@@ -547,14 +568,25 @@ impl Config {
                 bail!("duplicate service {:?}", s.name);
             }
             for listen in std::iter::once(&s.listen).chain(&s.remote_listen) {
-                if !listens.insert(listen) || *listen == s.backend {
+                let at = address(listen).with_context(|| format!("service {:?}", s.name))?;
+                if listens.iter().any(|other| clash(&at, other)) {
                     bail!("service {:?}: listen address clashes", s.name);
                 }
+                listens.push(at);
+            }
+            let times = [s.idle_yield_s, s.max_hold_s, s.drain_timeout_s];
+            let above_0 = [s.start_timeout_s, s.response_timeout_s];
+            if times.iter().chain(&above_0).any(|&t| t > MAX_SECS) || above_0.contains(&0) {
+                bail!("service {:?}: a time is 0 or above {MAX_SECS} s", s.name);
             }
             // The gate compares them with paths in this form, and refuses others.
             let hooks = [&s.resize, &s.restore].into_iter().flatten();
-            let mut reserved = (hooks.filter_map(Hook::path_prefix)).chain(s.block_paths.clone());
-            if let Some(p) = reserved.find(|p| crate::gate::canonical(p).is_none()) {
+            let mut reserved = (hooks.filter_map(Hook::path_prefix))
+                .chain(s.block_paths.clone())
+                .chain([s.health_path.clone()]);
+            let wrong =
+                |p: &str| crate::gate::canonical(p).is_none() || p.contains(['?', '#', ' ']);
+            if let Some(p) = reserved.find(|p| wrong(p)) {
                 bail!("service {:?}: no request can match the path {p:?}", s.name);
             }
             let cards: std::collections::BTreeSet<_> = s.gpus.iter().collect();
@@ -570,6 +602,12 @@ impl Config {
                 if c.start.is_empty() || c.stop.is_empty() {
                     bail!("service {:?}: start and stop must not be empty", s.name);
                 }
+            }
+        }
+        for s in &config.services {
+            let at = address(&s.backend).with_context(|| format!("service {:?}", s.name))?;
+            if listens.iter().any(|other| clash(&at, other)) {
+                bail!("service {:?}: its backend is an address of vramd", s.name);
             }
         }
         Ok(config)
@@ -652,11 +690,27 @@ mod tests {
             ("/V1/load", "/v1//load"),
             ("/V1/load", "/v1/lo%ad"),
             ("stop=", "restart=['c'],stop="),
+            ("/V1/load", "/v1/load?now"),
+            ("127.0.0.1:1'", "localhost:8787'"),
+            ("127.0.0.1:1'", "0.0.0.0:2'"),
+            ("127.0.0.1:1'", "127.0.0.1'"),
+            ("127.0.0.1:2'", "localhost:1'"),
+            ("127.0.0.1:2'", "8000'"),
+            ("gpus", "health_path='health'\ngpus"),
+            ("gpus", "start_timeout_s=0\ngpus"),
+            ("gpus", "response_timeout_s=0\ngpus"),
+            ("gpus", "drain_timeout_s=9223372036854775807\ngpus"),
         ] {
             assert!(Config::parse(&ok.replace(from, to)).is_err(), "{to}");
         }
         assert!(Config::parse("[daemon]\ngrace_s=3600").is_ok());
-        assert!(Config::parse("[daemon]\ngrace_s=3601").is_err());
+        for bad in [
+            "[daemon]\ngrace_s=3601",
+            "[headroom]\ncpus=65537",
+            "[defaults]\ncpus=65537",
+        ] {
+            assert!(Config::parse(bad).is_err());
+        }
     }
 
     #[test]

@@ -82,6 +82,7 @@ enum ProbeFault {
 struct World {
     ext: [u64; 2],
     llm_size: u64,
+    other: [u64; 2],
     mood: Mood,
     probe: ProbeFault,
 }
@@ -317,6 +318,7 @@ fn monitor(shared: Arc<Shared>) {
                 ));
             }
         }
+        let mut other = ext;
         for j in &jobs {
             let kind = if j.job % 2 == 0 { "service" } else { "scope" };
             let prefix = if j.job % 2 == 0 { "job" } else { "run" };
@@ -324,6 +326,7 @@ fn monitor(shared: Arc<Shared>) {
                 let used = (j.vram * (j.job % 3) / 2).min(free[card]);
                 if used > 0 {
                     free[card] -= used;
+                    other[card] += used;
                     processes.push(format!(
                         r#"{{"uuid":"GPU-{card}","pid":2,"used_mib":{used},"cgroup":"/x/vramd-{prefix}-{}.{kind}"}}"#,
                         j.job
@@ -343,6 +346,7 @@ fn monitor(shared: Arc<Shared>) {
             gpu(1),
             processes.join(",")
         );
+        shared.world.lock().unwrap().other = other;
         put_probe(&shared.dir, fault, &text);
         shared.rounds.fetch_add(1, SeqCst);
         std::thread::sleep(Duration::from_millis(40));
@@ -442,10 +446,11 @@ fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
                     Mood::Hangs => return std::thread::sleep(Duration::from_secs(40)),
                     Mood::Lies => {}
                     Mood::Works => {
-                        let next = json["reserve_mib"].as_u64().map_or(LLM_FULL, |free| {
-                            CARD.saturating_sub(free).clamp(LLM_MIN, LLM_FULL)
+                        let mut world = shared.world.lock().unwrap();
+                        let other = *world.other[..shared.llm_cards].iter().min().unwrap();
+                        world.llm_size = json["reserve_mib"].as_u64().map_or(LLM_FULL, |free| {
+                            CARD.saturating_sub(other + free).clamp(LLM_MIN, LLM_FULL)
                         });
-                        shared.world.lock().unwrap().llm_size = next;
                     }
                 }
             } else if text.contains("/v1/slow") {
@@ -726,6 +731,7 @@ impl Episode {
             world: Mutex::new(World {
                 ext: [0, 0],
                 llm_size: LLM_FULL,
+                other: [0; 2],
                 mood: Mood::Works,
                 probe: ProbeFault::None,
             }),

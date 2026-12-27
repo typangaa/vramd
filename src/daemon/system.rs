@@ -82,7 +82,7 @@ pub(super) fn lease_cards<'a>(
 }
 
 impl Daemon {
-    pub(super) async fn sync_devices(&self) {
+    pub(super) async fn sync_devices(&self) -> bool {
         let mut last = self.devices.lock().await;
         let cards = {
             let inner = self.lock();
@@ -90,13 +90,15 @@ impl Daemon {
             lease_cards(held.map(|j| (j.rec.uid, &j.rec.gpu_uuids[..])))
         };
         if matches!(&*last, Some((old, at)) if *old == cards && at.elapsed() < DEVICES_EVERY) {
-            return;
+            return true;
         }
         *last = None;
-        match self.runner.devices(cards.clone()).await {
-            Ok(()) => *last = Some((cards, Instant::now())),
-            Err(e) => self.lock().error = Some(format!("card access: {e:#}")),
+        let done = self.runner.devices(cards.clone()).await;
+        self.lock().no_access = done.as_ref().err().map(|e| format!("card access: {e:#}"));
+        if done.is_ok() {
+            *last = Some((cards, Instant::now()));
         }
+        done.is_ok()
     }
 
     pub(super) fn log_path(&self, id: u64, uid: u32) -> PathBuf {
@@ -122,8 +124,11 @@ impl Daemon {
         };
         let bare = rec.ask.kind == Kind::Hold && rec.ask.cmd.is_empty();
         let pid = rec.client.map_or(0, |c| c.pid);
-        self.sync_devices().await;
-        let result = self.runner.adopt(id, rec.uid, pid, grant, bare).await;
+        let access = self.sync_devices().await || rec.gpu_uuids.is_empty();
+        let result = match access {
+            true => self.runner.adopt(id, rec.uid, pid, grant, bare).await,
+            false => Ok(()),
+        };
         let mut inner = self.lock();
         let Some(job) = inner.jobs.get_mut(&id) else {
             return;
@@ -132,6 +137,7 @@ impl Daemon {
             return;
         }
         match result {
+            _ if !access => job.requeue(NO_ACCESS),
             Ok(()) => job.send(granted(&job.rec, unit, true)),
             Err(e) if unreachable(&e) => {
                 job.requeue("waiting: the helper is down");

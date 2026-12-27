@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::policy::Score;
@@ -16,6 +18,8 @@ pub struct Status {
     #[serde(default)]
     pub outside: Vec<Outside>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub ended: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,4 +88,6 @@ pub struct ServiceStatus {
     pub waiting: usize,
     pub listen: String,
     pub detail: String,
+    #[serde(default)]
+    pub answers: BTreeMap<u16, u64>,
 }

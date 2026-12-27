@@ -388,7 +388,8 @@ async fn dispatch(cli: Cli) -> Result<i32> {
     let socket = cli.socket.clone().unwrap_or_else(paths::client_socket);
     match cli.command {
         Cmd::Daemon { config, system } => {
-            let config = Config::load(&config.unwrap_or_else(paths::config))?;
+            let config = config.or_else(paths::named_config);
+            let config = Config::load(&config.unwrap_or_else(|| paths::config_for(system)))?;
             let daemon = Daemon::new(config, paths::state_dir(), system)?;
             api::serve(daemon, &cli.socket.unwrap_or_else(paths::socket)).await?;
         }
@@ -618,8 +619,14 @@ async fn dispatch(cli: Cli) -> Result<i32> {
                     None => paths::system_mode(),
                 };
             let path = named.unwrap_or_else(|| paths::config_for(system));
-            let c = Config::load(&path)?;
+            let mut c = match system || path != paths::config_for(false) {
+                true => Config::read(&path)?,
+                false => Config::load(&path)?,
+            };
             check_mode(&c, system).with_context(|| path.display().to_string())?;
+            for s in &mut c.services {
+                s.load_key()?;
+            }
             println!("{}: ok, {} service(s)", path.display(), c.services.len());
         }
         Cmd::Doctor { config, dev } => return doctor::run(config, &dev).await,

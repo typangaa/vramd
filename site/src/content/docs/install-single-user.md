@@ -8,7 +8,7 @@ description: Install and run vramd as a single user with cargo install and a sys
 :::
 
 Install vramd for your own user account and run it in a terminal or as a systemd user service.
-Building needs a C compiler (`sudo apt install build-essential`) and Rust 1.82 or
+Building needs a C compiler (`sudo apt install build-essential`) and Rust 1.85 or
 later from [rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older.
 
 ```sh

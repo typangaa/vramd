@@ -11,7 +11,7 @@ to cancel, park, change or drain, use the commands (`vramd --help`), and
 `vramd logs ID` for a log.
 
 Every user of the machine sees the names, owners and resources of all jobs there,
-but no commands, directories or logs. Where that is too much, set
+but no commands or logs; an error text may name a file. Where that is too much, set
 `[daemon] web_names = false`: it then shows totals and the LLM servers only.
 
 **Overview** shows each card, RAM and CPU over the last 6 or 24 hours: what ran,

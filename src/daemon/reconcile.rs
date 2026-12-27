@@ -43,6 +43,7 @@ pub(super) fn open_store(dir: &Path) -> Result<Store> {
     Ok(store)
 }
 
+pub(super) const NO_ACCESS: &str = "waiting: access to the cards cannot be set (see status)";
 const NOT_STARTED: &str = "queued again: it had not started";
 const LATE_START: Duration = Duration::from_secs(5);
 
@@ -84,7 +85,7 @@ impl Daemon {
         seen.unwrap_or_else(|| !self.exit_path(job.rec.id).exists())
     }
 
-    pub(super) fn stop_unit(&self, job: &Job, force: bool) {
+    pub(super) fn stop_unit(self: &Arc<Self>, job: &Job, force: bool) {
         let (runner, unit) = (self.runner.clone(), job.unit());
         // A helper that restarts is soon back, and a lost SIGTERM would cost the
         // job its grace time. After that, `reap` sends SIGKILL.
@@ -93,7 +94,10 @@ impl Daemon {
         } else {
             self.grace_s(&job.rec).max(5) * 4
         };
+        let d = self.clone();
         tokio::spawn(async move {
+            // Whoever asked holds the lock until the reason is on disk.
+            drop(d.lock());
             for _ in 0..tries {
                 match runner.stop(&unit, force).await {
                     Err(e) if unreachable(&e) => tokio::time::sleep(TICK / 2).await,
@@ -112,7 +116,7 @@ impl Daemon {
             .unwrap_or_else(|| self.config().daemon.grace_s)
     }
 
-    pub(super) fn revoke(&self, job: &mut Job, why: &str) {
+    pub(super) fn revoke(self: &Arc<Self>, job: &mut Job, why: &str) {
         job.stop(why);
         job.send(Event::Revoke {
             grace_s: self.grace_s(&job.rec),
@@ -122,14 +126,19 @@ impl Daemon {
         }
     }
 
-    pub(super) fn abandon(&self, job: &mut Job) {
+    pub(super) fn abandon(self: &Arc<Self>, job: &mut Job) {
         job.rec.state = State::Stopping;
         job.rec.detail.clear();
         job.stop_since = Some(Instant::now());
         self.stop_unit(job, false);
     }
 
-    pub(super) fn reap(&self, inner: &mut Inner, usage: &HashMap<String, Usage>, rebooting: bool) {
+    pub(super) fn reap(
+        self: &Arc<Self>,
+        inner: &mut Inner,
+        usage: &HashMap<String, Usage>,
+        rebooting: bool,
+    ) {
         for job in inner.jobs.values_mut() {
             let grace = Duration::from_secs(self.grace_s(&job.rec));
             let attached = job.rec.ask.kind != Kind::Submit;

@@ -38,7 +38,8 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         "single-user mode: limits guard against accidents, not against other users"
     });
     let path = config.unwrap_or_else(|| paths::config_for(system));
-    let config = Config::load(&path).unwrap_or_else(|e| {
+    let read = if system { Config::read } else { Config::load };
+    let config = read(&path).unwrap_or_else(|e| {
         r.fail(format!("configuration {}: {e:#}", path.display()));
         Config::default()
     });
@@ -75,10 +76,23 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
     let root = unsafe { libc::getuid() } == 0;
     unit_checks(&mut r, &config, system, root, &["systemctl"]).await;
     database_check(&mut r, system);
+    let keys = config
+        .services
+        .iter()
+        .filter_map(|s| s.backend_key_file.as_ref());
+    for key in keys.filter(|_| system && root) {
+        let mut read = Command::new("runuser");
+        read.args(["-u", helper::USER, "--", "test", "-r"]).arg(key);
+        if !read.status().await.is_ok_and(|s| s.success()) {
+            r.fail(format!("the vramd user cannot read {}", key.display()));
+        }
+    }
     let socket = paths::client_socket();
     let asked = crate::client::json::<Status>(&socket, "GET", "/v1/status", vec![]);
-    if let Some(error) = asked.await.ok().and_then(|s| s.error) {
-        r.fail(format!("the daemon reports: {error}"));
+    match asked.await.map(|s| s.error) {
+        Ok(Some(error)) => r.fail(format!("the daemon reports: {error}")),
+        Ok(None) => r.ok("the daemon answers"),
+        Err(e) => r.fail(format!("{e:#}")),
     }
     Ok(i32::from(r.failed))
 }
@@ -114,6 +128,11 @@ async fn helper_checks(r: &mut Report) -> String {
         Err(e) => r.fail(format!(
             "the helper does not answer ({e}): systemctl status vramd-helper"
         )),
+    }
+    for dir in [helper::RUN_DIR, helper::LOG_DIR].map(Path::new) {
+        if dir.exists() && !helper::root_only(dir) {
+            r.fail(format!("others than root can write in {}", dir.display()));
+        }
     }
     unit_property("ExecStart", "vramd-helper.service").await
 }

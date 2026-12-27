@@ -310,7 +310,7 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
         anyhow::Ok(())
     };
-    let _ = tokio::time::timeout(Duration::from_secs(10), report).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), report).await;
     Ok(code)
 }
 

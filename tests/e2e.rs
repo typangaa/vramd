@@ -721,7 +721,12 @@ fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
 #[test]
 fn an_idle_daemon_seldom_asks_the_driver() {
     let smi = "#!/bin/sh\necho x >>calls\n";
-    let d = Daemon::start_with(PLAIN, &[("nvidia-smi", smi)]);
+    let stopped = format!(
+        "{PLAIN}\n[[service]]\nname = 'off'\ngpus = [0]\nvram = '1G'\nlisten = '{}'\n\
+         backend = '127.0.0.1:1'\ncontrol = {{ command = {{ start = ['true'], stop = ['true'] }} }}\n",
+        free_port()
+    );
+    let d = Daemon::start_with(&stopped, &[("nvidia-smi", smi)]);
     let calls = |seconds| {
         let count = || {
             std::fs::read_to_string(d.path("calls"))

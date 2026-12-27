@@ -44,13 +44,17 @@ install -D -m 644 "$root/packaging/vramd.service" "$doc/examples/vramd-user.serv
 install -D -m 644 "$root/packaging/system/vramd-modprobe.conf" "$doc/examples/vramd-modprobe.conf"
 
 # The Claude Code plugin. Users turn it on themselves, see postinst.
-(cd "$root" && find .claude-plugin plugins -type f -exec install -D -m 644 '{}' "$pkg/usr/share/vramd/{}" ';')
+(cd "$root" && git ls-files -z .claude-plugin plugins | xargs -0I{} install -D -m 644 {} "$pkg/usr/share/vramd/{}")
 
 mkdir -p "$pkg/DEBIAN"
 for script in postinst prerm postrm; do
     install -m 755 "$root/packaging/debian/$script" "$pkg/DEBIAN/$script"
 done
 echo /etc/vramd/config.toml >"$pkg/DEBIAN/conffiles"
+(cd "$pkg" && find etc usr -type f -print0 | sort -z | xargs -0 md5sum) >"$pkg/DEBIAN/md5sums"
+# A static binary needs no libc; another one at least the version it was built with.
+libc=$(grep -ao 'GLIBC_2\.[0-9]*' "$bin" | sort -Vu | tail -n 1)
+libc=${libc:+libc6 (>= ${libc#GLIBC_}), }
 size=$(du -sk --exclude=DEBIAN "$pkg" | cut -f 1)
 cat >"$pkg/DEBIAN/control" <<CONTROL
 Package: vramd
@@ -58,7 +62,7 @@ Version: $version
 Architecture: $arch
 Maintainer: $maintainer
 Installed-Size: $size
-Depends: libc6, systemd
+Depends: ${libc}systemd
 Suggests: nvidia-utils-535 | nvidia-utils-550 | nvidia-utils-570
 Section: admin
 Priority: optional
@@ -69,5 +73,6 @@ Description: $description
 CONTROL
 
 deb=$out/vramd_${version}_$arch.deb
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$root" log -1 --format=%ct)}"
 dpkg-deb --build --root-owner-group "$pkg" "$deb" >&2
 echo "$deb"

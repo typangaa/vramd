@@ -154,7 +154,8 @@ impl Daemon {
             }
             tokio::time::sleep(TICK).await;
         }
-        (false, Some(error))
+        let up = self.units(Duration::ZERO).await.get(&cfg.name) == Some(&true);
+        (up, Some(error))
     }
 
     pub(super) fn spawn_start(self: &Arc<Self>, index: usize, s: &mut Server, launch: bool) {
@@ -437,6 +438,9 @@ impl Daemon {
         let started = async {
             let deadline = Instant::now() + Duration::from_secs(cfg.start_timeout_s);
             if launch {
+                if self.runner.shutting_down().await {
+                    bail!("the machine is going down");
+                }
                 let start = self.runner.service(&cfg, true);
                 tokio::time::timeout(deadline - Instant::now(), start)
                     .await

@@ -27,6 +27,11 @@ pub(super) struct Meter {
 }
 
 impl Meter {
+    #[cfg(test)]
+    pub fn note(&mut self, id: u64, peak: Peak) {
+        self.peaks.insert(id, peak);
+    }
+
     pub fn due(&self) -> bool {
         let every = if self.at == 0 { FIRST } else { EVERY };
         self.last.is_none_or(|t| t.elapsed() >= every)
@@ -46,8 +51,8 @@ impl Daemon {
         }
         let holds = |id: &u64| jobs.get(id).is_some_and(|j| j.rec.state.holds());
         if meter.due() || !meter.peaks.keys().all(holds) {
-            told(inner.store.set_peaks(&meter.peaks));
-            meter.peaks.retain(|id, _| holds(id));
+            let written = told(inner.store.set_peaks(&meter.peaks));
+            meter.peaks.retain(|id, _| !written || holds(id));
         }
     }
 
@@ -171,14 +176,21 @@ impl Daemon {
     pub fn peak(&self, id: u64) -> Option<Peak> {
         let inner = self.lock();
         let stored = inner.store.peak(id).ok().flatten();
-        inner.meter.peaks.get(&id).copied().or(stored)
+        let seen = inner.meter.peaks.get(&id).copied();
+        let (a, b) = (seen.or(stored)?, stored.unwrap_or_default());
+        Some(Peak {
+            vram_mib: a.vram_mib.max(b.vram_mib),
+            ram_mib: a.ram_mib.max(b.ram_mib),
+            cpu_ms: a.cpu_ms.max(b.cpu_ms),
+        })
     }
 }
 
-fn told(result: Result<()>) {
-    if let Err(e) = result {
+fn told(result: Result<()>) -> bool {
+    if let Err(e) = &result {
         eprintln!("vramd: cannot record what programs hold: {e:#}");
     }
+    result.is_ok()
 }
 
 fn left(used: u64, known: impl Iterator<Item = u64>) -> u64 {

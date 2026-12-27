@@ -24,7 +24,7 @@ use crate::store::PRUNE_BATCH;
 
 pub const RUN_DIR: &str = "/run/vramd-helper";
 pub const LOG_DIR: &str = "/var/log/vramd";
-const USER: &str = "vramd";
+pub const USER: &str = "vramd";
 const MIN_UID: u32 = 1000;
 const MAX_LOG_CHUNK: u32 = 1 << 20;
 const TASKS_MAX: u64 = 16384;
@@ -251,7 +251,7 @@ async fn serve(helper: Arc<Helper>, listener: UnixListener) -> Result<()> {
     }
     drop(listener);
     let rest = slots.acquire_many(SLOTS as u32);
-    let _ = tokio::time::timeout(Duration::from_secs(5), rest).await;
+    let _ = tokio::time::timeout(Duration::from_secs(30), rest).await;
     Ok(())
 }
 

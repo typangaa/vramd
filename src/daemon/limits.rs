@@ -47,8 +47,12 @@ impl Daemon {
         let days = self.config().limits.longest_window().max(60);
         let since = now.saturating_sub(u64::from(days) * 86_400);
         let _ = inner.store.checkpoint(mono());
+        let runs = match inner.store.runs(since) {
+            Ok(runs) => runs,
+            Err(e) => return eprintln!("vramd: cannot read the usage, the last one stays: {e:#}"),
+        };
         let mut charged: BTreeMap<u32, (f64, f64)> = BTreeMap::new();
-        for (uid, start, end, cards, rate) in inner.store.runs(since).unwrap_or_default() {
+        for (uid, start, end, cards, rate) in runs {
             let limits = self.limits_of(inner, uid);
             let window = limits.window_days;
             let sum = charged.entry(uid).or_default();
@@ -61,7 +65,7 @@ impl Daemon {
     pub(super) fn limits_of<'a>(&self, inner: &'a mut Inner, uid: u32) -> &'a policy::Limits {
         inner.limits.entry(uid).or_insert_with(|| {
             let user = access::user_name(uid);
-            self.config().limits.resolve(&user, &access::groups(&user))
+            access::limits(&self.config().limits, &user)
         })
     }
 
@@ -89,13 +93,16 @@ impl Daemon {
             .filter(|j| j.rec.state == State::Queued)
             .map(|j| j.rec.id)
             .collect();
+        let unread = std::cell::Cell::new(false);
         let mut verdicts = HashMap::new();
         for id in ids {
             let key = inner.jobs[&id].rec.array.map_or(id, |a| a.id);
             let store = &inner.store;
             let outcome = |on| {
-                let unknown = Some(policy::Outcome::Unfinished);
-                store.outcome(on).unwrap_or(unknown)
+                store.outcome(on).unwrap_or_else(|_| {
+                    unread.set(true);
+                    Some(policy::Outcome::Unfinished)
+                })
             };
             let verdict = verdicts.entry(key).or_insert_with(|| {
                 let deps = store.deps(id);
@@ -112,6 +119,7 @@ impl Daemon {
                 _ => inner.deps_dirty = true,
             }
         }
+        inner.deps_dirty |= unread.get();
     }
 
     pub fn why(&self, who: &Caller, id: u64) -> Result<status::Why> {

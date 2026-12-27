@@ -33,9 +33,9 @@ impl Daemon {
         let known: Vec<u32> = self.lock().limits.keys().copied().collect();
         let resolve = |uid| {
             let user = user_name(uid);
-            (uid, new.limits.resolve(&user, &access::groups(&user)))
+            Ok((uid, new.limits.resolve(&user, &access::groups(&user)?)))
         };
-        let limits = known.into_iter().map(resolve).collect();
+        let limits = known.into_iter().map(resolve).collect::<Result<_>>()?;
 
         let mut inner = self.lock();
         *self.config.write().expect("lock") = new.clone();

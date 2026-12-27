@@ -133,6 +133,7 @@ impl Job {
         self.rec.started = None;
         self.rec.estimated_start = None;
         self.stop_since = None;
+        (self.exit, self.rec.exit) = (None, None);
         self.rec.detail = why.into();
     }
 
@@ -180,7 +181,7 @@ impl Inner {
             && self
                 .servers
                 .iter()
-                .all(|s| s.active && !s.busy && s.drain_since.is_none() && s.shrunk.is_none())
+                .all(|s| !s.busy && s.drain_since.is_none() && s.shrunk.is_none())
     }
 
     pub(super) fn may_submit(&mut self, uid: u32) -> bool {
@@ -202,6 +203,10 @@ impl Inner {
         }
         self.fault = result.err().map(|e| format!("{e:#}"));
         let before = self.jobs.len();
+        for (state, _) in self.jobs.values().map(|j| j.saved).filter(|s| s.0.ended()) {
+            let state = format!("{state:?}").to_lowercase();
+            *self.ended.entry(state).or_default() += 1;
+        }
         self.jobs.retain(|_, j| !j.saved.0.ended());
         if self.jobs.len() != before {
             (self.deps_dirty, self.refused) = (true, Default::default());
@@ -322,7 +327,10 @@ impl Daemon {
             }
         }
         let user = access::user_name(who.uid);
-        let groups = access::groups(&user);
+        if self.system && access::nameless(&user) {
+            bail!("cannot look up the name of user {user}");
+        }
+        let groups = access::groups(&user)?;
         let limits = config.limits.resolve(&user, &groups);
         let mut inner = self.lock();
         if let Some(reason) = self.impossible(&inner, &ask.request) {
@@ -469,6 +477,7 @@ impl Daemon {
         {
             bail!("job {id} is not yours to take up again");
         }
+        let mut never_ran = false;
         match job.rec.state {
             s if s.ended() => bail!("job {id} has already ended"),
             State::Running
@@ -479,8 +488,8 @@ impl Daemon {
                 let _ = events.send(system::granted(&job.rec, job.unit(), true));
             }
             State::Running if waiting => {
-                job.rec.state = State::Queued;
-                job.rec.gpus.clear();
+                job.requeue("");
+                never_ran = true;
             }
             State::Stopping => {
                 let _ = events.send(Event::Revoke {
@@ -491,6 +500,9 @@ impl Daemon {
             _ => {}
         }
         job.events = Some(events);
+        if never_ran {
+            inner.store.forget_run(id)?;
+        }
         inner.sync();
         drop(inner);
         self.kick.notify_one();
@@ -501,7 +513,7 @@ impl Daemon {
         self.closing.store(true, Ordering::SeqCst);
     }
 
-    pub fn release(&self, id: u64) {
+    pub fn release(self: &Arc<Self>, id: u64) {
         if self.closing.load(Ordering::SeqCst) {
             return;
         }
@@ -619,7 +631,7 @@ impl Daemon {
         })
     }
 
-    pub fn cancel(&self, who: &Caller, id: u64) -> Result<()> {
+    pub fn cancel(self: &Arc<Self>, who: &Caller, id: u64) -> Result<()> {
         let mut inner = self.lock();
         let job = inner.unfinished(who, id)?;
         if job.rec.state.ended() {
@@ -629,7 +641,7 @@ impl Daemon {
         self.cancelled(inner, format_args!("job {id}"))
     }
 
-    pub fn cancel_array(&self, who: &Caller, id: u64) -> Result<()> {
+    pub fn cancel_array(self: &Arc<Self>, who: &Caller, id: u64) -> Result<()> {
         let mut inner = self.lock();
         let array = inner.record(who, id)?.array;
         let array = array.with_context(|| format!("job {id} is not part of an array"))?;
@@ -646,7 +658,7 @@ impl Daemon {
         self.cancelled(inner, format_args!("array {}", array.id))
     }
 
-    fn cancel_job(&self, job: &mut Job) {
+    fn cancel_job(self: &Arc<Self>, job: &mut Job) {
         job.rec.cancelled = true;
         match job.rec.state {
             State::Queued => {

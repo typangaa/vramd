@@ -27,8 +27,7 @@ impl Caller {
 }
 
 pub(crate) fn entry(database: &str, key: &str, field: usize) -> Option<String> {
-    let out = Command::new("getent").args([database, "--", key]).output();
-    let line = String::from_utf8(out.ok()?.stdout).ok()?;
+    let line = ask(&["getent", database, "--", key]).ok()?;
     line.trim().split(':').nth(field).map(str::to_string)
 }
 
@@ -47,10 +46,31 @@ pub fn user_name(uid: u32) -> String {
     name
 }
 
-pub(super) fn groups(user: &str) -> Vec<String> {
-    let out = Command::new("id").args(["-Gn", "--", user]).output();
-    let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
-    text.split_whitespace().map(str::to_string).collect()
+pub(super) fn nameless(user: &str) -> bool {
+    user.parse::<u32>().is_ok()
+}
+
+fn ask(command: &[&str]) -> Result<String> {
+    let out = Command::new("timeout").arg("10").args(command).output()?;
+    let what = command.join(" ");
+    anyhow::ensure!(out.status.success(), "{what}: {}", out.status);
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+pub(super) fn groups(user: &str) -> Result<Vec<String>> {
+    if nameless(user) {
+        return Ok(Vec::new());
+    }
+    let names = ask(&["id", "-Gn", "--", user])?;
+    Ok(names.split_whitespace().map(str::to_string).collect())
+}
+
+pub(super) fn limits(all: &config::LimitSet, user: &str) -> policy::Limits {
+    let groups = groups(user).unwrap_or_else(|e| {
+        eprintln!("vramd: no group limits for {user}: {e:#}");
+        Vec::new()
+    });
+    all.resolve(user, &groups)
 }
 
 pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
@@ -158,6 +178,7 @@ impl Daemon {
                     Some(remote) => format!("{}, {remote}", s.cfg.listen),
                     None => s.cfg.listen.clone(),
                 },
+                answers: s.handle.answers(),
                 detail: if who.admin {
                     s.detail.clone()
                 } else {
@@ -198,6 +219,7 @@ impl Daemon {
             jobs: others,
             services,
             error,
+            ended: inner.ended.clone(),
         }
     }
 
@@ -327,7 +349,7 @@ impl Daemon {
         if !dest.is_absolute() {
             bail!("the backup needs an absolute path");
         }
-        self.lock().store.backup(dest)
+        Store::backup(&self.dir.join("vramd.db"), dest)
     }
 }
 

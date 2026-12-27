@@ -248,8 +248,8 @@ async fn the_cap_counts_all_addresses_of_a_service() {
     keys.write().unwrap().insert(hash_key("a"), 1000);
     let access = keyed(&keys, None);
     let wait = Duration::from_secs(10);
-    let (one, first) = gate_with("-".into(), State::Stopped, wait, access.clone()).await;
-    let (two, _h) = gate_with("-".into(), State::Stopped, wait, access).await;
+    let (one, first) = gate_with("127.0.0.1:1".into(), State::Stopped, wait, access.clone()).await;
+    let (two, _h) = gate_with("127.0.0.1:1".into(), State::Stopped, wait, access).await;
     let mut held = Vec::new();
     for _ in 0..8 {
         held.push(send_with(&one, "/v1/chat", &bearer("a")).await);

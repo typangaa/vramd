@@ -426,6 +426,12 @@ impl Store {
         Ok(())
     }
 
+    pub fn forget_run(&mut self, id: u64) -> Result<()> {
+        let sql = "DELETE FROM run WHERE job_id = ?1 AND ended IS NULL";
+        self.conn.execute(sql, [id])?;
+        Ok(())
+    }
+
     pub fn new_boot(&mut self) -> Result<()> {
         self.conn.execute_batch(
             "BEGIN; UPDATE run SET secs = ifnull(secs, 0) WHERE ended IS NULL;
@@ -730,7 +736,7 @@ impl Store {
         Ok(())
     }
 
-    pub fn backup(&self, dest: &Path) -> Result<()> {
+    pub fn backup(db: &Path, dest: &Path) -> Result<()> {
         if dest.try_exists()? {
             bail!("{} already exists", dest.display());
         }
@@ -739,7 +745,10 @@ impl Store {
         let file = private_new(&tmp)?;
         let copied = (|| -> Result<()> {
             let name = tmp.to_str().context("backup path is not UTF-8")?;
-            self.conn.execute("VACUUM INTO ?1", [name])?;
+            Connection::open(db)?.execute("VACUUM INTO ?1", [name])?;
+            let check = "PRAGMA quick_check(1)";
+            let found: String = Connection::open(&tmp)?.query_row(check, [], |r| r.get(0))?;
+            anyhow::ensure!(found == "ok", "the copy is damaged: {found}");
             publish(&file, &tmp, dest)
         })();
         if copied.is_err() {
@@ -1413,9 +1422,13 @@ mod tests {
         let (dir, mut s) = fresh();
         let id = s.insert(&new_job("a")).unwrap()[0];
         let copy = dir.path().join("copy.db");
-        s.backup(&copy).unwrap();
-        assert!(s.backup(&copy).is_err());
-        assert!(s.backup(&dir.path().join("no/such/dir.db")).is_err());
+        Store::backup(&dir.path().join("vramd.db"), &copy).unwrap();
+        assert!(Store::backup(&dir.path().join("vramd.db"), &copy).is_err());
+        assert!(Store::backup(
+            &dir.path().join("vramd.db"),
+            &dir.path().join("no/such/dir.db")
+        )
+        .is_err());
         let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(Store::open(&copy).unwrap().job(id).unwrap().is_some());

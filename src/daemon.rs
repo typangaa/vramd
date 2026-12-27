@@ -34,6 +34,7 @@ use crate::store::{self, Change, Filter, NewJob, Peer, State, Store};
 pub(crate) use access::entry;
 pub use access::{user_name, Caller};
 use jobs::{Job, LOG_OVER, PREEMPTED, TIMEOUT};
+use reconcile::NO_ACCESS;
 use servers::{marker, shrunk_marker, Server};
 pub use system::CHUNK;
 
@@ -67,6 +68,8 @@ struct Inner {
     cards: BTreeMap<u32, u64>,
     cards_known: bool,
     error: Option<String>,
+    no_access: Option<String>,
+    ended: BTreeMap<String, u64>,
     reported: Option<String>,
     reaping: BTreeSet<u64>,
     limits: BTreeMap<u32, policy::Limits>,
@@ -242,7 +245,7 @@ impl Daemon {
         let drained = store.drains()?.into_iter().map(|d| d.gpu_uuid).collect();
         let users: BTreeMap<u32, &String> =
             jobs.values().map(|j| (j.rec.uid, &j.rec.user)).collect();
-        let resolve = |user| config.limits.resolve(user, &access::groups(user));
+        let resolve = |user| access::limits(&config.limits, user);
         let limits = users
             .into_iter()
             .map(|(uid, user)| (uid, resolve(user)))
@@ -259,6 +262,8 @@ impl Daemon {
             cards: BTreeMap::new(),
             cards_known: false,
             error: Some("starting: the machine has not been read yet".into()),
+            no_access: None,
+            ended: BTreeMap::new(),
             reported: None,
             reaping: BTreeSet::new(),
             limits,
@@ -435,7 +440,7 @@ impl Daemon {
                 inner.snapshot.error = Some(format!("{e:#}"));
             }
         }
-        inner.error = inner.snapshot.error.clone();
+        inner.error = (inner.snapshot.error.clone()).or_else(|| inner.no_access.clone());
         let degraded = self.system && usage.is_err();
         let usage = usage.unwrap_or_else(|e| {
             inner.error = Some(match degraded {
@@ -646,6 +651,9 @@ impl Daemon {
                     (Some(by), _) if by == j.rec.uid => Some("parked until `vramd unpark`".into()),
                     (Some(_), _) => Some("parked by an admin".into()),
                     (_, None) => Some(j.rec.detail.clone()),
+                    _ if inner.no_access.is_some() && j.rec.ask.request.gpus != GpuSelect::None => {
+                        Some(NO_ACCESS.into())
+                    }
                     _ => limits::hours_block(inner, &j.rec).or(allowed.err()),
                 },
             }
@@ -927,8 +935,9 @@ impl Daemon {
         };
         let mut result = None;
         let mut why = "waiting: shutting down";
-        self.sync_devices().await;
-        if !self.runner.shutting_down().await {
+        if !self.sync_devices().await && !rec.gpu_uuids.is_empty() {
+            why = NO_ACCESS;
+        } else if !self.runner.shutting_down().await {
             result = Some(self.runner.spawn(&spec).await);
         }
         if matches!(result, Some(Err(_))) && self.runner.shutting_down().await {
@@ -1043,6 +1052,63 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let rec = daemon.lock().record(&who, id).unwrap();
         assert_eq!(rec.state, State::Queued, "{}", rec.detail);
+    }
+
+    #[tokio::test]
+    async fn a_grant_that_was_never_heard_costs_nothing_and_leaves_no_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, mut who, mut ask) = idle(dir.path());
+        (who.pid, ask.kind) = (Some(std::process::id() as i32), Kind::Run);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let id = daemon.submit(&who, ask, Some(tx)).unwrap();
+        let mut inner = daemon.lock();
+        daemon.grant(&mut inner, id, Vec::new());
+        let job = inner.jobs.get_mut(&id).unwrap();
+        (job.events, job.exit) = (None, Some(3));
+        drop(inner);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        daemon.reattach(&who, id, true, tx).unwrap();
+        let inner = daemon.lock();
+        assert_eq!(inner.store.runs(0).unwrap(), []);
+        let job = &inner.jobs[&id];
+        assert_eq!((job.rec.state, job.exit), (State::Queued, None));
+    }
+
+    #[test]
+    fn a_peak_from_before_a_restart_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (daemon, who, ask) = idle(dir.path());
+        let id = daemon.submit(&who, ask, None).unwrap();
+        let peak = |vram_mib, ram_mib| store::Peak {
+            vram_mib,
+            ram_mib,
+            ..Default::default()
+        };
+        let mut inner = daemon.lock();
+        inner.store.set_peaks(&[(id, peak(9, 1))].into()).unwrap();
+        inner.meter.note(id, peak(0, 5));
+        drop(inner);
+        assert_eq!(daemon.peak(id), Some(peak(9, 5)));
+    }
+
+    #[tokio::test]
+    async fn no_gpu_job_starts_while_access_to_the_cards_cannot_be_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut daemon, who, mut ask) = idle(dir.path());
+        Arc::get_mut(&mut daemon).unwrap().runner = Runner::Helper(dir.path().join("none"));
+        let cpu = daemon.submit(&who, ask.clone(), None).unwrap();
+        ask.request.gpus = GpuSelect::Any(1);
+        ask.request.vram_mib = 1;
+        let gpu = daemon.submit(&who, ask, None).unwrap();
+        let held = || {
+            let inner = daemon.lock();
+            let all = daemon.waiters(&inner, &HashMap::new());
+            let held = |id| all.iter().find(|w| w.id == id).unwrap().held.clone();
+            (held(cpu), held(gpu))
+        };
+        assert_eq!(held(), (None, None));
+        assert!(!daemon.sync_devices().await);
+        assert_eq!(held(), (None, Some(NO_ACCESS.into())));
     }
 
     #[tokio::test]

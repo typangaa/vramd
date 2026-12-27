@@ -181,3 +181,14 @@ Aggregated GPU-hours and CPU-hours. `days` defaults to `30` and is clamped to `1
 ### `GET /metrics`
 
 Prometheus text exposition format with machine totals (no user or job names).
+Worth an alert:
+
+- `vramd_error` is 1 while `vramd status` shows an error: a full disk, a port held
+  by another program, the driver or the helper not answering.
+- `vramd_service_answers_total{service,code}` counts what the gate answered: `401`
+  a wrong key, `429` too many requests of one user, `503` held for too long, `504`
+  no answer from the server.
+- `vramd_jobs_ended_total{state}` counts jobs that ended.
+- `vramd_build_info{version}` names the running version.
+
+The counters start at 0 when vramd does.
