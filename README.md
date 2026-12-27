@@ -15,6 +15,11 @@ it comes back afterwards.
 Requirements: Linux with systemd and cgroup v2, and `nvidia-smi` for GPUs.
 Without a GPU it schedules CPU and RAM only.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/overview-dark.png">
+  <img alt="The web interface: what holds each card, the RAM and the CPUs over time, and when they come free" src=".github/overview-light.png">
+</picture>
+
 ## Documentation
 
 Full documentation: <https://typangaa.github.io/vramd/>.
@@ -25,18 +30,21 @@ The web interface, always at <http://127.0.0.1:8787>, serves the same documentat
 ## Quick start
 
 2.0 is a release candidate; the latest release is 1.0.0, so build the package
-from source until 2.0 is released. Use one mode on a machine.
+from source until 2.0 is released. That needs a C compiler (`sudo apt install
+build-essential`) and Rust 1.82 or later from [rustup.rs](https://rustup.rs); the
+one in Ubuntu 24.04 is older. Use one mode on a machine.
 
 **Single-user mode** (`~/.config/vramd/config.toml`):
 
 ```sh
 cargo install --git https://github.com/typangaa/vramd --locked --root ~/.local
-vramd daemon    # or copy packaging/vramd.service to ~/.config/systemd/user/
+~/.local/bin/vramd daemon    # in a terminal; see below for a service
 ```
 
 **Multi-user mode** (`/etc/vramd/config.toml`, Debian/Ubuntu):
 
 ```sh
+git clone https://github.com/typangaa/vramd && cd vramd
 cargo build --release --locked
 scripts/build-deb.sh
 sudo apt install ./target/vramd_*.deb
@@ -45,7 +53,8 @@ sudo vramd doctor
 
 See [Single-user mode](site/src/content/docs/install-single-user.md) and
 [Multi-user mode](site/src/content/docs/install-multi-user.md) for systemd setup
-and `admin_group`.
+and `admin_group`. A job that does not say what it needs asks for whole cards,
+8 GiB of RAM and 4 CPUs; on a small machine lower `[defaults]` or pass `--ram`.
 
 ## Common commands
 
