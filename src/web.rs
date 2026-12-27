@@ -187,7 +187,7 @@ async fn timeline(State(d): App, Query(q): Query<Q>) -> Out {
     };
     let steps = (hours * 3600 / step) as usize;
     // On whole steps, so that a measurement never moves from one to another.
-    let since = (now() / step + 1 - steps as u64) * step;
+    let since = (now() / step + 1).saturating_sub(steps as u64) * step;
     let shown = |kind: &str| names || kind == "service";
     let (daemon, empty) = (d.clone(), vec![Value::Null; steps]);
     let samples = tokio::task::spawn_blocking(move || daemon.samples(since, step)).await;

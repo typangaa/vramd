@@ -133,8 +133,8 @@ fn parse_pmon(text: &str) -> Vec<((u32, u32), u64)> {
     text.lines().filter_map(row).collect()
 }
 
-/// Locked file pages: the kernel cannot take them back, and a control group
-/// counts them as page cache.
+/// Locked file pages, at most: the kernel cannot take them back, and a control
+/// group counts them as page cache. Too rough to schedule by.
 pub fn locked_mib(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let mib = |key| meminfo_mib(&status, key).unwrap_or(0);

@@ -376,11 +376,14 @@ fn vram_available(gpu: &Gpu, room: &Headroom, held: &[&Holder]) -> u64 {
 }
 
 fn ram_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u64 {
-    let reserved = held
-        .iter()
-        .map(|h| h.req.ram_mib.saturating_sub(h.ram_used_mib))
-        .fold(room.ram_mib, u64::saturating_add);
-    host.ram_available_mib.saturating_sub(reserved)
+    let (mut reserved, mut declared) = (room.ram_mib, room.ram_mib);
+    for h in held {
+        reserved = reserved.saturating_add(h.req.ram_mib.saturating_sub(h.ram_used_mib));
+        declared = declared.saturating_add(h.req.ram_mib);
+    }
+    // As for VRAM: what was asked for must fit whatever the readings say.
+    let unasked = host.ram_total_mib.saturating_sub(declared);
+    host.ram_available_mib.saturating_sub(reserved).min(unasked)
 }
 
 fn cpus_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u32 {
@@ -1061,6 +1064,18 @@ mod tests {
             ],
         );
         assert_eq!(d.grants.len(), 1);
+    }
+
+    #[test]
+    fn declared_ram_is_never_handed_out_twice() {
+        // Nothing says what the server really holds, so all of it counts as used.
+        let mut server = llm(false);
+        (server.req.ram_mib, server.ram_used_mib) = (100_000, 100_000);
+        let (mut h, mut big) = (host(), req(GpuSelect::None, 0));
+        h.ram_available_mib = h.ram_total_mib - 10_000;
+        big.ram_mib = h.ram_total_mib - 99_000;
+        let d = run(&h, &[server], &[waiter(1, Class::Batch, big)]);
+        assert_eq!(d.blocked[0].1, "waiting for RAM");
     }
 
     #[test]

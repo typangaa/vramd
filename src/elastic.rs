@@ -32,13 +32,13 @@ pub struct Measured {
     pub room_mib: u64,
 }
 
-/// The processes of `unit` on `cards`. `None` when one of them cannot be read
-/// or nothing there is the unit's.
-pub fn measure(snap: &Snapshot, unit: &str, cards: &[u32]) -> Option<Measured> {
+/// The processes on `cards` whose control group is `own`. `None` when a card
+/// cannot be read or nothing there is.
+pub fn measure(snap: &Snapshot, own: impl Fn(&str) -> bool, cards: &[u32]) -> Option<Measured> {
     let mut most = Measured::default();
     for index in cards {
         let card = snap.gpus.iter().find(|g| g.index == *index)?;
-        let ours = |p: &&GpuProcess| p.uuid == card.uuid && p.cgroup.split('/').any(|c| c == unit);
+        let ours = |p: &&GpuProcess| p.uuid == card.uuid && own(&p.cgroup);
         let own: u64 = snap.processes.iter().filter(ours).map(|p| p.used_mib).sum();
         most.server_mib = most.server_mib.max(own);
         most.room_mib = most.room_mib.max(own.saturating_add(card.free_mib));
@@ -70,20 +70,26 @@ where
     let work = async {
         // Counted on the card with the most room: leaving that much free, the
         // server is above `target` on none.
-        let room = probe().await?.room_mib;
+        let mut room = probe().await?.room_mib;
         let asked = target.unwrap_or(0);
         call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
-        let mut size = probe().await?.server_mib;
+        let mut now = probe().await?;
         let Some(target) = target else {
-            return Ok(size);
+            return Ok(now.server_mib);
         };
         for _ in 1..SETTLE_TRIES {
-            if size <= limit {
-                return Ok(size);
+            if now.server_mib <= limit {
+                return Ok(now.server_mib);
+            }
+            if now.room_mib > room + RESIZE_MARGIN_MIB {
+                // A job beside it ended: that much is free without shrinking.
+                room = now.room_mib;
+                call((backend, key), hook, asked, room.saturating_sub(asked)).await?;
             }
             tokio::time::sleep(SETTLE).await;
-            size = probe().await?.server_mib;
+            now = probe().await?;
         }
+        let size = now.server_mib;
         bail!("still {size} MiB after asking for {target} MiB (at most {limit})")
     };
     tokio::time::timeout(timeout, work)
@@ -225,6 +231,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_job_that_ends_beside_it_does_not_spoil_a_shrink() {
+        let (backend, size) = server(Mood::Works).await;
+        let looks = AtomicU64::new(0);
+        let probe = || async {
+            // 6000 MiB more from the second look on.
+            let gone = looks.fetch_add(1, SeqCst) > 0;
+            Ok(Measured {
+                server_mib: size.load(SeqCst),
+                room_mib: if gone { CARD } else { CARD - 6_000 },
+            })
+        };
+        let (key, hook) = (key(), hook("{\"reserve_mib\":{free_mib}}"));
+        let limit = 10_000 + RESIZE_MARGIN_MIB;
+        let to = (&*backend, Some(&key));
+        let done = resize(to, &hook, Some(10_000), limit, 5 * SECOND, probe).await;
+        assert_eq!(done.unwrap(), 10_000);
+    }
+
+    #[tokio::test]
     async fn shrinks_restores_and_resizes_again_after_a_restart() {
         let (backend, size) = server(Mood::Works).await;
         assert_eq!(
@@ -314,8 +339,10 @@ mod tests {
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
-        let on =
-            |unit, cards: &[u32]| measure(&snap, unit, cards).map(|m| (m.server_mib, m.room_mib));
+        let on = |unit: &str, cards: &[u32]| {
+            measure(&snap, |group| group.split('/').any(|c| c == unit), cards)
+                .map(|m| (m.server_mib, m.room_mib))
+        };
         assert_eq!(on("llm.service", &[1]), Some((50, 90)));
         // The most of each, though on different cards.
         assert_eq!(on("llm.service", &[1, 2]), Some((50, 100)));

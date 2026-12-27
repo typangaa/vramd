@@ -397,14 +397,7 @@ impl Helper {
                 spec,
             } => {
                 check_id(id)?;
-                let user = check_user(uid).await?;
-                let groups = exec("/usr/bin/id", &["-G".into(), "--".into(), user]).await?;
-                let groups: Vec<u32> = (groups.split_whitespace().map(str::parse))
-                    .collect::<Result<_, _>>()
-                    .context("cannot read the group list")?;
-                if groups.iter().any(|g| self.refused_gids.contains(g)) {
-                    bail!("uid {uid} is in a group that may not submit jobs");
-                }
+                let groups = self.groups(uid).await?;
                 if !groups.contains(&gid) {
                     bail!("gid {gid} is not one of the groups of uid {uid}");
                 }
@@ -427,7 +420,7 @@ impl Helper {
                 bare_hold,
             } => {
                 check_id(id)?;
-                check_user(uid).await?;
+                self.groups(uid).await?;
                 check_grant(&grant, bare_hold)?;
                 let devices = self.devices(&grant.gpus)?;
                 // Taken before the checks, to tell afterwards that the pid was not reused.
@@ -655,9 +648,25 @@ impl Helper {
         if state.trim() != "inactive" {
             bail!("{unit} is still {}", state.trim());
         }
-        let _ = std::fs::remove_file(self.spec(id));
-        let _ = std::fs::remove_file(self.taint(id));
+        // Only this kind's: the other unit of the id may still be there.
+        let _ = std::fs::remove_file(match kind {
+            UnitKind::Job => self.spec(id),
+            UnitKind::Run => self.taint(id),
+        });
         Ok(())
+    }
+
+    /// The groups of a user who may have jobs.
+    async fn groups(&self, uid: u32) -> Result<Vec<u32>> {
+        let user = check_user(uid).await?;
+        let groups = exec("/usr/bin/id", &["-G".into(), "--".into(), user]).await?;
+        let groups: Vec<u32> = (groups.split_whitespace().map(str::parse))
+            .collect::<Result<_, _>>()
+            .context("cannot read the group list")?;
+        if groups.iter().any(|g| self.refused_gids.contains(g)) {
+            bail!("uid {uid} is in a group that may not have jobs");
+        }
+        Ok(groups)
     }
 
     /// Only unlinks: a link in a log's place goes, not what it points at. A job
@@ -1044,10 +1053,10 @@ async fn adopt(id: u64, uid: u32, pid: u32, grant: &Grant, devices: &[String]) -
     exec("/usr/bin/busctl", &args).await?;
 
     // The call only queues the job. Reply once the process is really inside.
-    let suffix = format!("/{unit}");
+    let inside = format!("0::/vramd.slice/{unit}");
     for _ in 0..250 {
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"));
-        if cgroup.is_ok_and(|c| c.trim_end().ends_with(&suffix)) {
+        if cgroup.is_ok_and(|c| c.trim_end() == inside) {
             return Ok(());
         }
         check_process(pid, uid)?;

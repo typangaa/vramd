@@ -116,6 +116,12 @@ cp "$conf" /root/test.conf.saved
 sed -i '/^ExecStart=\/usr/ s/$/ --refuse-group grp-a/' "$conf"
 helper_restart
 refused "$(start_job 509 "$alice" / '[]' '["true"]')"
+# Nor does a process of theirs get cards by run or hold.
+setpriv --reuid=alice --regid=alice --init-groups sleep 706 >/dev/null 2>&1 </dev/null &
+grant='{"class":"interactive","gpus":[],"limits":{"cpus":1,"ram_mib":200,"cpu_list":[]}}'
+reply=$(helper "{\"verb\":\"adopt\",\"id\":509,\"uid\":$alice,\"pid\":$!,\"grant\":$grant}")
+kill $!
+[[ $reply == *"may not have jobs"* ]] || fail "adopted: $reply"
 ok "$(start_job 510 "$bob" / '[]' '["true"]')"
 wait_for job unit_is 510 exited
 drop 510 bob
@@ -167,6 +173,10 @@ touch /run/vramd-helper/spec/520.taint /run/vramd-helper/spec/521
 systemctl kill --kill-whom=main -s SIGKILL vramd-helper
 wait_for "the leftover spec to go" test ! -e /run/vramd-helper/spec/521
 [ -e /run/vramd-helper/spec/520.taint ] || fail "the mark was lost"
+# Only the run's own end clears it, not that of a job with its number.
+wait_for "helper again" helper '{"verb":"show"}'
+ok '{"verb":"reap","id":520,"kind":"job"}'
+[ -e /run/vramd-helper/spec/520.taint ] || fail "a job's end cleared the mark"
 rm /run/vramd-helper/spec/520.taint
 helper_restart # also clears the start limit that the kill counted against
 eq "helper still up" "$(systemctl is-active vramd-helper)" active

@@ -39,6 +39,14 @@ pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
     rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
 }
 
+impl Daemon {
+    /// Tells the control groups of a job's `unit`.
+    pub(super) fn of_job<'a>(&self, unit: &'a str) -> impl Fn(&str) -> bool + 'a {
+        let system = self.system;
+        move |group| in_group(group, unit, system)
+    }
+}
+
 /// The control group of the unit that `cgroup` is in.
 pub(super) fn group_of<'a>(cgroup: &'a str, unit: &str) -> Option<&'a str> {
     let mut parts = cgroup.split('/');
@@ -279,7 +287,7 @@ mod tests {
         inner.snapshot = serde_json::from_str(
             r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":9000}],
                 "processes":[{"uuid":"a","pid":1,"used_mib":15000,
-                    "cgroup":"/user.slice/user-1000.slice/user@1000.service/app.slice/llm.service"}],
+                    "cgroup":"/system.slice/llm.service"}],
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
@@ -287,6 +295,20 @@ mod tests {
         inner.servers[0].handle.set_state(Svc::Running);
         let holders = daemon.holders(&inner, &HashMap::new());
         assert_eq!(holders[0].vram_used[&0], 15000);
+    }
+
+    #[test]
+    fn a_unit_of_the_same_name_is_not_the_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = system_daemon(dir.path());
+        let mut inner = daemon.lock();
+        let s = &mut inner.servers[0];
+        let of = |uid| format!("/user.slice/user-{uid}.slice/user@{uid}.service/llm.service");
+        s.home = Some("/user.slice/user-1000.slice/".into());
+        assert!(s.owns(&of(1000)) && !s.owns(&of(1001)));
+        assert!(!s.owns("/system.slice/llm.service"));
+        s.home = None;
+        assert!(s.owns("/system.slice/llm.service") && !s.owns(&of(1000)));
     }
 
     #[tokio::test]

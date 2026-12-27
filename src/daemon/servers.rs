@@ -44,9 +44,35 @@ pub(super) struct Server {
     /// Until then a batch job does not hold up requests to shrink it, and
     /// waits for a moment without any.
     pub hold_after: Option<Instant>,
+    /// Where its unit lives: see `home`.
+    pub home: Option<String>,
+}
+
+/// What the control group of a service's unit starts with; `None` for a system
+/// unit, which is anywhere but below a user. Any user may run a unit of that name.
+pub(super) fn home(system: bool, cfg: &Service) -> Option<String> {
+    match &cfg.control {
+        Control::Systemd { user: None, .. } if system => None,
+        Control::Systemd {
+            user: Some(user), ..
+        } => {
+            let uid = access::entry("passwd", user, 2).unwrap_or_default();
+            Some(format!("/user.slice/user-{uid}.slice/"))
+        }
+        _ => Some(String::new()),
+    }
 }
 
 impl Server {
+    /// Whether a process with this control group is its own.
+    pub fn owns(&self, cgroup: &str) -> bool {
+        let at_home = match &self.home {
+            Some(home) => cgroup.starts_with(home),
+            None => !cgroup.starts_with("/user.slice/"),
+        };
+        at_home && (self.unit()).is_some_and(|unit| system::in_group(cgroup, unit, false))
+    }
+
     pub fn unit(&self) -> Option<&str> {
         match &self.cfg.control {
             Control::Systemd { systemd, .. } => Some(systemd),
@@ -55,7 +81,7 @@ impl Server {
     }
 
     pub fn measure(&self, snap: &Snapshot) -> Option<Measured> {
-        elastic::measure(snap, self.unit()?, &self.cfg.gpus)
+        elastic::measure(snap, |group| self.owns(group), &self.cfg.gpus)
     }
 
     /// A probe is about to start: is it up from here on?
@@ -234,13 +260,14 @@ impl Daemon {
         batch: bool,
     ) {
         // Growing back is not worth holding up a request.
-        let patient = waiter.is_none() || batch && s.hold_after.is_some_and(|t| t > Instant::now());
+        let patient =
+            target >= s.cfg.vram || batch && s.hold_after.is_some_and(|t| t > Instant::now());
         let streaming = patient && s.handle.in_flight() > 0;
         let unread = s.unsure && !s.settled;
         if s.busy || s.handle.state() != Svc::Running || streaming || unread {
             return;
         }
-        let was_full = s.shrunk.is_none();
+        let before = s.shrunk;
         if target < s.cfg.vram {
             // On disk first: we may die with the server small.
             let marker = self.dir.join(shrunk_marker(&s.cfg.name));
@@ -256,7 +283,7 @@ impl Daemon {
         let waiter = waiter.map(|id| (id, batch));
         tokio::spawn(
             self.clone()
-                .resize_server(index, target, limit, waiter, was_full),
+                .resize_server(index, target, limit, waiter, before),
         );
     }
 
@@ -266,7 +293,7 @@ impl Daemon {
         target: u64,
         limit: u64,
         waiter: Option<(u64, bool)>,
-        was_full: bool,
+        before: Option<u64>,
     ) {
         let (cfg, handle) = {
             let s = &self.lock().servers[index];
@@ -307,10 +334,13 @@ impl Daemon {
         s.resized_at = Some(Instant::now());
         match done {
             Err(_) if streaming && batch => {
-                if was_full {
-                    let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&cfg.name)));
-                    s.shrunk = None;
-                }
+                // Nothing was asked of it: it is still as it was.
+                let marker = self.dir.join(shrunk_marker(&cfg.name));
+                let _ = match before {
+                    Some(mib) => std::fs::write(marker, mib.to_string()),
+                    None => std::fs::remove_file(marker),
+                };
+                s.shrunk = before;
                 s.fails += 1;
                 s.hold_after = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
                 s.handle.resume();
@@ -585,7 +615,7 @@ mod tests {
             config += &format!(
                 "[[service]]\nname = 'llm{i}'\ngpus = [{i}]\nvram = '20000M'\n\
                  listen = '127.0.0.1:{}'\nbackend = '{}'\nbackend_key_file = '{}'\n\
-                 control = {{ systemd = 'unit{i}.service', user = 'alice' }}\n",
+                 control = {{ systemd = 'unit{i}.service', user = 'root' }}\n",
                 i + 1,
                 backend.local_addr().unwrap(),
                 key.display()
@@ -744,7 +774,7 @@ mod tests {
         m.until((true, Svc::Running)).await;
         let snap: Snapshot = serde_json::from_str(
             r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":18000}],
-                "processes":[{"pid":1,"uuid":"a","used_mib":6000,"cgroup":"/x/unit0.service"}],
+                "processes":[{"pid":1,"uuid":"a","used_mib":6000,"cgroup":"/user.slice/user-0.slice/unit0.service"}],
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
