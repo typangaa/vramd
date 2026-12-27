@@ -36,6 +36,32 @@ Keep clients from them:
 block_paths = ["/unload", "/load", "/v1/unload", "/v1/load"]
 ```
 
+## Strata: keep conversations over a stop
+
+Shrinking leaves Strata's conversations alone, but stopping it for a large job
+does not. To have them back afterwards instead of reading every prompt again, let
+it save them to disk (`args` of its profile) and give it time to do so (its unit):
+
+```
+--conversation-spill-persist
+```
+
+```ini
+[Service]
+KillMode=mixed
+```
+
+Without `KillMode=mixed` systemd ends the engine together with its server, before
+anything is saved. This needs engine 0.1.94 or later. In a test with six
+conversations of 20,000 tokens all six came back, in 0.6 to 1.6 seconds each.
+
+Strata's `/metrics` shows under `conversation_cache` whether the cache is large
+enough. When `parked` equals `slots` while `bytes` is well below `budget_mib`,
+raise `--conversation-cache-slots`; when `disk_mib` nears `disk_cap_mib`, raise
+`--conversation-spill-mib`. Count more RAM for it in the service's `ram`.
+
+## Several cards
+
 A server on several cards is shrunk on all of them together, also when a job
 wants only one, and grows back when all have room. A hook gets one number for
 all cards: `{target_mib}` is what the server should use on each, `{free_mib}`

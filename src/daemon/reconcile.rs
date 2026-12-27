@@ -97,10 +97,15 @@ impl Daemon {
 
     pub(super) fn stop_unit(&self, job: &Job, force: bool) {
         let (runner, unit) = (self.runner.clone(), job.unit());
+        // A helper that restarts is soon back, and a lost SIGTERM would cost the
+        // job its grace time. After that, `reap` sends SIGKILL.
+        let tries = if force {
+            20
+        } else {
+            self.grace_s(&job.rec).max(5) * 4
+        };
         tokio::spawn(async move {
-            // A helper that restarts is soon back, and a lost SIGTERM would
-            // cost the job its grace time.
-            for _ in 0..20 {
+            for _ in 0..tries {
                 match runner.stop(&unit, force).await {
                     Err(e) if unreachable(&e) => tokio::time::sleep(TICK / 2).await,
                     // A `run` whose command has ended leaves nothing to stop.
@@ -110,6 +115,7 @@ impl Daemon {
                     _ => return,
                 }
             }
+            eprintln!("vramd: cannot stop {unit}: the helper does not answer");
         });
     }
 

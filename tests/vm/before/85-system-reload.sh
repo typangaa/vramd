@@ -39,6 +39,12 @@ refused_reload 'Permission denied'
 chmod 644 /etc/vramd/config.toml
 out=$(ssubmit alice --gpus 2 -- true 2>&1) && fail "a refused file was applied"
 
+# Whoever may write to the directory can put another file in its place.
+chmod g+w /etc/vramd
+out=$(sys root doctor || true)
+chmod g-w /etc/vramd
+grep -q '^FAIL .*and its directories' <<<"$out" || fail "doctor: $out"
+
 # Who is an admin changes at once.
 sed '/^admin_group/d' /root/config.saved >/etc/vramd/config.toml
 sys carol admin reload

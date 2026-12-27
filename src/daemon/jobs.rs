@@ -404,6 +404,10 @@ impl Daemon {
         }
         for &(_, on) in &ask.after {
             inner.own(who, on)?;
+            // Its log may be on its way out already.
+            if inner.store.has_expired(on, self.expiry())? {
+                bail!("job {on} ended too long ago to wait for");
+            }
         }
         let time_limit_s = policy::admit(
             &limits,

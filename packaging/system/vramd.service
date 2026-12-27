@@ -43,6 +43,7 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
 ProtectHostname=yes
+SystemCallFilter=@system-service
 SystemCallArchitectures=native
 
 [Install]

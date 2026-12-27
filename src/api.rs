@@ -447,7 +447,8 @@ pub(crate) fn is_local_host(headers: &HeaderMap) -> bool {
 
 /// Whether `host[:port]` names this machine.
 pub(crate) fn is_local_name(host: &str) -> bool {
-    matches!(without_port(host), "127.0.0.1" | "localhost" | "[::1]")
+    let name = without_port(host);
+    matches!(name, "127.0.0.1" | "[::1]") || name.eq_ignore_ascii_case("localhost")
 }
 
 pub(crate) fn without_port(host: &str) -> &str {

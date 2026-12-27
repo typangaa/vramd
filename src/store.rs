@@ -784,6 +784,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Whether this job (or all of its array) may be on such a list by now.
+    pub fn has_expired(&self, id: u64, ended_before: u64) -> Result<bool> {
+        let sql = "SELECT NOT EXISTS (SELECT 1 FROM job WHERE (id = ?1 OR array_id = ?1) \
+                   AND (ended IS NULL OR ended >= ?2))";
+        let mut stmt = self.conn.prepare_cached(sql)?;
+        Ok(stmt.query_row(params![id, ended_before], |r| r.get(0))?)
+    }
+
     /// Delete these expired jobs, their usage and their files in `logs`,
     /// sparing any that a new job has come to depend on. Fsyncs, and unlinks
     /// files.
@@ -1363,7 +1371,10 @@ mod tests {
             (old.len(), old[0].0, old[0].2, old[0].3),
             (1, id, 1000, true)
         );
-        // A dependency added since they were listed spares the job.
+        let expired = |s: &Store| s.has_expired(id, 31).unwrap();
+        assert!(expired(&s) && !s.has_expired(id, 30).unwrap());
+        assert!(!s.has_expired(needed + 1, 31).unwrap()); // not ended
+                                                          // A dependency added since they were listed spares the job.
         let mut late = new_job("late");
         late.after = vec![(After::Ok, id)];
         let late = s.insert(&late).unwrap()[0];

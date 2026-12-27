@@ -62,9 +62,10 @@ Known limits:
 - While the server is down, any local user can take a backend port above 1023,
   pass for the server and be sent that key, by health checks as well. Use a port
   below 1024 where that matters.
-- Each address takes 256 connections, and drops a client that takes nothing for
-  5 minutes. Whoever can reach `remote_listen` can still fill those 256 without a
-  key: firewall it if you do not trust the network.
+- Each address vramd listens on takes 256 connections, at most 128 of them from
+  one other machine, and drops a client that takes nothing for 5 minutes. Two
+  machines that can reach `remote_listen` can still fill it without a key:
+  firewall it if you do not trust the network.
 - Keys are stored as SHA-256 hashes. The gate speaks plain HTTP: beyond
   loopback, put a TLS proxy in front.
 

@@ -394,6 +394,7 @@ pub enum Control {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Cmds {
     pub start: Vec<String>,
     pub stop: Vec<String>,
@@ -571,6 +572,9 @@ impl Config {
             bail!("history_days must exceed every window_days ({window}) that a quota uses");
         }
         let d = &config.daemon;
+        if d.grace_s > policy::MAX_GRACE_S {
+            bail!("[daemon] grace_s must be at most 3600");
+        }
         let host = d.dashboard.rsplit_once(':').map_or("", |h| h.0);
         let host = host.trim_matches(['[', ']']);
         let local = host == "localhost"
@@ -598,11 +602,15 @@ impl Config {
                     bail!("service {:?}: listen address clashes", s.name);
                 }
             }
-            if s.block_paths.iter().any(|p| !p.starts_with('/')) {
-                bail!("service {:?}: block_paths must begin with /", s.name);
+            // The gate compares them with paths in this form, and refuses others.
+            let hooks = [&s.resize, &s.restore].into_iter().flatten();
+            let mut reserved = (hooks.filter_map(Hook::path_prefix)).chain(s.block_paths.clone());
+            if let Some(p) = reserved.find(|p| crate::gate::canonical(p).is_none()) {
+                bail!("service {:?}: no request can match the path {p:?}", s.name);
             }
-            if s.gpus.is_empty() {
-                bail!("service {:?}: gpus must not be empty", s.name);
+            let cards: std::collections::BTreeSet<_> = s.gpus.iter().collect();
+            if cards.is_empty() || cards.len() < s.gpus.len() {
+                bail!("service {:?}: gpus must name cards, each once", s.name);
             }
             if s.vram == 0 || s.cpus > MAX_CPUS {
                 bail!("service {:?}: bad vram or cpus", s.name);
@@ -684,6 +692,26 @@ mod tests {
             assert!(on(ok).is_ok(), "{ok}");
         }
         assert!(on("0.0.0.0:8787").is_err() && on("10.0.0.2:8787").is_err());
+    }
+
+    #[test]
+    fn what_would_silently_do_something_else_is_refused() {
+        let ok = "[[service]]\nname='a'\ngpus=[0]\nvram='1G'\nlisten='127.0.0.1:1'\n\
+                  backend='127.0.0.1:2'\nblock_paths=['/V1/load']\n\
+                  control={command={start=['a'],stop=['b']}}";
+        Config::parse(ok).unwrap();
+        for (from, to) in [
+            ("[0]", "[0, 0]"),
+            ("[0]", "[]"),
+            ("/V1/load", "v1/load"),
+            ("/V1/load", "/v1//load"),
+            ("/V1/load", "/v1/lo%ad"),
+            ("stop=", "restart=['c'],stop="),
+        ] {
+            assert!(Config::parse(&ok.replace(from, to)).is_err(), "{to}");
+        }
+        assert!(Config::parse("[daemon]\ngrace_s=3600").is_ok());
+        assert!(Config::parse("[daemon]\ngrace_s=3601").is_err());
     }
 
     #[test]
