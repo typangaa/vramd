@@ -76,6 +76,7 @@ rm $dev/nvidia1 && mknod -m 666 $dev/nvidia1 c 195 1
 devices '{}' >/dev/null
 out=$(/usr/local/bin/vramd doctor --dev $dev) || true
 [[ $out != *'every user can open'* ]] || fail "doctor, closed nodes: $out"
+[[ $out != *'others than root'* ]] || fail "doctor, directories: $out"
 chmod 666 $dev/nvidia0
 if out=$(/usr/local/bin/vramd doctor --dev $dev); then fail "doctor accepted an open node: $out"; fi
 [[ $out == *'every user can open: nvidia0'* ]] || fail "doctor: $out"

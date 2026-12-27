@@ -525,8 +525,11 @@ fn address(text: &str) -> Result<Address> {
 }
 
 fn clash(a: &Address, b: &Address) -> bool {
-    let all = |at: &Address| at.0.as_ref().is_ok_and(IpAddr::is_unspecified);
-    a.1 == b.1 && (a.0 == b.0 || all(a) || all(b))
+    let covers = |a: &Address, b: &Address| match (&a.0, &b.0) {
+        (Ok(a), Ok(b)) => a == b || a.is_unspecified() && (a.is_ipv6() || b.is_ipv4()),
+        (a, b) => a == b,
+    };
+    a.1 == b.1 && (covers(a, b) || covers(b, a))
 }
 
 impl Config {
@@ -606,7 +609,8 @@ impl Config {
         }
         for s in &config.services {
             let at = address(&s.backend).with_context(|| format!("service {:?}", s.name))?;
-            if listens.iter().any(|other| clash(&at, other)) {
+            let here = (at.0.as_ref()).is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+            if (listens.iter()).any(|other| at == *other || here && clash(&at, other)) {
                 bail!("service {:?}: its backend is an address of vramd", s.name);
             }
         }
@@ -683,6 +687,12 @@ mod tests {
                   backend='127.0.0.1:2'\nblock_paths=['/V1/load']\n\
                   control={command={start=['a'],stop=['b']}}";
         Config::parse(ok).unwrap();
+        for far in ["172.17.0.2:1'", "llm-box:1'"] {
+            let far = ok.replace("127.0.0.1:2'", far);
+            Config::parse(&far.replace("127.0.0.1:1'", "0.0.0.0:1'")).unwrap();
+        }
+        let both = "listen='0.0.0.0:1'\nremote_listen='[::1]:1'";
+        Config::parse(&ok.replace("listen='127.0.0.1:1'", both)).unwrap();
         for (from, to) in [
             ("[0]", "[0, 0]"),
             ("[0]", "[]"),

@@ -178,10 +178,9 @@ impl Inner {
     pub(super) fn idle(&self) -> bool {
         (self.jobs.values()).all(|j| j.rec.state.ended() || j.rec.parked.is_some())
             && self.reaping.is_empty()
-            && self
-                .servers
-                .iter()
-                .all(|s| !s.busy && s.drain_since.is_none() && s.shrunk.is_none())
+            && self.servers.iter().all(|s| {
+                !s.busy && s.drain_since.is_none() && s.shrunk.is_none() && s.handle.waiting() == 0
+            })
     }
 
     pub(super) fn may_submit(&mut self, uid: u32) -> bool {
@@ -501,7 +500,9 @@ impl Daemon {
         }
         job.events = Some(events);
         if never_ran {
-            inner.store.forget_run(id)?;
+            if let Err(e) = inner.store.forget_run(id) {
+                eprintln!("vramd: job {id}: a run that never was is still charged: {e:#}");
+            }
         }
         inner.sync();
         drop(inner);

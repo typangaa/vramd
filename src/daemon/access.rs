@@ -53,7 +53,9 @@ pub(super) fn nameless(user: &str) -> bool {
 fn ask(command: &[&str]) -> Result<String> {
     let out = Command::new("timeout").arg("10").args(command).output()?;
     let what = command.join(" ");
-    anyhow::ensure!(out.status.success(), "{what}: {}", out.status);
+    // `id` also fails when one group has no name, but still lists them all.
+    let listed = !out.stdout.is_empty() && out.status.code() != Some(124);
+    anyhow::ensure!(out.status.success() || listed, "{what}: {}", out.status);
     Ok(String::from_utf8(out.stdout)?)
 }
 
@@ -356,6 +358,14 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_without_a_name_does_not_hide_the_others() {
+        let sh = |script| ask(&["sh", "-c", script]);
+        assert_eq!(sh("echo dev 4242; exit 1").unwrap().trim(), "dev 4242");
+        assert!(sh("exit 1").is_err());
+        assert!(sh("echo dev; exit 124").is_err());
+    }
 
     #[test]
     fn missing_randomness_is_an_error_not_a_panic() {

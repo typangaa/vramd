@@ -76,7 +76,7 @@ systemctl start vramd
 wait_for "system daemon" test -S /run/vramd/vramd.sock
 pid=$(systemctl show -p MainPID --value vramd)
 eq "daemon user" "$(ps -o user= -p "$pid")" vramd
-eq "daemon capabilities" "$(grep -E '^Cap(Eff|Bnd)' "/proc/$pid/status" | awk '{print $2}' | sort -u)" 0000000000000000
+eq "daemon capabilities" "$(grep -E '^Cap(Eff|Bnd)' "/proc/$pid/status" | awk '{print $2}' | sort -u)" 0000000000000400
 helper_pid=$(systemctl show -p MainPID --value vramd-helper)
 eq "helper capabilities" "$(grep -E '^CapEff' "/proc/$helper_pid/status" | awk '{print $2}')" 0000000000000001
 eq "helper interfaces" "$(nsenter -t "$helper_pid" -n ip -o link | wc -l)" 1

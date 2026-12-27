@@ -718,14 +718,38 @@ fn a_bad_card_leaves_the_other_one_and_cpu_work_alone() {
     assert!(s["error"].is_string(), "{s}");
 }
 
+fn with_a_stopped_server() -> (String, String) {
+    let listen = free_port();
+    let config = format!(
+        "{PLAIN}\n[[service]]\nname = 'off'\ngpus = [0]\nvram = '1G'\nlisten = '{listen}'\n\
+         backend = '127.0.0.1:1'\ncontrol = {{ command = {{ start = ['true'], stop = ['true'] }} }}\n"
+    );
+    (config, listen)
+}
+
+#[test]
+fn a_request_for_a_stopped_server_wakes_an_idle_daemon() {
+    let (config, listen) = with_a_stopped_server();
+    let d = Daemon::start(&config);
+    d.until("up", |s| s["services"][0]["state"] == "stopped");
+    std::thread::sleep(Duration::from_secs(1));
+    let mut client = std::net::TcpStream::connect(&listen).unwrap();
+    let asked = Instant::now();
+    std::io::Write::write_all(
+        &mut client,
+        b"GET /v1/x HTTP/1.1\r\nhost: localhost\r\n\r\n",
+    )
+    .unwrap();
+    d.until("a request wakes the daemon", |s| {
+        s["services"][0]["state"] == "starting"
+    });
+    assert!(asked.elapsed() < Duration::from_secs(1));
+}
+
 #[test]
 fn an_idle_daemon_seldom_asks_the_driver() {
     let smi = "#!/bin/sh\necho x >>calls\n";
-    let stopped = format!(
-        "{PLAIN}\n[[service]]\nname = 'off'\ngpus = [0]\nvram = '1G'\nlisten = '{}'\n\
-         backend = '127.0.0.1:1'\ncontrol = {{ command = {{ start = ['true'], stop = ['true'] }} }}\n",
-        free_port()
-    );
+    let (stopped, _) = with_a_stopped_server();
     let d = Daemon::start_with(&stopped, &[("nvidia-smi", smi)]);
     let calls = |seconds| {
         let count = || {

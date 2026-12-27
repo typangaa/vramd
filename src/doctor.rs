@@ -130,7 +130,8 @@ async fn helper_checks(r: &mut Report) -> String {
         )),
     }
     for dir in [helper::RUN_DIR, helper::LOG_DIR].map(Path::new) {
-        if dir.exists() && !helper::root_only(dir) {
+        // Not its parents: on Ubuntu the group syslog may write in /var/log.
+        if std::fs::metadata(dir).is_ok_and(|m| m.uid() != 0 || m.mode() & 0o022 != 0) {
             r.fail(format!("others than root can write in {}", dir.display()));
         }
     }

@@ -116,7 +116,7 @@ pub struct Daemon {
     units: tokio::sync::Mutex<Option<(Instant, HashMap<String, bool>)>>,
     #[allow(clippy::type_complexity)]
     devices: tokio::sync::Mutex<Option<(BTreeMap<String, Vec<u32>>, Instant)>>,
-    kick: Notify,
+    kick: Arc<Notify>,
     closing: AtomicBool,
     _lock: std::fs::File,
 }
@@ -201,6 +201,7 @@ impl Daemon {
         }
         let log = |id, uid| system::log_file(system, &dir, id, uid);
         let jobs = reconcile::restore(&store, log, rebooted)?;
+        let kick = Arc::new(Notify::new());
         let servers = config
             .services
             .iter()
@@ -212,7 +213,7 @@ impl Daemon {
                 }
                 let up = marker.exists();
                 let state = if up { Svc::Starting } else { Svc::Stopped };
-                let handle = Handle::new(&cfg.name, state);
+                let handle = Handle::new(&cfg.name, state, kick.clone());
                 handle.set_timeouts(cfg.timeouts());
                 Server {
                     cfg: cfg.clone(),
@@ -290,7 +291,7 @@ impl Daemon {
             inner: Mutex::new(inner),
             units: tokio::sync::Mutex::new(None),
             devices: tokio::sync::Mutex::new(None),
-            kick: Notify::new(),
+            kick,
             closing: AtomicBool::new(false),
             _lock: lock,
         }))

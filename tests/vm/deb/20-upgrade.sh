@@ -15,7 +15,7 @@ db=$(stat -c '%i' /var/lib/vramd/vramd.db)
 daemon=$(systemctl show -p MainPID --value vramd)
 helper=$(systemctl show -p MainPID --value vramd-helper)
 
-long=$(ssubmit alice --no-gpu -- sh -c 'sleep 40; echo survived')
+long=$(ssubmit alice --no-gpu -- sh -c 'sleep 25; echo survived')
 wait_for "job $long to run" sis_a "$long" running
 at=$(date +%s)
 vramd admin backup /var/lib/vramd/before.db

@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -25,6 +25,7 @@ pub struct Handle {
     last_active: Mutex<Instant>,
     timeouts: Mutex<Timeouts>,
     answers: Mutex<BTreeMap<u16, u64>>,
+    kick: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,7 +53,7 @@ impl Drop for Waiting<'_> {
 }
 
 impl Handle {
-    pub fn new(name: &str, state: State) -> Arc<Self> {
+    pub fn new(name: &str, state: State, kick: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             name: name.into(),
             state: watch::Sender::new(state),
@@ -61,6 +62,7 @@ impl Handle {
             last_active: Mutex::new(Instant::now()),
             timeouts: Mutex::default(),
             answers: Mutex::default(),
+            kick,
         })
     }
 
@@ -133,6 +135,9 @@ impl Handle {
     pub async fn enter(self: &Arc<Self>, max_hold: Duration) -> Option<InFlight> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let _waiting = Waiting(self);
+        if self.state() != State::Running {
+            self.kick.notify_one();
+        }
         let mut state = self.state.subscribe();
         let entered = tokio::time::timeout(max_hold, async {
             loop {
@@ -158,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn holds_until_running() {
-        let h = Handle::new("t", State::Stopped);
+        let h = Handle::new("t", State::Stopped, Default::default());
         let t = tokio::spawn({
             let h = h.clone();
             async move { h.enter(Duration::from_secs(5)).await }
@@ -177,7 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up_after_max_hold() {
-        let h = Handle::new("t", State::Draining);
+        let h = Handle::new("t", State::Draining, Default::default());
         assert!(h.enter(Duration::from_millis(20)).await.is_none());
         assert!(!h.up(Duration::from_millis(20)).await);
         assert_eq!(h.waiting(), 0);

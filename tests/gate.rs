@@ -60,7 +60,7 @@ async fn gate_with(
 ) -> (String, Arc<Handle>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let handle = Handle::new("t", state);
+    let handle = Handle::new("t", state, Default::default());
     handle.set_timeouts(vramd::service::Timeouts {
         max_hold,
         response: Duration::from_secs(1),
