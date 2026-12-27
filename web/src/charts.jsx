@@ -30,8 +30,9 @@ export function Axis({ from, to, now, width }) {
   const every = [1, 2, 3, 6, 12, DAY].find((n) => width / (hours / n) > 64) ?? 2 * DAY
   const x = (t) => (t - from) / (to - from) * width
   const nowX = x(now)
+  const nowAt = Math.min(nowX, width - 38) // its middle
   const marks = hourMarks(from, to, Math.min(every, DAY))
-    .filter((t, i) => (every <= DAY || i % 2 === 0) && x(t) > 20 && x(t) < width - 24 && Math.abs(x(t) - nowX) > 66)
+    .filter((t, i) => (every <= DAY || i % 2 === 0) && x(t) > 20 && x(t) < width - 24 && Math.abs(x(t) - nowAt) > 66)
   const text = (t) => (hours > 2 * DAY ? new Date(t * 1000).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : hm(t))
   return (
     <div aria-hidden="true" className="relative h-6 text-[13px] text-muted-foreground">

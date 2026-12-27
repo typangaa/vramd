@@ -9,9 +9,12 @@ description: Install vramd as a system service with a root helper so several use
 
 ## Debian package
 
-On Debian or Ubuntu, install the package from a release, or build it:
+On Debian or Ubuntu, install the package from a release, or build it. Building
+needs a C compiler (`sudo apt install build-essential`) and Rust 1.82 or later
+from [rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older.
 
 ```sh
+git clone https://github.com/typangaa/vramd && cd vramd
 cargo build --release --locked
 scripts/build-deb.sh                       # target/vramd_<version>_<arch>.deb
 sudo apt install ./target/vramd_*.deb

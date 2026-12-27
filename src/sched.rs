@@ -348,10 +348,16 @@ pub fn never_fits(host: &Host, room: &Headroom, req: &Request) -> Option<String>
         return Some("never fits: not enough cards of that size".into());
     }
     if req.ram_mib.saturating_add(room.ram_mib) > host.ram_total_mib {
-        return Some("never fits: more RAM than the machine has".into());
+        let (ask, has, room) = (req.ram_mib, host.ram_total_mib, room.ram_mib);
+        return Some(format!(
+            "never fits: more RAM than the machine has: {ask} MiB (--ram) of {has}, {room} kept free"
+        ));
     }
     if req.cpus.saturating_add(room.cpus) > host.cpus {
-        return Some("never fits: more CPUs than the machine has".into());
+        let (ask, has, room) = (req.cpus, host.cpus, room.cpus);
+        return Some(format!(
+            "never fits: more CPUs than the machine has: {ask} (--cpus) of {has}, {room} kept free"
+        ));
     }
     None
 }

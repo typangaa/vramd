@@ -8,6 +8,8 @@ description: Install and run vramd as a single user with cargo install and a sys
 :::
 
 Install vramd for your own user account and run it in a terminal or as a systemd user service.
+Building needs a C compiler (`sudo apt install build-essential`) and Rust 1.82 or
+later from [rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older.
 
 ```sh
 cargo install --git https://github.com/typangaa/vramd --locked --root ~/.local
@@ -16,7 +18,7 @@ vramd daemon                       # in a terminal, or as a service:
 
 ```sh
 # from a clone of the repository
-cp packaging/vramd.service ~/.config/systemd/user/
+install -D -m 644 -t ~/.config/systemd/user packaging/vramd.service
 systemctl --user enable --now vramd
 ```
 
