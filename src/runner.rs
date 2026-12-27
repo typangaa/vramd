@@ -1,8 +1,3 @@
-//! Running jobs and servers. With systemd (the default) every job is a transient
-//! user unit with cgroup limits and survives a daemon restart. `Direct` uses
-//! plain process groups without limits, for machines without a user manager.
-//! In system mode `Helper` asks the root helper to run units as other users.
-
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,17 +14,14 @@ use crate::job_exec::Spec;
 use crate::model::Class;
 use crate::store;
 
-/// Runs the command and records its exit status where a restarted daemon finds it.
 const WRAPPER: &str = r#"trap : TERM INT; out=$1; shift; command -p rm -f "${out%exit}new"; "$@"; code=$?; echo $code > "$out"; exit $code"#;
 
-/// Holds the command back until its pid is recorded; if that fails, it never runs.
 const HELD: &str = r#"read -r _ && exec "$@" </dev/null"#;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Limits {
     pub cpus: u32,
     pub ram_mib: u64,
-    /// Cores to pin to; empty means any.
     pub cpu_list: Vec<u32>,
 }
 
@@ -37,10 +29,7 @@ pub struct Limits {
 pub struct Usage {
     pub alive: bool,
     pub ram_mib: u64,
-    /// CPU time used so far.
     pub cpu_ms: u64,
-    /// The rest is known from the helper only: how large the log is, and how a
-    /// finished unit ended (exit code, 128 + signal for a killed one).
     pub log_bytes: u64,
     pub exit: Option<i32>,
     pub out_of_memory: bool,
@@ -62,7 +51,6 @@ pub fn cpu_weight(class: Class) -> u32 {
     }
 }
 
-/// `-p` arguments that enforce the limits on a unit or scope.
 pub fn properties(limits: &Limits, class: Class) -> Vec<String> {
     let mut p = vec![format!("CPUWeight={}", cpu_weight(class))];
     if limits.cpus > 0 {
@@ -75,7 +63,6 @@ pub fn properties(limits: &Limits, class: Class) -> Vec<String> {
     p.into_iter().flat_map(|v| ["-p".to_string(), v]).collect()
 }
 
-/// The command, pinned to its cores if it has any.
 pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
     if limits.cpu_list.is_empty() {
         return cmd.to_vec();
@@ -86,11 +73,9 @@ pub fn pinned(limits: &Limits, cmd: &[String]) -> Vec<String> {
     out
 }
 
-/// A granted job, with what only the daemon can tell about it.
 pub struct JobSpec<'a> {
     pub job: &'a store::Job,
     pub unit: &'a str,
-    /// The job's environment and what it was granted.
     pub env: &'a [(String, String)],
     pub log: &'a Path,
     pub exit_file: &'a Path,
@@ -100,21 +85,16 @@ pub struct JobSpec<'a> {
 #[derive(Debug, Clone)]
 pub enum Runner {
     Systemd,
-    /// Holds the directory for pid files.
     Direct(PathBuf),
-    /// Holds the helper's socket.
     Helper(PathBuf),
 }
 
-/// Whether the helper was never reached, so it cannot have done anything.
 pub fn unreachable(e: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{ConnectionRefused, NotFound};
     let io = e.downcast_ref::<std::io::Error>();
     io.is_some_and(|e| matches!(e.kind(), ConnectionRefused | NotFound))
 }
 
-/// Whether a file could not be written for lack of space. A job is started only
-/// after its files are written, so it did not run.
 pub fn disk_full(e: &anyhow::Error) -> bool {
     let codes = [libc::ENOSPC, libc::EDQUOT, libc::EFBIG].map(Some);
     e.chain()
@@ -123,10 +103,8 @@ pub fn disk_full(e: &anyhow::Error) -> bool {
 }
 
 async fn ask(socket: &Path, request: &Request) -> Result<(Reply, Vec<u8>)> {
-    // Longer than the helper gives systemd, except for what the main loop waits on.
     let limit = match request {
         Request::Show {} | Request::Services {} | Request::Devices { .. } => 10,
-        // The caller bounds this one, by the service's own start timeout.
         Request::Service { start: true, .. } => config::MAX_SECS,
         _ => 150,
     };
@@ -213,7 +191,6 @@ impl Runner {
         }
     }
 
-    /// Move a waiting `run`/`hold` client into its scope (system mode).
     pub async fn adopt(&self, id: u64, uid: u32, pid: i32, grant: Grant, bare: bool) -> Result<()> {
         let Runner::Helper(socket) = self else {
             bail!("adoption needs the helper");
@@ -235,8 +212,6 @@ impl Runner {
         ask(socket, &Request::Devices { cards }).await.map(drop)
     }
 
-    /// Kill what is left of a unit and forget it. Only the helper keeps
-    /// finished units.
     pub async fn reap(&self, id: u64, kind: UnitKind) -> Result<()> {
         let Runner::Helper(socket) = self else {
             return Ok(());
@@ -244,7 +219,6 @@ impl Runner {
         ask(socket, &Request::Reap { id, kind }).await.map(drop)
     }
 
-    /// Delete the logs of jobs, each (id, uid), that are being forgotten.
     pub async fn unlog(&self, logs: Vec<(u64, u32)>) -> Result<()> {
         let Runner::Helper(socket) = self else {
             return Ok(());
@@ -252,7 +226,6 @@ impl Runner {
         ask(socket, &Request::Unlog { logs }).await.map(drop)
     }
 
-    /// A piece of a log, and where it starts (system mode).
     pub async fn log(&self, id: u64, uid: u32, offset: u64, max: u32) -> Result<(u64, Vec<u8>)> {
         let Runner::Helper(socket) = self else {
             bail!("logs are read through the helper in system mode only");
@@ -267,8 +240,6 @@ impl Runner {
         Ok((reply.offset, data))
     }
 
-    /// State and memory use of several units at once. The helper also reports
-    /// every other unit of ours that systemd still knows.
     pub async fn usage(&self, units: &[String]) -> Result<HashMap<String, Usage>> {
         if units.is_empty() && !matches!(self, Runner::Helper(_)) {
             return Ok(HashMap::new());
@@ -276,7 +247,6 @@ impl Runner {
         match self {
             Runner::Helper(socket) => {
                 let (reply, _) = ask(socket, &Request::Show {}).await?;
-                // Only our own units are listed: services are judged by health.
                 let gone = units.iter().filter(|u| UnitKind::parse(u).is_some());
                 let gone = gone.map(|u| (u.clone(), Usage::default()));
                 let mut all: HashMap<String, Usage> = gone.collect();
@@ -320,8 +290,6 @@ impl Runner {
         }
     }
 
-    /// Whether the unit of each service is up, by service name. One that is
-    /// missing here is unknown, not down.
     pub async fn services(&self, all: &[Service]) -> HashMap<String, bool> {
         if let Runner::Helper(socket) = self {
             let states = ask(socket, &Request::Services {}).await;
@@ -341,7 +309,6 @@ impl Runner {
         units.into_iter().filter_map(known).collect()
     }
 
-    /// SIGTERM, or SIGKILL when `force`.
     pub async fn stop(&self, unit: &str, force: bool) -> Result<()> {
         match self {
             Runner::Systemd => {
@@ -364,7 +331,6 @@ impl Runner {
         }
     }
 
-    /// Whether the machine, or the user's manager, is on its way down.
     pub async fn shutting_down(&self) -> bool {
         if matches!(self, Runner::Direct(_)) {
             return false;
@@ -381,7 +347,6 @@ impl Runner {
     }
 
     pub async fn service(&self, cfg: &Service, start: bool) -> Result<()> {
-        // We may not run systemctl for the system or for others; the helper may.
         if let (Runner::Helper(socket), Control::Systemd { .. }) = (self, &cfg.control) {
             let name = cfg.name.clone();
             return ask(socket, &Request::Service { name, start })
@@ -430,7 +395,6 @@ fn unit_usage(u: &helper::Unit) -> Usage {
     }
 }
 
-/// Of a unit that the helper does not list: a service's.
 pub fn group_usage(group: &str) -> Usage {
     Usage {
         alive: true,
@@ -467,9 +431,6 @@ fn signal_group(pid: i32, signal: i32) -> bool {
     unsafe { libc::kill(-pid, signal) == 0 }
 }
 
-/// Whether a unit in this `ActiveState` may have processes: also one that is
-/// still starting or stopping, or waits to be restarted (`activating`). `None`
-/// for anything that systemd does not say.
 fn up(state: &str) -> Option<bool> {
     match state {
         "active" | "reloading" | "refreshing" | "activating" | "deactivating" | "maintenance" => {
@@ -496,8 +457,6 @@ fn parse_show(text: &str) -> HashMap<String, Usage> {
         .collect()
 }
 
-/// Memory that `MemAvailable` no longer counts. Page cache is left out: the
-/// kernel can take it back, so counting it would hand the same RAM out twice.
 fn resident_mib(memory_stat: &str) -> u64 {
     memory_stat
         .lines()
@@ -508,8 +467,6 @@ fn resident_mib(memory_stat: &str) -> u64 {
         >> 20
 }
 
-/// `detached` is for start and stop commands: no pipes, or a server left in the
-/// background would keep us waiting for as long as it lives.
 async fn execute(mut c: Command, detached: bool) -> Result<()> {
     c.stdin(Stdio::null()).kill_on_drop(true);
     let out = match detached {
@@ -572,7 +529,6 @@ mod tests {
             "Id=a.service\nActiveState=active\nControlGroup=\n\nId=b.service\nActiveState=inactive\n\n\
              Id=c.service\nActiveState=huh\n",
         );
-        // Neither up nor down.
         assert!(!m.contains_key("c.service"));
         assert!(m["a.service"].alive);
         assert_eq!(

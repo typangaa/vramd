@@ -1,6 +1,5 @@
 @import "tailwindcss";
 
-/* shadcn/ui's neutral theme. `color-scheme` picks the side: the system's, or the one chosen (ui.jsx). */
 :root {
   color-scheme: light dark;
   --background: light-dark(#ffffff, #0a0a0a);
@@ -19,7 +18,6 @@
   --warning: light-dark(#8a4b00, #f2b866);
   --warning-soft: light-dark(#fff7e6, #35250f);
   --now: light-dark(#c10007, #ff6b63);
-  /* Programs; text on them is --on-program. */
   --p0: light-dark(#2f5fd0, #6c9bff);
   --p1: light-dark(#b4540a, #f2994a);
   --p2: light-dark(#7a4fc4, #b08cf5);
@@ -124,7 +122,6 @@
   .bar-chart .cpu { fill: var(--p3); }
   .bar-chart .active { stroke: var(--foreground); stroke-width: 1.5; }
 
-  /* Tables whose rows become cards on a phone. */
   @media (max-width: 60rem) {
     .stack, .stack tbody, .stack tr { display: block; }
     .stack thead { display: none; }
@@ -136,7 +133,6 @@
     .stack td:empty { display: none; }
   }
 
-  /* Docs: elements made from Markdown (Docs.jsx) and "How it works". */
   article > * { max-width: 72ch; }
   article > .table-wrap { max-width: none; margin: 16px 0; overflow-x: auto; }
   article table { width: 100%; }
@@ -166,5 +162,4 @@
 
 @keyframes pulse { 50% { opacity: 0.55; } }
 
-/* A chart shrinks with the screen, its labels must not. */
 @media (max-width: 44rem) { .chart-axis { font-size: 20px; } }

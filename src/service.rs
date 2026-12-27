@@ -1,22 +1,17 @@
-//! Shared state between the daemon, which starts and stops a server, and the
-//! gate, which holds and forwards its clients' requests.
-
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     Stopped,
     Starting,
-    /// Requests may be forwarded.
     Running,
-    /// New requests are held while the in-flight ones finish.
     Draining,
-    /// Held while its VRAM changes; the server is up.
     Resizing,
     Stopping,
 }
@@ -29,17 +24,16 @@ pub struct Handle {
     waiting: AtomicUsize,
     last_active: Mutex<Instant>,
     timeouts: Mutex<Timeouts>,
+    answers: Mutex<BTreeMap<u16, u64>>,
+    kick: Arc<Notify>,
 }
 
-/// What the gate goes by for each new request.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Timeouts {
     pub max_hold: Duration,
-    /// Longest wait for the server to begin its answer.
     pub response: Duration,
 }
 
-/// One forwarded request. Keep it alive until the response body ends.
 #[derive(Debug)]
 pub struct InFlight(Arc<Handle>);
 
@@ -59,7 +53,7 @@ impl Drop for Waiting<'_> {
 }
 
 impl Handle {
-    pub fn new(name: &str, state: State) -> Arc<Self> {
+    pub fn new(name: &str, state: State, kick: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
             name: name.into(),
             state: watch::Sender::new(state),
@@ -67,6 +61,8 @@ impl Handle {
             waiting: AtomicUsize::new(0),
             last_active: Mutex::new(Instant::now()),
             timeouts: Mutex::default(),
+            answers: Mutex::default(),
+            kick,
         })
     }
 
@@ -76,6 +72,16 @@ impl Handle {
 
     pub fn set_timeouts(&self, new: Timeouts) {
         *self.timeouts.lock().expect("lock") = new;
+    }
+
+    pub fn answered(&self, status: u16) {
+        *(self.answers.lock().expect("lock"))
+            .entry(status)
+            .or_default() += 1;
+    }
+
+    pub fn answers(&self) -> BTreeMap<u16, u64> {
+        self.answers.lock().expect("lock").clone()
     }
 
     pub fn state(&self) -> State {
@@ -89,7 +95,6 @@ impl Handle {
         self.turn(state);
     }
 
-    /// Running again after a resize, which is no sign of use.
     pub fn resume(&self) {
         self.turn(State::Running);
     }
@@ -105,12 +110,10 @@ impl Handle {
         self.in_flight.load(Ordering::SeqCst)
     }
 
-    /// Requests held until the server is running.
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
     }
 
-    /// Zero while anything is in flight or waiting.
     pub fn idle_for(&self) -> Duration {
         if self.in_flight() > 0 || self.waiting() > 0 {
             return Duration::ZERO;
@@ -122,7 +125,6 @@ impl Handle {
         *self.last_active.lock().expect("lock") = Instant::now();
     }
 
-    /// Wait until the server is running, without counting as someone who needs it.
     pub async fn up(&self, max_hold: Duration) -> bool {
         let mut state = self.state.subscribe();
         let up = tokio::time::timeout(max_hold, state.wait_for(|s| *s == State::Running));
@@ -130,12 +132,12 @@ impl Handle {
         up
     }
 
-    /// Wait until the server is running, then count one request in flight.
-    /// Waiting is also how the daemon learns that the server is wanted.
-    /// `None` when it did not come within `max_hold`.
     pub async fn enter(self: &Arc<Self>, max_hold: Duration) -> Option<InFlight> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
         let _waiting = Waiting(self);
+        if self.state() != State::Running {
+            self.kick.notify_one();
+        }
         let mut state = self.state.subscribe();
         let entered = tokio::time::timeout(max_hold, async {
             loop {
@@ -161,7 +163,7 @@ mod tests {
 
     #[tokio::test]
     async fn holds_until_running() {
-        let h = Handle::new("t", State::Stopped);
+        let h = Handle::new("t", State::Stopped, Default::default());
         let t = tokio::spawn({
             let h = h.clone();
             async move { h.enter(Duration::from_secs(5)).await }
@@ -180,7 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up_after_max_hold() {
-        let h = Handle::new("t", State::Draining);
+        let h = Handle::new("t", State::Draining, Default::default());
         assert!(h.enter(Duration::from_millis(20)).await.is_none());
         assert!(!h.up(Duration::from_millis(20)).await);
         assert_eq!(h.waiting(), 0);

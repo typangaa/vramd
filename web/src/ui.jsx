@@ -133,7 +133,6 @@ const Skeleton = () => (
   </div>
 )
 
-// Loading and error states shared by every polled view.
 export function Loaded({ poll, hideBanner = false, children }) {
   if (poll.data) {
     return (

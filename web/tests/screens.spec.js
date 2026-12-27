@@ -85,7 +85,6 @@ test('usage shows each program over time, now and in the history log', async ({ 
   await page.getByRole('radio', { name: 'VRAM' }).click()
   await expect(page.getByText('Full height is 47.0 GiB')).toBeVisible()
 
-  // The same values by pointer and by keyboard.
   const chart = page.getByRole('slider', { name: 'Point in time' })
   const box = await chart.boundingBox()
   await page.mouse.move(box.x + box.width - 2, box.y + 50)
@@ -118,14 +117,12 @@ test('[T5] banners distinguish network loss, HTTP error, and stopped polling wit
   await open(page)
   await expect(page.getByRole('heading', { name: 'GPU 0' })).toBeVisible()
 
-  // Network abort on Overview -> Jobs -> Job detail
   await page.route('**/api/**', (route) => route.abort('failed'))
   await expect(page.getByText(/Connection lost, showing data from \d{2}:\d{2}:\d{2}, trying again\./)).toBeVisible()
   await expect(page.locator('.conn-banner')).toHaveCount(1)
   await page.unroute('**/api/**')
   await expect(page.locator('.conn-banner')).toHaveCount(0, { timeout: 10000 })
 
-  // HTTP 503 shows its own message and only one banner on Jobs
   await page.goto('/#/jobs')
   await expect(page.getByRole('heading', { name: 'Jobs', exact: true })).toBeVisible()
   await mock(request, { fail: '1' })
@@ -136,7 +133,6 @@ test('[T5] banners distinguish network loss, HTTP error, and stopped polling wit
   await mock(request, { fail: '0' })
   await expect(page.locator('.conn-banner')).toHaveCount(0, { timeout: 10000 })
 
-  // HTTP 404 when polling stops (job pruned) does not say "trying again" or "Connection lost"
   await page.goto('/#/jobs/135')
   await expect(page.getByRole('heading', { name: /Job 135/ })).toBeVisible()
   await mock(request, { no_jobs: '1' })
@@ -203,7 +199,6 @@ test('usage screen supports period URL navigation and sortable table', async ({ 
   await page.goBack()
   await expect(page).toHaveURL(/days=7/)
 
-  // Sortable per-user table
   const userSort = page.getByRole('button', { name: 'User' })
   await userSort.click()
   await expect(userSort.locator('..')).toHaveAttribute('aria-sort', 'ascending')

@@ -1,5 +1,3 @@
-// The shadcn/ui components we use, without their TypeScript. Radix parts that add <style> elements
-// (Select, ScrollArea, modal Dialog and menus) are blocked by the daemon's CSP: do not add them.
 import { cva } from 'class-variance-authority'
 import { clsx } from 'clsx'
 import { Tabs as RadixTabs, ToggleGroup as RadixToggle } from 'radix-ui'
@@ -60,7 +58,6 @@ export const TabsList = ({ tabs, ...props }) => (
   </RadixTabs.List>
 )
 
-// One of a few choices; `options` are [value, label, icon]. With an icon, the label is read, not shown.
 export const Choice = ({ value, onChange, options, ...props }) => (
   <RadixToggle.Root type="single" className={LIST} value={String(value)} onValueChange={(v) => v && onChange(v)} {...props}>
     {options.map(([v, label, Icon]) => (

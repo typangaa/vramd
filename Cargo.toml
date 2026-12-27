@@ -2,7 +2,7 @@
 name = "vramd"
 version = "2.0.0-rc.3"
 edition = "2021"
-rust-version = "1.82"
+rust-version = "1.85"
 license = "MIT"
 description = "Small single-machine GPU/CPU/RAM scheduler that makes LLM servers yield to renders and training"
 repository = "https://github.com/typangaa/vramd"
@@ -16,7 +16,7 @@ axum = { version = "0.8", features = ["http1", "json", "tokio"] }
 clap = { version = "4", features = ["derive", "env"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "client", "server"] }
-hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1", "server-graceful"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "client-legacy", "http1", "service"] }
 indexmap = { version = "2", features = ["serde"] }
 libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }

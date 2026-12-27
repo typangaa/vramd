@@ -5,34 +5,57 @@ on:
     tags: ["v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+  vm:
+    uses: ./.github/workflows/vm.yml
   build:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - name: The tag must match Cargo.toml
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: The tag must match Cargo.toml, and a final release the changelog
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version" >&2; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
+          case $version in *-*) ;; *) grep -qE "^## $version \([0-9-]+\)$" CHANGELOG.md ;; esac
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-unknown-linux-musl
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: cargo install cargo-cyclonedx@0.5.10 --locked && cargo cyclonedx --format json --override-filename sbom
+      - run: scripts/pack-release.sh target/x86_64-unknown-linux-musl/release/vramd dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dist
+          path: dist
+  publish:
+    needs: [ci, vm, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dist
+          path: dist
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/vramd*
+      - uses: actions/attest-sbom@4651f806c01d8637787e274ac3bdf724ef169f34 # v3
+        with:
+          subject-path: dist/vramd*
+          sbom-path: dist/sbom.json
       - run: |
-          name="vramd-${GITHUB_REF_NAME}-x86_64-linux"
-          mkdir "$name"
-          cp target/x86_64-unknown-linux-musl/release/vramd README.md LICENSE "$name/"
-          cp -r examples packaging "$name/"
-          tar czf "$name.tar.gz" "$name"
-          deb=$(scripts/build-deb.sh target/x86_64-unknown-linux-musl/release/vramd)
-          # GitHub renames assets with a "~", which SHA256SUMS would not follow.
-          asset=$(basename "$deb" | tr '~' '-')
-          cp "$deb" "$asset"
-          sha256sum "$name.tar.gz" "$asset" > SHA256SUMS
           case $GITHUB_REF_NAME in *-*) pre=--prerelease ;; *) pre= ;; esac
-          gh release create "$GITHUB_REF_NAME" "$name.tar.gz" "$asset" SHA256SUMS --generate-notes $pre
+          gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag $pre
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

@@ -1,5 +1,3 @@
-//! Properties of the pure scheduler and policy, over simulated time.
-
 use std::collections::BTreeMap;
 
 use vramd::model::{Class, GpuSelect, Request};
@@ -15,7 +13,6 @@ fn schedule(h: &Host, room: &Headroom, held: &[Holder], w: &[Waiter]) -> Decisio
     schedule_elastic(h, room, held, w, &BTreeMap::new())
 }
 
-/// xorshift64*: seeded, so a failure names its case.
 struct Rng(u64);
 
 impl Rng {
@@ -106,7 +103,6 @@ fn random_waiter(rng: &mut Rng, id: u64, cards: u32) -> Waiter {
     w
 }
 
-/// The scheduler's order.
 fn rank(queue: &mut [Waiter]) {
     queue.sort_by(|a, b| {
         (a.class, -a.priority)
@@ -130,11 +126,8 @@ fn assert_no_double_booking(host: &Host, held: &[Holder]) {
     assert!(held.iter().map(|h| h.req.cpus).sum::<u32>() <= host.cpus);
 }
 
-/// Run a static queue to the end with every job taking exactly its limit.
-/// Returns when each job started.
 fn simulate(host: &Host, running: &[Holder], queue: &[Waiter]) -> BTreeMap<u64, u64> {
     let mut queue = queue.to_vec();
-    // (holder, absolute end)
     let mut held: Vec<(Holder, Option<u64>)> =
         running.iter().map(|h| (h.clone(), h.ends_s)).collect();
     let mut starts = BTreeMap::new();
@@ -187,13 +180,9 @@ fn lower_ranked_jobs_never_delay_a_start() {
         let mut queue: Vec<Waiter> = (0..2 + rng.below(14))
             .map(|id| {
                 let mut w = random_waiter(&mut rng, id, cards);
-                // A two-card request on one card never fits.
                 if cards == 1 && w.req.gpus == GpuSelect::Any(2) {
                     w.req.gpus = GpuSelect::Any(1);
                 }
-                // One owner under a quota. Only with every job needing a
-                // card: what a quota holds back reserves nothing of the
-                // machine, so others may delay it.
                 if seed % 2 == 0 {
                     w.quota.max_gpus = Some(2);
                     if w.req.gpus == GpuSelect::None {
@@ -253,14 +242,12 @@ fn preemption_and_random_holders_never_overbook() {
 
 #[test]
 fn shrinking_and_growing_never_overbook() {
-    // By the number of cards of the server.
     let (mut shrinks, mut grows) = ([0; 3], [0; 3]);
     for seed in 0..4_000 {
         let mut rng = Rng::new(seed);
         let host = host(2);
         let mut elastic = BTreeMap::new();
         let mut running: Vec<Holder> = Vec::new();
-        // A server on each card, or one on both.
         let servers = [vec![vec![0], vec![1]], vec![vec![0, 1]]];
         for cards in &servers[rng.below(2) as usize] {
             let vram = 12_000 + rng.below(3) * 6_000;
@@ -304,14 +291,12 @@ fn shrinking_and_growing_never_overbook() {
                 h.req.vram_mib = r.vram_mib;
             }
             assert_no_double_booking(&host, &running);
-            // No flapping: with the sizes applied, nothing is resized back.
             let next = schedule_elastic(&host, &Headroom::default(), &running, &queue, &elastic);
             for r in &next.resize {
                 let before = d.resize.iter().find(|b| b.holder == r.holder);
                 let reversed = before.is_some_and(|b| b.waiter.is_some() != r.waiter.is_some());
                 assert!(!reversed, "seed {seed}: {before:?} then {r:?}");
             }
-            // A job ends.
             let jobs: Vec<usize> = (0..running.len())
                 .filter(|&i| running[i].id < 1_000 || running[i].leaving)
                 .collect();
@@ -334,7 +319,6 @@ fn a_short_job_fills_the_gap_before_a_two_card_job() {
     let queue = [two.clone(), one(2, Some(101)), one(3, Some(100))];
     let d = schedule(&host(2), &Headroom::default(), &running, &queue);
     assert_eq!(d.grants, vec![(3, vec![1])]);
-    // With an unknown end, as in v1, nothing may pass.
     let unknown = [holder(&one(9, None), vec![0], None)];
     let d = schedule(&host(2), &Headroom::default(), &unknown, &queue);
     assert!(d.grants.is_empty(), "{d:?}");
@@ -342,8 +326,6 @@ fn a_short_job_fills_the_gap_before_a_two_card_job() {
 
 #[test]
 fn a_reservation_counts_the_reservations_ahead_of_it() {
-    // Counting only running jobs, job 2 would seem to start on card 0 at 10,
-    // leaving card 1 to job 3. It really starts on card 1 at 50.
     let pinned = |id, card, vram, time| waiter(id, GpuSelect::Pinned(vec![card]), vram, Some(time));
     let running = [
         holder(&pinned(8, 0, CARD, 10), vec![0], Some(10)),
@@ -412,15 +394,11 @@ fn extreme_times_do_not_overflow() {
 #[derive(Clone)]
 struct User {
     share: u32,
-    /// Longest job, in hours.
     longest: u64,
-    /// Card-seconds received.
     got: u64,
     spans: Vec<(u64, u64)>,
 }
 
-/// Two weeks on two cards with every user always having work queued.
-/// Returns each user's part of the card time.
 fn two_weeks(seed: u64, users: &[(u32, u64)]) -> Vec<f64> {
     let mut rng = Rng::new(seed);
     let host = host(2);
@@ -441,7 +419,6 @@ fn two_weeks(seed: u64, users: &[(u32, u64)]) -> Vec<f64> {
         w.user = user as u32;
         (w, now)
     };
-    // Enough queued per user to fill both cards.
     let mut queue: Vec<(Waiter, u64)> = (0..users.len() * 2)
         .map(|i| i % users.len())
         .map(|u| job(&mut rng, u, users[u].longest, 0))
@@ -483,7 +460,6 @@ fn two_weeks(seed: u64, users: &[(u32, u64)]) -> Vec<f64> {
             held.push((holder(&w, gpus, None), end));
             queue.push(job(&mut rng, u, users[u].longest, now));
         }
-        // Scores have moved; look again before time does.
         if !again {
             now = held.iter().map(|h| h.1).min().expect("something runs");
             held.retain(|h| h.1 > now);
@@ -497,7 +473,6 @@ fn two_weeks(seed: u64, users: &[(u32, u64)]) -> Vec<f64> {
 fn two_weeks_of_load_follow_the_shares() {
     for seed in 0..20 {
         for shares in [[1, 1], [2, 1]] {
-            // One user submits short jobs and the other long ones.
             let got = two_weeks(seed, &[(shares[0], 3), (shares[1], 6)]);
             for (got, share) in got.iter().zip(shares) {
                 let target = f64::from(share) / f64::from(shares[0] + shares[1]);
@@ -512,11 +487,9 @@ fn two_weeks_of_load_follow_the_shares() {
 
 #[test]
 fn nobody_starves() {
-    // Many light users and one with a tiny share all keep being served.
     let got = two_weeks(1, &[(20, 4), (10, 4), (10, 4), (1, 4)]);
     assert!(got.iter().all(|&g| g > 0.01), "{got:?}");
 
-    // A two-card job among an endless stream of better-scored one-card jobs.
     let mut queue = vec![waiter(1, GpuSelect::Any(2), CARD, Some(10))];
     let mut held: Vec<(Holder, u64)> = Vec::new();
     for now in 0..200 {
@@ -549,8 +522,6 @@ fn nobody_starves() {
 
 #[test]
 fn small_jobs_do_not_starve_their_owners_big_one() {
-    // One card of the two allowed is busy; an endless line of one-card jobs
-    // follows a two-card job.
     let job = |id, cards| {
         let mut w = waiter(id, GpuSelect::Any(cards), 20_000, Some(10));
         w.quota.max_gpus = Some(2);
@@ -614,8 +585,6 @@ fn a_thousand_queued_jobs_schedule_quickly() {
 
 #[test]
 fn measurements_taken_apart_cannot_overcommit_a_card() {
-    // nvidia-smi is asked for free memory first and for processes second. A job
-    // that allocates between the two shows free = 24000 AND used = 20000.
     let a = waiter(1, GpuSelect::Pinned(vec![0]), 20_000, None);
     let mut h = holder(&a, vec![0], None);
     h.vram_used = BTreeMap::from([(0, 20_000)]);

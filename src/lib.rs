@@ -1,5 +1,3 @@
-/// The standard one panics when the log cannot be written (a full disk, a
-/// journal restarting), which would take a task of the daemon with it.
 macro_rules! eprintln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;

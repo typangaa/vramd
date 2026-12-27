@@ -1,17 +1,13 @@
-// Turns GET /api/timeline and job lists into what the lanes, charts and tables show. No React here.
 import { useMemo } from 'react'
 import { usePoll } from './api.js'
 import { ENDED } from './format.js'
 
 const COLORS = 7
-// Less than this on a card is a desktop, not a program that needs the card.
 const ON_CARD_MIB = 1024
 
 export const isOurs = (kind) => kind === 'job' || kind === 'service'
 export const KINDS = { job: 'Job', service: 'LLM server', outside: 'Outside vramd', other: 'Small programs and the system' }
 
-// A program keeps its color for as long as the page is open. A new one gets the color that the fewest
-// others have; `names` starts with what runs now, so that those differ first.
 const colors = new Map()
 function assignColors(names) {
   const used = new Array(COLORS).fill(0)
@@ -29,13 +25,11 @@ const colorOf = (name) => `var(--p${colors.get(name)})`
 const add = (a, b) => a.map((v, i) => (v == null ? null : v + (b[i] ?? 0)))
 const total = (mibByCard) => Object.values(mibByCard).reduce((n, v) => n + v, 0)
 
-// The newest step may not have been measured yet: it is still what the one before was.
 function fillLast(values) {
   if (values?.length > 1 && values.at(-1) == null) return [...values.slice(0, -1), values.at(-2)]
   return values
 }
 
-// The runs of steps for which `on(step)` holds, as [first, after last].
 function stretches(steps, on) {
   const out = []
   for (let i = 0; i < steps; i++) {
@@ -69,7 +63,6 @@ export function model(t, jobs, nowSec, hours) {
     vram: total(p.vram_mib), ram: p.ram_mib, cpu: p.cpu_milli / 1000,
   }))
 
-  // What ran when. Jobs are known exactly, everything else by its samples.
   const runs = jobs.filter((j) => j.started_at && (j.ended_at ?? nowSec) > from).map((j) => {
     const live = !ENDED.includes(j.state)
     const seen = live ? now.find((p) => p.job?.id === j.id) : null
@@ -102,7 +95,6 @@ export function model(t, jobs, nowSec, hours) {
   }
   runs.sort((a, b) => b.start - a.start)
 
-  // Bottom to top: what is outside vramd, servers, jobs.
   const order = ['other', 'outside', 'service', 'job']
   const bands = programs.map((p) => ({ ...p, color: color(p) }))
     .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.name.localeCompare(b.name))
@@ -112,7 +104,6 @@ export function model(t, jobs, nowSec, hours) {
 export function useTimeline(hours, nowSec) {
   const timeline = usePoll(`timeline?hours=${hours}`, 30000)
   const recent = usePoll('jobs?limit=200', 5000)
-  // A job can run for longer than the newest 200 take.
   const running = usePoll('jobs?state=running&limit=200', 3000)
   const data = useMemo(() => {
     if (!timeline.data || !recent.data || !running.data) return null
@@ -124,7 +115,6 @@ export function useTimeline(hours, nowSec) {
   return { ...timeline, data, error: failed?.error ?? null, updatedAt: (failed ?? timeline).updatedAt, retrying: Boolean(failed?.retrying), refresh, running }
 }
 
-// Puts what overlaps in time on rows of its own.
 export function rows(runs) {
   const ends = []
   const placed = [...runs].sort((a, b) => a.start - b.start).map((run) => {
@@ -136,8 +126,6 @@ export function rows(runs) {
   return { placed, count: Math.max(ends.length, 1) }
 }
 
-// The outlines of a stacked area chart in a box of 1000 x 100, from the back to the front: each reaches
-// down to the axis, so that no gaps show between them.
 export function areas(m, values, max, until = m.nowSec) {
   const x = (i) => (Math.max(0, Math.min(m.since + i * m.step, until) - m.from) / (until - m.from) * 1000).toFixed(1)
   const sum = new Array(m.steps).fill(0)
@@ -158,7 +146,6 @@ export function areas(m, values, max, until = m.nowSec) {
   return out
 }
 
-// Whole local hours between two times, as Unix seconds.
 export function hourMarks(from, to, every) {
   const at = new Date(from * 1000)
   at.setMinutes(0, 0, 0)

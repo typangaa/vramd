@@ -1,6 +1,3 @@
-//! What the machine has right now: GPUs from `nvidia-smi`, RAM and CPUs from the
-//! kernel. `VRAMD_FAKE_PROBE=file.json` replaces all of it (tests, CI).
-
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio::process::Command;
@@ -15,7 +12,6 @@ pub struct GpuInfo {
     pub free_mib: u64,
     #[serde(default)]
     pub util_pct: u32,
-    /// Absent when the card or its driver does not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_c: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,7 +23,6 @@ pub struct GpuProcess {
     pub uuid: String,
     pub pid: u32,
     pub used_mib: u64,
-    /// cgroup path of the process, to find which unit it belongs to.
     #[serde(default)]
     pub cgroup: String,
     #[serde(default)]
@@ -44,7 +39,6 @@ pub struct Snapshot {
     pub ram_total_mib: u64,
     pub ram_available_mib: u64,
     pub cpus: u32,
-    /// Why some or all cards could not be read. The rest is still good.
     #[serde(default)]
     pub error: Option<String>,
 }
@@ -64,7 +58,6 @@ pub async fn snapshot() -> Result<Snapshot> {
     };
     let query = "--query-gpu=index,uuid,name,memory.used,memory.free,utilization.gpu,temperature.gpu,power.draw";
     let csv = read(smi(&[query, CSV]).await);
-    // Graphics programs do not show up here; their memory still counts as not free.
     let mut processes = parse_processes(&read(
         smi(&["--query-compute-apps=gpu_uuid,pid,used_memory", CSV]).await,
     ));
@@ -93,8 +86,6 @@ pub async fn snapshot() -> Result<Snapshot> {
     })
 }
 
-/// The output, and why `nvidia-smi` failed if it did: it may still have listed
-/// the cards that work.
 async fn smi(args: &[&str]) -> Result<(String, Option<String>)> {
     let run = Command::new("nvidia-smi")
         .args(args)
@@ -111,8 +102,6 @@ async fn smi(args: &[&str]) -> Result<(String, Option<String>)> {
     Ok((text, failed))
 }
 
-/// MiB by pid and card, of graphics programs too. Only for people: a driver
-/// that cannot tell gives none.
 pub async fn on_cards() -> Vec<((u32, u32), u64)> {
     if std::env::var_os("VRAMD_FAKE_PROBE").is_some() {
         return Vec::new();
@@ -121,7 +110,6 @@ pub async fn on_cards() -> Vec<((u32, u32), u64)> {
     parse_pmon(&out.unwrap_or_default().0)
 }
 
-/// Lines of: card, pid, type, MiB, ...
 fn parse_pmon(text: &str) -> Vec<((u32, u32), u64)> {
     let row = |line: &str| {
         let f: Vec<&str> = line.split_whitespace().take(4).collect();
@@ -133,15 +121,12 @@ fn parse_pmon(text: &str) -> Vec<((u32, u32), u64)> {
     text.lines().filter_map(row).collect()
 }
 
-/// Locked file pages, at most: the kernel cannot take them back, and a control
-/// group counts them as page cache. Too rough to schedule by.
 pub fn locked_mib(pid: u32) -> u64 {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
     let mib = |key| meminfo_mib(&status, key).unwrap_or(0);
     mib("VmLck:").min(mib("RssFile:"))
 }
 
-/// Every card that can be read, and the first line that could not be.
 fn parse_gpus(csv: &str) -> (Vec<GpuInfo>, Option<String>) {
     let mut gpus = Vec::new();
     let mut error = None;
@@ -168,7 +153,6 @@ fn parse_gpu(line: &str) -> Option<GpuInfo> {
         total_mib: used.checked_add(free)?,
         free_mib: free,
         util_pct: util.parse().unwrap_or(0),
-        // "[N/A]" or "[Not Supported]" where there is no sensor.
         temp_c: temp.parse().ok(),
         power_w: power.parse::<f64>().ok().map(|w| w.round() as u32),
     })
@@ -200,16 +184,12 @@ pub(crate) fn cgroup_of(pid: u32) -> String {
         .unwrap_or_default()
 }
 
-/// A running program, by what anyone may read of it.
 pub struct Proc {
     pub pid: u32,
-    /// The file name it was started by; never its arguments.
     pub name: String,
     pub cgroup: String,
-    /// Since boot; with the pid it names this process and no later one.
     pub start: u64,
     pub cpu_ms: u64,
-    /// What only it holds, so that nothing is counted twice.
     pub ram_kib: u64,
 }
 
@@ -242,8 +222,6 @@ fn process(pid: u32) -> Option<Proc> {
     })
 }
 
-/// The file name in a command line, or `comm` where there is none. Some
-/// programs write their whole command line into the first argument.
 fn program(cmdline: &str, comm: &str) -> String {
     let path = cmdline.split(['\0', ' ']).next().unwrap_or_default();
     let name = path.rsplit('/').next().unwrap_or_default();

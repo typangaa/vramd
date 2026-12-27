@@ -35,7 +35,6 @@ const LLM_FULL: u64 = 16_000;
 const LLM_MIN: u64 = 6_000;
 const GRACE: u64 = 1;
 
-/// The job: records its start and end, then sleeps.
 const JOB: &str = r#"echo "S $VRAMD_JOB_ID $$ $(date +%s%N)" >> "$VS_LEDGER"
 if [ "$3" = stubborn ]; then trap '' TERM; else trap 'kill $p; echo "E $VRAMD_JOB_ID 143 $(date +%s%N)" >> "$VS_LEDGER"; exit 143' TERM; fi
 sleep "$1" & p=$!; wait $p
@@ -80,15 +79,14 @@ enum ProbeFault {
     Slow,
 }
 
-/// The fake machine.
 struct World {
     ext: [u64; 2],
     llm_size: u64,
+    other: [u64; 2],
     mood: Mood,
     probe: ProbeFault,
 }
 
-/// One live job as /proc shows it.
 #[derive(Debug, Clone)]
 struct Live {
     tok: String,
@@ -104,7 +102,6 @@ struct Live {
 
 struct Shared {
     dir: PathBuf,
-    /// The server is on the first one or both; the same size on each.
     llm_cards: usize,
     tag: String,
     unit: String,
@@ -113,9 +110,7 @@ struct Shared {
     live: Mutex<Vec<Live>>,
     violations: Mutex<Vec<String>>,
     stop: AtomicBool,
-    /// Bumped whenever the daemon is killed.
     generation: AtomicU64,
-    /// Probe files written so far.
     rounds: AtomicU64,
     started: Instant,
 }
@@ -124,7 +119,6 @@ impl Shared {
     fn violate(&self, what: String) {
         let at = self.started.elapsed().as_secs_f64();
         let mut v = self.violations.lock().unwrap();
-        // One of each kind is enough.
         let kind: String = what.chars().take(18).collect();
         if v.len() < 40 && !v.iter().any(|x| x.contains(&kind)) {
             eprintln!("VIOLATION at {at:.1}s: {what}");
@@ -133,7 +127,6 @@ impl Shared {
         }
     }
 
-    /// What was done when, to read a failed episode.
     fn event(&self, what: &str) {
         let path = self.dir.join("events");
         if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -164,7 +157,6 @@ fn ticks_of(pid: i32) -> Option<(char, i32, u64)> {
     Some((state, pgrp, start))
 }
 
-/// Every process that started after `since` and carries our tag.
 fn tagged(tag: &str, since: u64) -> Vec<(i32, i32, HashMap<String, String>)> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc").unwrap().flatten() {
@@ -231,13 +223,10 @@ fn live_jobs(tag: &str, since: u64) -> Vec<Live> {
     jobs.into_values().collect()
 }
 
-/// Writes what nvidia-smi and the kernel would say, and samples the invariants.
 fn monitor(shared: Arc<Shared>) {
     let since = ticks_of(std::process::id() as i32).unwrap().2;
-    // (when, external use), to allow the daemon a slightly old view.
     let mut ext_seen: Vec<(Instant, [u64; 2])> = Vec::new();
     let mut known: HashSet<(u64, i32)> = HashSet::new();
-    // Over-commit must be seen twice, as a scan is not atomic.
     let mut suspicious: HashSet<String> = HashSet::new();
     while !shared.stop.load(SeqCst) {
         let llm = shared.llm_up();
@@ -267,12 +256,10 @@ fn monitor(shared: Arc<Shared>) {
                 whole && (on.len() > 1 || server > 0),
                 &|| format!("whole card {card} shared, llm {server}: {on:?}"),
             );
-            // A server's size is what it takes: it may use the headroom.
             let room = if server > 0 { 0 } else { ROOM_VRAM };
             check(format!("v{card}"), sum + server > CARD - room, &|| {
                 format!("VRAM over-committed on {card}: llm {server} + jobs {sum}: {on:?}")
             });
-            // External use as old as the daemon's view may be.
             let low = ext_seen.iter().map(|(_, e)| e[card]).min().unwrap_or(0);
             for j in &on {
                 if !known.contains(&(j.job, j.pgrp)) && j.vram > 0 {
@@ -320,7 +307,6 @@ fn monitor(shared: Arc<Shared>) {
         known = jobs.iter().map(|j| (j.job, j.pgrp)).collect();
         *shared.live.lock().unwrap() = jobs.clone();
 
-        // The probe file: external use, the server and what jobs allocated.
         let mut free = [CARD - ext[0], CARD - ext[1]];
         let mut processes = Vec::new();
         if llm {
@@ -332,14 +318,15 @@ fn monitor(shared: Arc<Shared>) {
                 ));
             }
         }
+        let mut other = ext;
         for j in &jobs {
             let kind = if j.job % 2 == 0 { "service" } else { "scope" };
             let prefix = if j.job % 2 == 0 { "job" } else { "run" };
             for &card in &j.cards {
-                // Some jobs have allocated some of what they asked for.
                 let used = (j.vram * (j.job % 3) / 2).min(free[card]);
                 if used > 0 {
                     free[card] -= used;
+                    other[card] += used;
                     processes.push(format!(
                         r#"{{"uuid":"GPU-{card}","pid":2,"used_mib":{used},"cgroup":"/x/vramd-{prefix}-{}.{kind}"}}"#,
                         j.job
@@ -359,6 +346,7 @@ fn monitor(shared: Arc<Shared>) {
             gpu(1),
             processes.join(",")
         );
+        shared.world.lock().unwrap().other = other;
         put_probe(&shared.dir, fault, &text);
         shared.rounds.fetch_add(1, SeqCst);
         std::thread::sleep(Duration::from_millis(40));
@@ -370,7 +358,6 @@ fn put_probe(dir: &Path, fault: ProbeFault, text: &str) {
     let tmp = dir.join("probe.tmp");
     let fifo = std::fs::metadata(&path)
         .is_ok_and(|m| std::os::unix::fs::FileTypeExt::is_fifo(&m.file_type()));
-    // Opened both ways a FIFO never blocks, and frees every reader waiting.
     let hand = || {
         let mut f = std::fs::OpenOptions::new()
             .read(true)
@@ -382,7 +369,6 @@ fn put_probe(dir: &Path, fault: ProbeFault, text: &str) {
     };
     match fault {
         ProbeFault::Slow if fifo => {
-            // Answer a reader that has waited.
             std::thread::sleep(Duration::from_millis(700));
             let f = hand();
             std::thread::sleep(Duration::from_millis(20));
@@ -401,7 +387,6 @@ fn put_probe(dir: &Path, fault: ProbeFault, text: &str) {
                 _ => text,
             };
             std::fs::write(&tmp, new).unwrap();
-            // Held over the change, so no reader is left in the old FIFO.
             let old = fifo.then(hand).flatten();
             if fault == ProbeFault::Missing {
                 let _ = std::fs::remove_file(&path);
@@ -414,7 +399,6 @@ fn put_probe(dir: &Path, fault: ProbeFault, text: &str) {
     }
 }
 
-/// A server that answers health while `llm.up` exists and resizes as told.
 fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
     for stream in listener.incoming().flatten() {
         if shared.stop.load(SeqCst) {
@@ -426,7 +410,6 @@ fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
             let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
             let mut buf = [0; 8192];
             let mut len = 0;
-            // Head, then as much body as it announces.
             let text = loop {
                 let n = stream.read(&mut buf[len..]).unwrap_or(0);
                 len += n;
@@ -463,10 +446,11 @@ fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
                     Mood::Hangs => return std::thread::sleep(Duration::from_secs(40)),
                     Mood::Lies => {}
                     Mood::Works => {
-                        let next = json["reserve_mib"].as_u64().map_or(LLM_FULL, |free| {
-                            CARD.saturating_sub(free).clamp(LLM_MIN, LLM_FULL)
+                        let mut world = shared.world.lock().unwrap();
+                        let other = *world.other[..shared.llm_cards].iter().min().unwrap();
+                        world.llm_size = json["reserve_mib"].as_u64().map_or(LLM_FULL, |free| {
+                            CARD.saturating_sub(other + free).clamp(LLM_MIN, LLM_FULL)
                         });
-                        shared.world.lock().unwrap().llm_size = next;
                     }
                 }
             } else if text.contains("/v1/slow") {
@@ -475,7 +459,6 @@ fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
                     return;
                 }
             }
-            // nvidia-smi shows what a server holds by the time it answers.
             let seen = shared.rounds.load(SeqCst);
             while shared.rounds.load(SeqCst) < seen + 2 && !shared.stop.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -488,7 +471,6 @@ fn llm_server(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-/// One request on the control socket: status code, body and how long it took.
 fn api(sock: &Path, method: &str, path: &str) -> Option<(u16, String, Duration)> {
     let start = Instant::now();
     let mut s = UnixStream::connect(sock).ok()?;
@@ -499,16 +481,13 @@ fn api(sock: &Path, method: &str, path: &str) -> Option<(u16, String, Duration)>
     s.read_to_string(&mut out).ok()?;
     let code = out.split(' ').nth(1)?.parse().ok()?;
     let body = out.split_once("\r\n\r\n")?.1.to_string();
-    // Chunked bodies: the JSON is what lies between the braces.
     Some((code, body, start.elapsed()))
 }
 
-/// The JSON object in a chunked body.
 fn parse(body: &str) -> Option<Value> {
     serde_json::from_str(&body[body.find('{')?..=body.rfind('}')?]).ok()
 }
 
-/// The history, every page of it.
 fn history(sock: &Path) -> Option<BTreeMap<u64, Value>> {
     let mut all = BTreeMap::new();
     let mut before = u64::MAX >> 1;
@@ -539,7 +518,6 @@ struct Sub {
     time: bool,
     after: Vec<(bool, u64)>,
     cancelled: bool,
-    /// The daemon died before it could record that it was stopping this job.
     unrecorded: bool,
     interactive: bool,
     canary: bool,
@@ -559,7 +537,6 @@ fn wall_ns() -> u128 {
     since.unwrap().as_nanos()
 }
 
-/// Seconds the machine has spent suspended since it booted.
 fn suspended_s() -> i64 {
     let read = |clock| {
         let mut t = libc::timespec {
@@ -610,7 +587,6 @@ struct Episode {
     ext_until: Option<Instant>,
     mood_until: Option<Instant>,
     drained: Option<(usize, Instant)>,
-    /// Since when, until the first try to unpark it.
     parked: BTreeMap<u64, Option<u128>>,
 }
 
@@ -668,7 +644,6 @@ fn set_fsize(pid: u32, limit: u64) {
     }
 }
 
-/// CPU seconds of a process so far.
 fn cpu_s(pid: u32) -> f64 {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
     let fields: Vec<&str> = stat
@@ -700,7 +675,6 @@ impl Episode {
         let tag = format!("{}-{seed}", std::process::id());
         std::fs::create_dir_all(dir.join("state")).unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        // Unit names are built from ids: keep parallel daemons apart.
         let floor =
             10_000_000 + (std::process::id() as u64 % 9_000) * 100_000 + (seed % 100) * 1_000;
         std::fs::write(dir.join("state/last_id"), floor.to_string()).unwrap();
@@ -709,7 +683,6 @@ impl Episode {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().to_string()
         };
-        // Bound first, or it could be given the port meant for `listen`.
         let backend = TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = free_port();
         let backend_addr = backend.local_addr().unwrap().to_string();
@@ -758,6 +731,7 @@ impl Episode {
             world: Mutex::new(World {
                 ext: [0, 0],
                 llm_size: LLM_FULL,
+                other: [0; 2],
                 mood: Mood::Works,
                 probe: ProbeFault::None,
             }),
@@ -829,7 +803,6 @@ impl Episode {
         c
     }
 
-    /// Random resource flags, and what the job script is told about them.
     fn resources(&mut self, c: &mut Command) -> Vec<String> {
         let r = &mut self.rng;
         let mut flags: Vec<String> = Vec::new();
@@ -927,7 +900,6 @@ impl Episode {
         }
     }
 
-    /// `vramd run` or `vramd hold`, in a process group of their own.
     fn attach(&mut self, totals: &mut Totals) {
         if self.attached.len() >= 6 {
             return;
@@ -957,7 +929,6 @@ impl Episode {
                 flags.push("--preemptible".into());
             }
             let mut job = self.job_args();
-            // Without systemd only the command itself can be signalled.
             *job.last_mut().unwrap() = "polite".into();
             c.arg("run").args(&flags).args(&job);
         }
@@ -1001,7 +972,6 @@ impl Episode {
             if a.child.try_wait().unwrap().is_some() {
                 continue;
             }
-            // A bare hold runs until told; others sometimes lose their client.
             let old = a.born.elapsed() > a.life;
             let slow = a.born.elapsed() > Duration::from_secs(40);
             if (all && a.bare_hold) || (old && (a.bare_hold || self.rng.chance(1))) || slow {
@@ -1038,10 +1008,8 @@ impl Episode {
             self.gate_log.clone(),
         );
         let path = if self.rng.chance(40) { "slow" } else { "x" };
-        // Those that only look are not waited for.
         let method = if self.rng.chance(25) { "GET" } else { "POST" };
         let impatient = self.rng.chance(10);
-        // Read here: by the time the thread runs, a kill may have begun.
         let generation = shared.generation.load(SeqCst);
         self.requests.push(std::thread::spawn(move || {
             let start = Instant::now();
@@ -1066,11 +1034,9 @@ impl Episode {
                         shared.violate(format!("gate answered {c}"));
                     }
                 }
-                // Killing the daemon drops its connections.
                 None if impatient || shared.generation.load(SeqCst) != generation => {}
                 None if shared.stop.load(SeqCst) => {}
                 None => {
-                    // Refused because the daemon is down or not yet listening.
                     let refused = sent
                         .as_ref()
                         .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused);
@@ -1088,7 +1054,6 @@ impl Episode {
     fn kill_daemon(&mut self, totals: &mut Totals) {
         totals.kills += 1;
         self.shared.event("kill daemon");
-        // What it cannot write dies with it, and only it can say what that is.
         let status = api(&self.sock(), "GET", "/v1/status").and_then(|s| parse(&s.1));
         let status = status.unwrap_or_default();
         let error = status["error"].as_str().unwrap_or_default();
@@ -1117,7 +1082,6 @@ impl Episode {
 
     fn cancel(&mut self, id: u64, totals: &mut Totals) {
         if let Some((code, _, _)) = api(&self.sock(), "DELETE", &format!("/v1/jobs/{id}")) {
-            // Refused because it cannot be recorded still cancels.
             if let Some(sub) = self.acked.get_mut(&id) {
                 sub.cancelled = true;
             }
@@ -1132,14 +1096,12 @@ impl Episode {
         c.output().unwrap()
     }
 
-    /// Change or park a job that may be queued.
     fn change(&mut self, id: u64, totals: &mut Totals) {
         let done = match self.rng.below(4) {
             0 => {
                 let Some(sub) = self.acked.get_mut(&id) else {
                     return;
                 };
-                // Also if the daemon dies before it can say so.
                 sub.time = true;
                 self.edit(id, &["edit", "--time", "3s"]).status.success()
             }
@@ -1151,7 +1113,6 @@ impl Episode {
             _ => {
                 let done = self.edit(id, &["park"]).status.success();
                 self.shared.event(&format!("park {id}: {done}"));
-                // Without an answer it may be parked, or have started.
                 self.parked.insert(id, done.then(wall_ns));
                 done
             }
@@ -1159,7 +1120,6 @@ impl Episode {
         totals.changes += u64::from(done);
     }
 
-    /// None may have started since it was parked.
     fn unpark(&mut self) {
         let ledger = std::fs::read_to_string(self.shared.dir.join("ledger")).unwrap_or_default();
         for (id, since) in std::mem::take(&mut self.parked) {
@@ -1171,7 +1131,6 @@ impl Episode {
                     .violate(format!("job {id} started while parked"));
             }
             let out = self.edit(id, &["unpark"]);
-            // It started or ended after all.
             let over = String::from_utf8_lossy(&out.stderr).contains("already");
             if !out.status.success() && !over {
                 self.parked.insert(id, None);
@@ -1242,7 +1201,6 @@ impl Episode {
                         .args(["drain", &card.to_string()])
                         .output()
                         .unwrap();
-                    // Drained even if the daemon died before it could say so.
                     let _ = out;
                     self.drained = Some((card, soon(self.rng.below(2_500)).unwrap()));
                 }
@@ -1253,7 +1211,6 @@ impl Episode {
                 self.mood_until = soon(self.rng.below(6_000));
             }
             78..=79 => {
-                // The server crashes.
                 if !self.shared.systemd {
                     let pid = self
                         .shared
@@ -1318,7 +1275,6 @@ impl Episode {
         totals.max_rss_mib = totals.max_rss_mib.max(rss);
     }
 
-    /// A small job on one card, in the middle of the queue's order.
     fn submit_plain(&mut self, flags: &[&str], vram: u64) -> Option<u64> {
         self.token += 1;
         let mut c = self.command();
@@ -1350,7 +1306,6 @@ impl Episode {
         Some(id)
     }
 
-    /// Waits while jobs keep ending; false once none has for `patience`.
     fn wait_progress(&mut self, what: &str, mut done: impl FnMut(&mut Self) -> bool) -> bool {
         let mut fewest = usize::MAX;
         let mut since = Instant::now();
@@ -1377,8 +1332,6 @@ impl Episode {
         }
     }
 
-    /// With no more faults, a job wanting both cards must get them before the
-    /// small ones that arrive after it.
     fn starvation(&mut self, totals: &mut Totals) {
         self.expire(true);
         let Some(id) = self.submit_plain(&["--gpus", "2"], 23_000) else {
@@ -1418,7 +1371,6 @@ impl Episode {
         }
     }
 
-    /// Lift every fault, wait for the queue to empty and check what remains.
     fn settle(&mut self) {
         let ended = self.wait_progress("never ends", |ep| {
             ep.attached.is_empty() && ep.unfinished().is_some_and(|l| l.is_empty())
@@ -1435,7 +1387,6 @@ impl Episode {
             return self.shared.violate("no history".into());
         };
         let ledger = std::fs::read_to_string(self.shared.dir.join("ledger")).unwrap_or_default();
-        // Per job: start times, and (end time, code).
         let mut starts: BTreeMap<u64, Vec<u128>> = BTreeMap::new();
         let mut ends: BTreeMap<u64, Vec<(u128, i32)>> = BTreeMap::new();
         for line in ledger.lines() {
@@ -1462,7 +1413,6 @@ impl Episode {
             let detail = r["detail"].as_str().unwrap_or("");
             let kind = r["kind"].as_str().unwrap_or("");
             let ran = starts.get(&id).map_or(0, Vec::len);
-            // The end of the last run, if that run recorded one.
             let last_start = starts.get(&id).and_then(|v| v.iter().max().copied());
             let code = ends
                 .get(&id)
@@ -1488,8 +1438,6 @@ impl Episode {
                     } else if detail.starts_with("client went away") {
                         kind != "submit"
                     } else {
-                        // Its own writes, or the daemon's, hit the full disk: nobody
-                        // can know.
                         let exit = self.shared.dir.join(format!("state/jobs/{id}.exit"));
                         let exit = std::fs::metadata(exit).map(|m| m.len());
                         detail == "killed" && (exit.is_ok_and(|len| len == 0) || sub.unrecorded)
@@ -1532,7 +1480,6 @@ impl Episode {
         }
     }
 
-    /// 1,000 queued jobs: answers stay fast and waiting costs next to nothing.
     fn big_queue(&mut self, totals: &mut Totals) {
         let idle = |pid| {
             let before = cpu_s(pid);
@@ -1543,7 +1490,6 @@ impl Episode {
         let (fds, threads, _) = footprint(self.daemon.id());
         let empty = idle(self.daemon.id());
         totals.idle_cpu_pct.push(empty);
-        // Running work leaves no residue.
         if fds > 40 || threads > 100 {
             self.shared
                 .violate(format!("leak: {fds} fds, {threads} threads when idle"));
@@ -1591,8 +1537,6 @@ impl Episode {
         self.shared.stop.store(true, SeqCst);
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
-        // Every fake server of this episode: a killed daemon can leave a
-        // start running beside the next one, so the pid file may miss some.
         for entry in std::fs::read_dir("/proc").unwrap().flatten() {
             let Some(pid) = entry
                 .file_name()
@@ -1615,7 +1559,6 @@ impl Episode {
             let _ = a.child.wait();
         }
         std::thread::sleep(Duration::from_millis(500));
-        // Nothing of ours is left running.
         let since = ticks_of(std::process::id() as i32).unwrap().2;
         let left = tagged(&self.shared.tag, since);
         if !left.is_empty() {
@@ -1699,7 +1642,6 @@ fn soak() {
         }
         let violations = ep.finish(&mut totals);
         totals.episodes += 1;
-        // Wall and monotonic clocks part ways over a suspend: not counted.
         if !violations.is_empty() && suspended_s() > slept {
             let kept = dir.keep();
             eprintln!(
@@ -1741,7 +1683,6 @@ fn soak() {
             t.max_threads,
             t.max_rss_mib,
         );
-        // Bounded over a long run.
         t.status_ms.truncate(100_000);
         seed += 1;
     }

@@ -7,7 +7,10 @@ description: Protect an LLM gate with bearer keys, per-user request limits, and 
 `Authorization: Bearer KEY`, which OpenAI-style clients send; the header is not
 passed on. It is off by default in single-user mode and on in multi-user mode.
 Without keys the gate refuses browser requests from pages of other sites (by
-`Origin` and `Sec-Fetch-Site`); pages served from this machine still work.
+`Origin` and `Sec-Fetch-Site`); pages served from
+this machine, or by the server itself when opened by its IP address, still work.
+A page opened by another host name does not: such a name can be pointed at any
+machine.
 
 ```sh
 vramd key new         # prints the key once, its number on stderr; only its hash is stored (100 per user)

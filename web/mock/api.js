@@ -1,6 +1,3 @@
-// In-memory mock of site/src/content/docs/web-api.md for `npm run dev` and `vite preview`. Never part of the build.
-// Test hook: GET /api/_mock accepts reset, error, names (0 | 1), fail, no_gpus, no_services, no_jobs, no_usage, unmeasured,
-// unknown_vram, whole_card, extra_queued, extra_running.
 
 const now = () => Math.floor(Date.now() / 1000)
 const ENDED = ['done', 'failed', 'cancelled', 'timeout']
@@ -232,7 +229,6 @@ function buildStatus(names, st) {
   }
 }
 
-// What the mock's jobs, services and a few programs outside vramd would have measured.
 function buildTimeline(names, st, asked) {
   const hours = [6, 168].includes(asked) ? asked : 24
   const step = { 6: 120, 24: 300, 168: 1800 }[hours]

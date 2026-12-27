@@ -1,5 +1,4 @@
 # Per-user limits, quotas and time limits, and what why, usage, history and drain
-# tell each user, through the system daemon.
 trap sys_reset EXIT
 sys_config <<'TOML'
 [limits.user.bob]
@@ -12,7 +11,6 @@ interactive = false
 [limits.group.grp-a]
 max_gpus = 1
 TOML
-# refusal WHY USER ARGS...: a submission that is turned down with WHY.
 refusal() {
     local why=$1 user=$2 out
     shift 2
@@ -21,7 +19,6 @@ refusal() {
 }
 detail_has() { grep -qF "$2" <<<"$(sjob "$1" detail)"; }
 
-# bob's limits are bob's alone.
 refusal 'never fits: above your limit of 1 cards' bob --gpus 2
 refusal 'you may not submit interactive jobs' bob --no-gpu --class interactive
 refusal 'time limit above your maximum of 3600 s' bob --no-gpu --time 2h
@@ -37,12 +34,10 @@ refusal 'you already have 2 jobs queued' bob --no-gpu
 swait "$(ssubmit alice --no-gpu -- true)" done
 swait "$(ssubmit carol --no-gpu -- true)" done
 
-# The group limit binds alice, and not carol, who is not in it.
 refusal 'never fits: above your limit of 1 cards' alice --gpus 2
 wide=$(ssubmit carol --gpus 2 -- true)
 sys carol cancel "$wide"
 
-# why: her job, running or ended, is to bob as no job at all.
 grep -q "job $second: queued, waiting: at your limit" <<<"$(sys bob why "$second")" || fail "bob's why"
 grep -q "job $hers: running" <<<"$(sys alice why "$hers")" || fail "alice's why"
 grep -q "job $hers: running" <<<"$(sys carol why "$hers")" || fail "the admin's why"
@@ -54,20 +49,17 @@ same_as_none bob logs "$ended"
 same_as_none bob wait "$hers"
 same_as_none bob wait "$ended"
 timeout 30 runuser -u alice -- /usr/local/bin/vramd wait "$ended" || fail "alice cannot wait for her job"
-# Nor can he wait for it, which would tell him how it ends.
 for on in "$hers" "$ended" 99999; do
     out=$(ssubmit bob --no-gpu --after "ok:$on" -- true 2>&1) && fail "bob waits for job $on"
     grep -q 'no such job' <<<"$out" || fail "after $on: $out"
 done
 
-# history holds one's own jobs; an admin's holds all.
 owners() { sys "$1" history --json --limit 1000 | python3 -c 'import json,sys; print(*sorted({j["user"] for j in json.load(sys.stdin)}))'; }
 eq "bob's history" "$(owners bob)" bob
 eq "alice's history" "$(owners alice)" alice
 all=$(owners carol)
 [[ $all == *alice*bob* ]] || fail "the admin's history: $all"
 
-# usage likewise.
 sleep 2
 users() { sys "$1" usage | awk '{print $1}' | sort | xargs; }
 eq "bob's usage" "$(users bob)" bob
@@ -75,7 +67,6 @@ eq "alice's usage" "$(users alice)" alice
 all=$(users carol)
 [[ $all == *alice*bob* ]] || fail "the admin's usage: $all"
 
-# drain: for admins. Everyone may see that a card is drained, and why.
 sys carol cancel "$third"
 sys bob cancel "$second"
 sys bob cancel "$first"
@@ -100,7 +91,6 @@ eq "drained after a restart" "$(sjob "$drained" state)" queued
 sys carol undrain 1
 swait "$drained" done
 
-# A time limit ends the job: submitted with --time, attached, and by default.
 id=$(ssubmit alice --no-gpu --time 3s -- sleep 600)
 swait "$id" timeout
 grep -q '^time limit' <<<"$(sjob "$id" detail)" || fail "detail: $(sjob "$id" detail)"
@@ -118,10 +108,8 @@ id=$(ssubmit bob --no-gpu -- sleep 600)
 swait "$id" timeout
 swait "$(ssubmit alice --no-gpu -- sleep 5)" done
 
-# A spent card-hours quota holds bob's card jobs back, and only his.
 sys_config </dev/null
 swait "$(ssubmit bob --gpu 0 -- sleep 6)" done
-# 0.001 card-hours are 3.6 card-seconds; usage is worked out afresh at a start.
 sys_config <<'TOML'
 [limits.user.bob]
 gpu_hours = 0.001

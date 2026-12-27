@@ -1,19 +1,14 @@
-//! What system mode does differently: units run by the root helper are adopted
-//! into and reaped, and logs are read for their owner.
-
 use std::io::{Read, Seek};
 
 use super::*;
 use crate::helper::{Grant, UnitKind, LOG_DIR};
 use crate::runner::unreachable;
 
-/// One read of a log.
 pub const CHUNK: u32 = 1 << 16;
 
 const DEVICES_EVERY: Duration = Duration::from_secs(5);
 const REAP_RETRY: Duration = Duration::from_secs(60);
 
-/// Where the output of submitted job `id` of user `uid` goes.
 pub(super) fn log_file(system: bool, dir: &Path, id: u64, uid: u32) -> PathBuf {
     match system {
         true => Path::new(LOG_DIR).join(format!("{id}.{uid}.log")),
@@ -21,14 +16,10 @@ pub(super) fn log_file(system: bool, dir: &Path, id: u64, uid: u32) -> PathBuf {
     }
 }
 
-/// Whether process `pid` has been moved into `unit`.
 pub(super) fn in_unit(pid: i32, unit: &str) -> bool {
     probe::cgroup_of(pid as u32) == format!("/vramd.slice/{unit}")
 }
 
-/// Whether a process with this cgroup path belongs to `unit`. In system mode
-/// only the helper's own slice counts: a user manager could run a unit of the
-/// same name.
 pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
     if !system {
         return cgroup.split('/').any(|part| part == unit);
@@ -40,14 +31,12 @@ pub(super) fn in_group(cgroup: &str, unit: &str, system: bool) -> bool {
 }
 
 impl Daemon {
-    /// Tells the control groups of a job's `unit`.
     pub(super) fn of_job<'a>(&self, unit: &'a str) -> impl Fn(&str) -> bool + 'a {
         let system = self.system;
         move |group| in_group(group, unit, system)
     }
 }
 
-/// The control group of the unit that `cgroup` is in.
 pub(super) fn group_of<'a>(cgroup: &'a str, unit: &str) -> Option<&'a str> {
     let mut parts = cgroup.split('/');
     parts.find(|part| *part == unit)?;
@@ -55,7 +44,6 @@ pub(super) fn group_of<'a>(cgroup: &'a str, unit: &str) -> Option<&'a str> {
     Some(&cgroup[..cgroup.len() - below])
 }
 
-/// What a granted job is told about its cards. A CPU-only job must not see any.
 pub(super) fn granted(rec: &store::Job, unit: String, adopted: bool) -> Event {
     Event::Granted(crate::proto::Grant {
         unit,
@@ -94,9 +82,7 @@ pub(super) fn lease_cards<'a>(
 }
 
 impl Daemon {
-    /// Tell the helper who holds which card when that changed or it has been a
-    /// while (system mode). A failure only shows in `status`.
-    pub(super) async fn sync_devices(&self) {
+    pub(super) async fn sync_devices(&self) -> bool {
         let mut last = self.devices.lock().await;
         let cards = {
             let inner = self.lock();
@@ -104,13 +90,15 @@ impl Daemon {
             lease_cards(held.map(|j| (j.rec.uid, &j.rec.gpu_uuids[..])))
         };
         if matches!(&*last, Some((old, at)) if *old == cards && at.elapsed() < DEVICES_EVERY) {
-            return;
+            return true;
         }
         *last = None;
-        match self.runner.devices(cards.clone()).await {
-            Ok(()) => *last = Some((cards, Instant::now())),
-            Err(e) => self.lock().error = Some(format!("card access: {e:#}")),
+        let done = self.runner.devices(cards.clone()).await;
+        self.lock().no_access = done.as_ref().err().map(|e| format!("card access: {e:#}"));
+        if done.is_ok() {
+            *last = Some((cards, Instant::now()));
         }
+        done.is_ok()
     }
 
     pub(super) fn log_path(&self, id: u64, uid: u32) -> PathBuf {
@@ -125,7 +113,6 @@ impl Daemon {
         meta.map_or(0, |m| m.len())
     }
 
-    /// Put a granted client into its scope, and only then tell it to go on.
     pub(super) async fn adopt_job(self: Arc<Self>, id: u64) {
         let Some((rec, unit)) = self.lock().jobs.get(&id).map(|j| (j.rec.clone(), j.unit())) else {
             return;
@@ -137,8 +124,11 @@ impl Daemon {
         };
         let bare = rec.ask.kind == Kind::Hold && rec.ask.cmd.is_empty();
         let pid = rec.client.map_or(0, |c| c.pid);
-        self.sync_devices().await;
-        let result = self.runner.adopt(id, rec.uid, pid, grant, bare).await;
+        let access = self.sync_devices().await || rec.gpu_uuids.is_empty();
+        let result = match access {
+            true => self.runner.adopt(id, rec.uid, pid, grant, bare).await,
+            false => Ok(()),
+        };
         let mut inner = self.lock();
         let Some(job) = inner.jobs.get_mut(&id) else {
             return;
@@ -147,6 +137,7 @@ impl Daemon {
             return;
         }
         match result {
+            _ if !access => job.requeue(NO_ACCESS),
             Ok(()) => job.send(granted(&job.rec, unit, true)),
             Err(e) if unreachable(&e) => {
                 job.requeue("waiting: the helper is down");
@@ -161,15 +152,12 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    /// Forget the units of jobs whose end is on disk, killing what is left in
-    /// them. A unit that is not gone yet is listed again and tried again.
     pub(super) fn sweep(self: &Arc<Self>, inner: &mut Inner, units: &HashMap<String, Usage>) {
         for unit in units.keys() {
             let Some((id, kind)) = UnitKind::parse(unit) else {
                 continue;
             };
             let over = match inner.jobs.get(&id) {
-                // Queued again: the unit of its last run has to go first.
                 Some(j) => j.rec.state == State::Queued && j.saved.0 == State::Queued,
                 None => match inner.store.job(id) {
                     Ok(Some(rec)) => rec.state.ended(),
@@ -179,7 +167,6 @@ impl Daemon {
                     }
                 },
             };
-            // An absent unit is only listed for a job that was asked about.
             if over && inner.reaping.insert(id) {
                 self.spawn_reap(id, kind);
             }
@@ -191,15 +178,12 @@ impl Daemon {
         tokio::spawn(async move {
             if let Err(e) = daemon.runner.reap(id, kind).await {
                 eprintln!("vramd: cannot reap job {id} yet: {e:#}");
-                // Each try costs the helper seconds: a stuck unit is not retried at once.
                 tokio::time::sleep(REAP_RETRY).await;
             }
             daemon.lock().reaping.remove(&id);
         });
     }
 
-    /// The next piece of a submitted job's log from `offset`, where the one
-    /// after starts, and whether the job had ended before this was read.
     pub async fn log(&self, who: &Caller, id: u64, offset: u64) -> Result<(Vec<u8>, u64, bool)> {
         let rec = self.lock().record(who, id)?;
         if rec.ask.kind != Kind::Submit {
@@ -208,7 +192,6 @@ impl Daemon {
         let ended = rec.state.ended();
         let (start, data) = if self.system {
             match self.runner.log(id, rec.uid, offset, CHUNK).await {
-                // Not started yet.
                 Err(e) if e.to_string().contains("No such file") => (offset, Vec::new()),
                 read => read?,
             }
@@ -229,7 +212,6 @@ impl Daemon {
 mod tests {
     use super::*;
 
-    /// A daemon in system mode that never asks its helper, with one service.
     fn system_daemon(dir: &Path) -> Arc<Daemon> {
         let config = "[daemon]\ndashboard = ''\n[[service]]\nname = 'llm'\ngpus = [0]\n\
                       vram = '20000M'\nlisten = '127.0.0.1:1'\nbackend = '127.0.0.1:2'\n\
@@ -274,7 +256,6 @@ mod tests {
         let limits = daemon.config().limits.resolve("u", &[]);
         inner.limits.insert(1000, limits);
         assert_eq!(daemon.waiters(&inner, &HashMap::new()).len(), 1);
-        // A tick's unit list may no longer name it while a second reap runs.
         inner.reaping.insert(id);
         assert!(daemon.waiters(&inner, &HashMap::new()).is_empty());
     }
@@ -354,7 +335,6 @@ mod tests {
                 format!(r#"{{"verb":"unlog","logs":[[{id},1000]]}}"#)
             );
             assert!(kept(), "forgotten before its log was gone");
-            // Not asked again while this is under way.
             assert!(daemon.lock().prune_at > Instant::now());
             stream
                 .write_all(format!("{reply}\n").as_bytes())
@@ -390,7 +370,6 @@ mod tests {
         let unit = "vramd-job-5.service";
         assert!(in_group("/vramd.slice/vramd-job-5.service", unit, true));
         assert!(in_group("/vramd.slice/vramd-job-5.service/sub", unit, true));
-        // A user manager can run a unit of the same name.
         let user = "/user.slice/user-1000.slice/user@1000.service/app.slice/vramd-job-5.service";
         assert!(!in_group(user, unit, true));
         assert!(in_group(user, unit, false));

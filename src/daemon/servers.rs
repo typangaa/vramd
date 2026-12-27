@@ -1,55 +1,31 @@
-//! The configured LLM servers: starting, draining, stopping and watching them.
-
 use super::*;
 use crate::sched::RESIZE_MARGIN_MIB;
 
 pub(super) struct Server {
     pub cfg: Service,
     pub handle: Arc<Handle>,
-    /// Was running when the last probe began.
     pub settled: bool,
-    /// Holds its cards.
     pub active: bool,
-    /// A start or stop command is running.
     pub busy: bool,
     pub drain_since: Option<Instant>,
-    /// Cards that `drain --preempt` wants it off.
     pub evict: BTreeSet<u32>,
     pub retry_at: Option<Instant>,
     pub detail: String,
-    /// Who it last made room for. It must not jump back ahead of a job.
     pub yielded_to: Option<u64>,
-    /// Not to be asked to leave until then: stopping it failed.
     pub keep_until: Option<Instant>,
     pub failed_checks: u32,
-    /// We stopped it. A health check that still answers (a slow shutdown) is
-    /// then no reason to think it is back.
     pub stopped_by_us: bool,
-    /// Its unit was seen to be down since we last had reason to doubt it
-    /// (see also `Inner::settling`).
     pub known: bool,
-    /// The size it was last told to have on each card; also on disk.
     pub shrunk: Option<u64>,
-    /// Not measured since we started, or since it last failed a health check. It
-    /// may have restarted meanwhile, at full size, and still be loading.
     pub unsure: bool,
-    /// The size a resize under way is heading for; `vram` restores.
     pub resizing: Option<u64>,
-    /// When the last resize ended: an older snapshot no longer holds.
     pub resized_at: Option<Instant>,
-    /// A shrink failed: stop it instead until it has been restarted.
     pub rigid: bool,
-    /// Resizes that failed or found it busy, in a row.
     pub fails: u32,
-    /// Until then a batch job does not hold up requests to shrink it, and
-    /// waits for a moment without any.
     pub hold_after: Option<Instant>,
-    /// Where its unit lives: see `home`.
     pub home: Option<String>,
 }
 
-/// What the control group of a service's unit starts with; `None` for a system
-/// unit, which is anywhere but below a user. Any user may run a unit of that name.
 pub(super) fn home(system: bool, cfg: &Service) -> Option<String> {
     match &cfg.control {
         Control::Systemd { user: None, .. } if system => None,
@@ -64,7 +40,6 @@ pub(super) fn home(system: bool, cfg: &Service) -> Option<String> {
 }
 
 impl Server {
-    /// Whether a process with this control group is its own.
     pub fn owns(&self, cgroup: &str) -> bool {
         let at_home = match &self.home {
             Some(home) => cgroup.starts_with(home),
@@ -84,24 +59,20 @@ impl Server {
         elastic::measure(snap, |group| self.owns(group), &self.cfg.gpus)
     }
 
-    /// A probe is about to start: is it up from here on?
     pub fn before_probe(&mut self) {
         let sick = self.unsure && self.failed_checks > 0;
         self.settled = self.handle.state() == Svc::Running && !sick;
     }
 
-    /// Its size is known once it was up for a whole probe that found it.
     pub fn look(&mut self, snap: &Snapshot) {
         self.unsure &= !self.settled || self.measure(snap).is_none();
     }
 
-    /// Drain it for job `waiter`; `drain` stops it once its requests are done.
     pub fn make_room(&mut self, waiter: u64) {
         (self.drain_since, self.yielded_to) = (Some(Instant::now()), Some(waiter));
         self.handle.set_state(Svc::Draining);
     }
 
-    /// What it is charged on each card: once shrunk, the most measured on any.
     pub fn size(&self, snap: &Snapshot) -> u64 {
         let full = self.cfg.vram;
         match self.shrunk {
@@ -112,13 +83,11 @@ impl Server {
         }
     }
 
-    /// `None` unless it can be resized now.
     pub fn elastic(&self) -> Option<Elastic> {
         let full_mib = self.cfg.vram;
         let min = self.cfg.min_vram?;
         let waiting = self.resizing.is_none() && self.retry_at.is_some_and(|t| t > Instant::now());
         (self.active && !waiting).then_some(Elastic {
-            // Still growable, but never shrunk again.
             min_mib: if self.rigid { full_mib } else { min },
             full_mib,
             pending: self.resizing,
@@ -127,8 +96,6 @@ impl Server {
 }
 
 impl Daemon {
-    /// Stop draining servers once their requests have finished, and begin with
-    /// those that have to leave a drained card.
     pub(super) fn drain(self: &Arc<Self>, inner: &mut Inner) {
         let wanted: BTreeSet<u64> = inner
             .jobs
@@ -146,18 +113,15 @@ impl Daemon {
             .collect();
         for (i, s) in inner.servers.iter_mut().enumerate() {
             let evict = !s.evict.is_empty();
-            if evict && s.active && !s.busy && s.handle.state() == Svc::Running {
-                // Not at once again after a stop that failed.
-                if s.keep_until.is_none_or(|t| t <= Instant::now()) {
-                    s.drain_since = Some(Instant::now());
-                    s.handle.set_state(Svc::Draining);
-                }
+            let kept = s.keep_until.is_some_and(|t| t > Instant::now());
+            if evict && s.active && !s.busy && !kept && s.handle.state() == Svc::Running {
+                s.drain_since = Some(Instant::now());
+                s.handle.set_state(Svc::Draining);
             }
             if !s.active || s.busy || s.handle.state() != Svc::Draining {
                 continue;
             }
             if !evict && !s.yielded_to.is_some_and(|w| wanted.contains(&w)) {
-                // Whoever it was making room for has given up.
                 s.yielded_to = None;
                 s.handle.set_state(Svc::Running);
                 continue;
@@ -171,8 +135,6 @@ impl Daemon {
         }
     }
 
-    /// Run the stop command, each try bounded, until it works or the server
-    /// turns out to answer still. Returns that last, and what went wrong.
     async fn stop_command(&self, index: usize, cfg: &Service) -> (bool, Option<String>) {
         let limit = Duration::from_secs(cfg.start_timeout_s);
         let mut error = String::new();
@@ -192,12 +154,12 @@ impl Daemon {
             }
             tokio::time::sleep(TICK).await;
         }
-        (false, Some(error))
+        let up = self.units(Duration::ZERO).await.get(&cfg.name) == Some(&true);
+        (up, Some(error))
     }
 
     pub(super) fn spawn_start(self: &Arc<Self>, index: usize, s: &mut Server, launch: bool) {
         if launch {
-            // At full size from now on, even if it died shrunk while we were away.
             self.forget_shrink(s);
         }
         (s.active, s.busy) = (true, true);
@@ -220,7 +182,6 @@ impl Daemon {
         s.handle.set_state(Svc::Stopped);
     }
 
-    /// Its size is no longer known to be small, nor its resizing in doubt.
     fn forget_shrink(&self, s: &mut Server) {
         let _ = std::fs::remove_file(self.dir.join(shrunk_marker(&s.cfg.name)));
         (s.shrunk, s.rigid, s.fails, s.hold_after) = (None, false, 0, None);
@@ -228,7 +189,6 @@ impl Daemon {
 
     async fn stop_server(self: Arc<Self>, index: usize) {
         let cfg = self.lock().servers[index].cfg.clone();
-        // A failed stop of a server that is gone anyway is a stop.
         let (still_up, error) = self.stop_command(index, &cfg).await;
         let mut inner = self.lock();
         let s = &mut inner.servers[index];
@@ -249,7 +209,6 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    /// Resize a running server to `target`; its full size restores it.
     pub(super) fn begin_resize(
         self: &Arc<Self>,
         index: usize,
@@ -259,7 +218,6 @@ impl Daemon {
         waiter: Option<u64>,
         batch: bool,
     ) {
-        // Growing back is not worth holding up a request.
         let patient =
             target >= s.cfg.vram || batch && s.hold_after.is_some_and(|t| t > Instant::now());
         let streaming = patient && s.handle.in_flight() > 0;
@@ -303,7 +261,6 @@ impl Daemon {
         // `max_hold_s`: leave the resize its time within that.
         let wait = cfg.drain_timeout_s.min(cfg.max_hold_s);
         let wait = wait.saturating_sub(RESIZE_TIMEOUT.as_secs() + 5);
-        // Batch work is not worth a long hold either: it tries again later.
         let batch = waiter.is_some_and(|(_, batch)| batch);
         let wait = if batch { wait.min(BATCH_HOLD_S) } else { wait };
         let deadline = Instant::now() + Duration::from_secs(wait);
@@ -334,7 +291,6 @@ impl Daemon {
         s.resized_at = Some(Instant::now());
         match done {
             Err(_) if streaming && batch => {
-                // Nothing was asked of it: it is still as it was.
                 let marker = self.dir.join(shrunk_marker(&cfg.name));
                 let _ = match before {
                     Some(mib) => std::fs::write(marker, mib.to_string()),
@@ -353,20 +309,16 @@ impl Daemon {
             Err(e) => {
                 s.detail = format!("resize failed: {e:#}");
                 eprintln!("vramd: {}: {}", cfg.name, s.detail);
-                // Busy or failing to come back: try later, and less often.
                 let later = full || streaming;
                 s.rigid |= !later;
                 match waiter {
-                    // Stop it instead: it stays drained.
                     Some((w, false)) => s.make_room(w),
-                    // The same, once it has been idle for long enough.
                     Some(_) => s.handle.resume(),
                     None if later => {
                         s.fails += 1;
                         s.retry_at = Some(Instant::now() + BACKOFF * (1 << s.fails.min(6)));
                         s.handle.resume();
                     }
-                    // Back at full size beside a job: stop it, as it would be anyway.
                     None => self.spawn_stop(index, s),
                 }
             }
@@ -375,8 +327,6 @@ impl Daemon {
         self.kick.notify_one();
     }
 
-    /// A restarted server has lost its setting: shrink it again if a job or
-    /// another server is still beside it, on any of its cards.
     pub(super) fn reapply(self: &Arc<Self>, inner: &mut Inner) {
         let active = inner.servers.iter().enumerate().filter(|(_, s)| s.active);
         let active: Vec<_> = active.map(|(i, s)| (i, s.cfg.gpus.clone())).collect();
@@ -397,14 +347,11 @@ impl Daemon {
                 let limit = target + RESIZE_MARGIN_MIB;
                 self.begin_resize(i, s, target, limit, None, false);
             } else {
-                // Restarted at full size with nothing beside it.
                 self.forget_shrink(s);
             }
         }
     }
 
-    /// Whether each unit is up, by service. Servers that load at the same time
-    /// share an answer no older than `age`: each costs a look at every unit.
     async fn units(&self, age: Duration) -> HashMap<String, bool> {
         let mut last = self.units.lock().await;
         if let Some((_, units)) = last.as_ref().filter(|(at, _)| at.elapsed() < age) {
@@ -416,8 +363,6 @@ impl Daemon {
         units
     }
 
-    /// Notice servers that died, and ones that are up without us: still loading
-    /// when vramd started, or started by someone else.
     pub(super) async fn watch(self: Arc<Self>) {
         loop {
             tokio::time::sleep(WATCH).await;
@@ -425,7 +370,6 @@ impl Daemon {
         }
     }
 
-    /// `feed` is for the main loop, which alone feeds the watchdog.
     pub(super) async fn check_servers(self: &Arc<Self>, feed: bool) {
         let seen: Vec<(usize, Service, Svc)> = {
             let inner = self.lock();
@@ -459,17 +403,14 @@ impl Daemon {
                 continue;
             }
             if !s.active {
-                // Down after our stop: whatever answers from now on was started anew.
                 s.stopped_by_us &= ok;
                 s.known |= alive == Some(false);
                 // Not told at startup: it may be loading, so it keeps its cards.
                 let up = alive.unwrap_or(feed && self.system);
-                // Up at startup, or its unit was started by someone else.
                 if ok && (alive == Some(true) || !s.stopped_by_us) {
                     s.active = true;
                     s.handle.set_state(Svc::Running);
                 } else if up && s.retry_at.is_none_or(|t| t <= Instant::now()) {
-                    // Nothing to launch, and it may still be shrunk.
                     self.spawn_start(i, s, false);
                 }
                 continue;
@@ -487,11 +428,8 @@ impl Daemon {
         }
     }
 
-    /// `launch` is false for a server that was, or may have been, started
-    /// already: only wait, for as long as its unit is not known to be down.
     pub(super) async fn start_server(self: Arc<Self>, index: usize, launch: bool) {
         let cfg = self.lock().servers[index].cfg.clone();
-        // A systemd unit can be asked after a restart; commands cannot.
         if matches!(cfg.control, Control::Command { .. }) {
             if let Err(e) = std::fs::write(self.dir.join(marker(&cfg.name)), "") {
                 eprintln!("vramd: {}: cannot record the start: {e}", cfg.name);
@@ -500,6 +438,9 @@ impl Daemon {
         let started = async {
             let deadline = Instant::now() + Duration::from_secs(cfg.start_timeout_s);
             if launch {
+                if self.runner.shutting_down().await {
+                    bail!("the machine is going down");
+                }
                 let start = self.runner.service(&cfg, true);
                 tokio::time::timeout(deadline - Instant::now(), start)
                     .await
@@ -556,12 +497,10 @@ impl Daemon {
     }
 }
 
-/// Holds the size a server was shrunk to.
 pub(super) fn shrunk_marker(service: &str) -> String {
     format!("server-{service}.shrunk")
 }
 
-/// Exists while a command-controlled server has been started by us.
 pub(super) fn marker(service: &str) -> String {
     format!("server-{service}.up")
 }
@@ -587,15 +526,11 @@ mod tests {
 
     use super::*;
 
-    /// A daemon in system mode, on a machine of its own.
     struct Machine {
         _dir: tempfile::TempDir,
         daemon: Arc<Daemon>,
-        /// What the helper says of every unit; empty when it cannot tell.
         unit: Arc<Mutex<&'static str>>,
-        /// Whether the server answers its health check, to those with the key.
         healthy: Arc<AtomicBool>,
-        /// Times the helper was asked for states, and to start or stop.
         asked: Arc<AtomicUsize>,
         controlled: Arc<AtomicUsize>,
     }
@@ -604,7 +539,6 @@ mod tests {
         machine_with(state, 1).await
     }
 
-    /// `n` services with a card each, `llm0` on card 0.
     async fn machine_with(state: &'static str, n: usize) -> Machine {
         let dir = tempfile::tempdir().unwrap();
         let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -704,7 +638,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_unit_still_loading_at_startup_keeps_its_cards_and_is_not_started() {
-        // `` is a query that failed, which does not mean that it is down.
         for state in ["activating", "active", "deactivating", ""] {
             let m = machine(state).await;
             m.daemon.check_servers(true).await;
@@ -716,7 +649,6 @@ mod tests {
         }
     }
 
-    /// Card 0 of the machine, read, and an admin to drain it.
     fn drainable(m: &Machine) -> Caller {
         m.daemon.lock().snapshot = serde_json::from_str(
             r#"{"gpus":[{"index":0,"uuid":"a","total_mib":24000,"free_mib":4000}],
@@ -740,19 +672,16 @@ mod tests {
         assert_eq!(m.state(), (true, Svc::Starting));
         m.healthy.store(true, Ordering::SeqCst);
         m.until((true, Svc::Running)).await;
-        // It has a request to finish.
         let handle = m.daemon.lock().servers[0].handle.clone();
         let stream = handle.enter(Duration::from_secs(1)).await.unwrap();
         m.daemon.drain(&mut m.daemon.lock());
         assert_eq!(m.state(), (true, Svc::Draining));
-        // Taken back in time, it goes on, even if the card cannot be read now.
         m.daemon.lock().snapshot.gpus.clear();
         assert!(m.daemon.set_drain(&root, "a", None, true).is_err());
         m.daemon.set_drain(&root, "a", None, false).unwrap();
         m.daemon.drain(&mut m.daemon.lock());
         assert_eq!(m.state(), (true, Svc::Running));
         drainable(&m);
-        // Without `preempt` it is left alone.
         drain(Some("fan"), false);
         assert_eq!(m.state(), (true, Svc::Running));
         drain(Some(""), true);
@@ -778,7 +707,6 @@ mod tests {
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
-        // As seen by a probe that starts now.
         let size = || {
             let s = &mut m.daemon.lock().servers[0];
             s.before_probe();
@@ -787,7 +715,6 @@ mod tests {
         };
         m.daemon.lock().servers[0].shrunk = Some(6000);
         assert_eq!(size(), 6000);
-        // systemd may be starting it again, still small on the card.
         m.healthy.store(false, Ordering::SeqCst);
         m.daemon.check_servers(false).await;
         assert_eq!(size(), 20_000);
@@ -803,11 +730,9 @@ mod tests {
             let m = machine(state).await;
             m.daemon.check_servers(true).await;
             assert_eq!(m.state(), (false, Svc::Stopped), "{state}");
-            // Nothing to learn from asking again, once the machine has settled.
             m.daemon.lock().settling = Instant::now();
             m.daemon.check_servers(false).await;
             assert_eq!(m.count(&m.asked), 1);
-            // One that ends while we wait for it does not hold them either.
             let m = machine("").await;
             m.daemon.check_servers(true).await;
             m.set(state);
@@ -820,7 +745,6 @@ mod tests {
     async fn a_unit_that_starts_after_us_during_boot_is_seen_while_it_loads() {
         let m = machine("inactive").await;
         m.daemon.check_servers(true).await;
-        // Not a state that systemd knows: no reason to think that it is up.
         m.set("quantum");
         m.daemon.check_servers(false).await;
         assert_eq!(m.state(), (false, Svc::Stopped));
@@ -836,15 +760,12 @@ mod tests {
         m.daemon.check_servers(true).await;
         tokio::time::sleep(WATCH * 2 + WATCH / 2).await;
         assert!(m.daemon.lock().servers.iter().all(|s| s.busy));
-        // One at the start and one every `WATCH`, not four.
         let asked = m.count(&m.asked);
         assert!((2..=3).contains(&asked), "{asked}");
         m.set("failed");
         m.until((false, Svc::Stopped)).await;
     }
 
-    /// Two servers in user mode, `big` elastic on cards 0 and 1 and `small` on
-    /// card 1. `big` was shrunk and has come back at full size on card 1 only.
     fn regrown() -> (tempfile::TempDir, Arc<Daemon>) {
         let dir = tempfile::tempdir().unwrap();
         let config = "[daemon]\ndashboard = ''\n\
@@ -878,13 +799,11 @@ mod tests {
         let (_dir, daemon) = regrown();
         {
             let mut inner = daemon.lock();
-            // Charged on both cards what it uses on the fuller one.
             assert_eq!(inner.servers[0].size(&inner.snapshot), 20_000);
             inner.servers[1].active = true;
             daemon.reapply(&mut inner);
             assert_eq!(inner.servers[0].resizing, Some(10_000));
         }
-        // Not before a probe has seen it as it is now.
         let (_dir, daemon) = regrown();
         {
             let mut inner = daemon.lock();
@@ -893,7 +812,6 @@ mod tests {
             daemon.reapply(&mut inner);
             assert_eq!(inner.servers[0].resizing, None);
         }
-        // Up, but not found so far, then found.
         let (_dir, daemon) = regrown();
         {
             let mut inner = daemon.lock();
@@ -906,7 +824,6 @@ mod tests {
             big.look(&snap);
             assert_eq!(big.size(&snap), 10_000);
         }
-        // Alone, it may keep its full size.
         let (_dir, daemon) = regrown();
         let mut inner = daemon.lock();
         daemon.reapply(&mut inner);
@@ -922,12 +839,10 @@ mod tests {
         assert_eq!(m.state(), (true, Svc::Running));
         let handle = m.daemon.lock().servers[0].handle.clone();
         let _stream = handle.enter(Duration::from_secs(1)).await.unwrap();
-        // Healthy: not worth a question.
         let before = m.count(&m.asked);
         m.daemon.check_servers(false).await;
         assert_eq!(m.count(&m.asked), before);
         m.healthy.store(false, Ordering::SeqCst);
-        // Busy decoding, or not known: it stays.
         for state in ["active", ""] {
             m.set(state);
             for _ in 0..=UNHEALTHY {

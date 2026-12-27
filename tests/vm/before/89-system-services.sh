@@ -1,5 +1,4 @@
 # LLM servers in system mode: a system unit (elastic) and alice's own unit, both
-# started and stopped through the helper, behind gates that want a key.
 dir=/run/fake-llm
 probe_env=/etc/systemd/system/vramd.service.d/test.conf
 cp $probe_env /root/probe.conf.saved
@@ -14,9 +13,6 @@ restore() {
 }
 trap restore EXIT
 
-# A server: /health, its pid, and the two hooks of an elastic one. With a probe
-# file it says there how much of card 0 it uses. It loads for as long as the file
-# `slow` exists.
 cat >/usr/local/lib/fake-llm.py <<'PY'
 import json, os, signal, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -95,40 +91,34 @@ start_timeout_s = 30
 control = { systemd = "alice-llm.service", user = "alice" }
 TOML
 key=$(sys bob key new)
-# ask PORT: the server's pid, through the gate.
 ask() { curl -sf --max-time 40 -X POST -H "Authorization: Bearer $key" "http://127.0.0.1:$1/v1/chat/completions"; }
 state() { sys carol status --json | python3 -c 'import json,sys; print(next(s[sys.argv[2]] for s in json.load(sys.stdin)["services"] if s["name"] == sys.argv[1]))' "$1" "${2:-state}"; }
 is_service() { [ "$(state "$1" "${3:-state}")" = "$2" ]; }
 alice_unit() { as alice systemctl --user "$@" alice-llm; }
 
-# Started on request, as a system unit and as alice's own.
 eq "no key" "$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8800/v1/x)" 401
 sys_pid=$(ask 8800) || fail "no answer from the system unit: $(sys carol status)"
 eq "system unit" "$(systemctl show -p MainPID --value fake-llm)" "$sys_pid"
 my_pid=$(ask 8810) || fail "no answer from alice's unit: $(sys carol status)"
 eq "alice's unit" "$(alice_unit show -p MainPID --value)" "$my_pid"
-# What they hold is known, though the helper lists only jobs.
 holds_ram() {
     curl -s http://127.0.0.1:8788/api/timeline | python3 -c 'import json,sys
 sys.exit(not any(p["name"] == "sys" and p["ram_mib"] > 0 for p in json.load(sys.stdin)["now"]))'
 }
 sys_restart
 wait_for "the RAM of the system unit" holds_ram
-# Without a key on loopback only: at the machine's own address it takes one.
 lan=http://$(hostname -I | awk '{print $1}'):8812/v1/chat/completions
 eq "local, no key" "$(curl -s --max-time 40 -X POST http://127.0.0.1:8810/v1/chat/completions)" "$my_pid"
 eq "remote, no key" "$(curl -s -o /dev/null -w '%{http_code}' -X POST "$lan")" 401
 eq "remote, with a key" "$(curl -s --max-time 40 -X POST -H "Authorization: Bearer $key" "$lan")" "$my_pid"
 eq "it is hers" "$(ps -o user= -p "$my_pid")" alice
 
-# Up for good, well past several ticks and health checks.
 sleep 12
 eq "sys still running" "$(state sys)" running
 eq "mine still running" "$(state mine)" running
 eq "same system server" "$(ask 8800)" "$sys_pid"
 eq "same server of alice's" "$(ask 8810)" "$my_pid"
 
-# A job that fits beside the elastic one shrinks it; it grows back after.
 small=$(ssubmit alice --gpu 0 --vram 8000M -- sleep 6)
 swait "$small" running
 eq "shrunk, not stopped" "$(ask 8800)" "$sys_pid"
@@ -137,7 +127,6 @@ swait "$small" done
 wait_for "to grow back" is_service sys 20000 current_mib
 eq "still the same server" "$(ask 8800)" "$sys_pid"
 
-# Jobs that want whole cards: both yield, and come back on the next request.
 a=$(ssubmit alice --gpu 0 -- sleep 6)
 b=$(ssubmit alice --gpu 1 -- sleep 6)
 swait "$a" running
@@ -149,7 +138,6 @@ new=$(ask 8800) || fail "the system unit did not come back: $(sys carol status)"
 new=$(ask 8810) || fail "alice's unit did not come back: $(sys carol status)"
 [ "$new" != "$my_pid" ] || fail "it never stopped"
 
-# Drained with --preempt, both units are stopped by the helper until undrained.
 sys carol drain 0 --preempt
 sys carol drain 1 --preempt
 wait_for "sys to leave its card" is_service sys stopped
@@ -162,8 +150,6 @@ sys carol undrain 1
 ask 8800 >/dev/null || fail "the system unit did not come back: $(sys carol status)"
 ask 8810 >/dev/null || fail "alice's unit did not come back: $(sys carol status)"
 
-# Still loading when the daemon restarts: both keep their cards, and are neither
-# started again nor taken for stopped.
 touch $dir/slow
 systemctl stop fake-llm
 alice_unit stop
@@ -190,11 +176,9 @@ sys alice cancel "$b"
 rm $dir/slow
 eq "same system server after loading" "$(ask 8800)" "$sys_pid"
 eq "same server of alice's after loading" "$(ask 8810)" "$my_pid"
-# Down at a restart: known, so the cards are free at once.
 alice_unit stop
 sys_restart
 wait_for "mine known to be down" is_service mine stopped
-# Started by someone else soon after, as late in boot: seen while it still loads.
 touch $dir/slow
 alice_unit start
 wait_for "mine seen to load" is_service mine starting
@@ -208,20 +192,17 @@ alice_unit stop
 wait_for "mine down again" is_service mine stopped
 ask 8810 >/dev/null || fail "alice's unit did not come back: $(sys carol status)"
 
-# The helper tells the state of the configured services and of nothing else.
 states=$(helper '{"verb":"services"}')
 [[ $states == *'"services":{"mine":"active","sys":"active"}'* ]] || fail "states: $states"
 refused '{"verb":"services","name":"ssh"}'
 refused '{"verb":"services","unit":"ssh.service"}'
 
-# The helper starts and stops only what root's file names, by the service name.
 ssh_state=$(systemctl is-active ssh)
 for name in ssh ssh.service fake-llm.service '../../etc' ''; do
     refused "{\"verb\":\"service\",\"name\":\"$name\",\"start\":false}"
 done
 refused '{"verb":"service","name":"sys","start":false,"unit":"ssh.service"}'
 eq "ssh untouched" "$(systemctl is-active ssh)" "$ssh_state"
-# Nor anything, if someone else could have written that file.
 chmod 664 /etc/vramd/config.toml
 refused '{"verb":"service","name":"sys","start":false}'
 refused '{"verb":"services"}'

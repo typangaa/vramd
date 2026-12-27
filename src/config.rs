@@ -1,6 +1,5 @@
-//! TOML configuration.
-
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,7 +13,6 @@ use crate::policy::{self, Limits, Quota};
 use crate::sched::Headroom;
 use crate::service::Timeouts;
 
-/// Parse `512M`, `8G`, `1.5G` or a bare MiB number into MiB.
 pub fn parse_mib(s: &str) -> Result<u64> {
     let s = s.trim();
     let (number, scale) = match s.chars().last() {
@@ -51,13 +49,9 @@ fn some_size<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u64>, D::E
     size(d).map(Some)
 }
 
-/// How to tell a running server to change its VRAM. `{target_mib}` is what it
-/// should use on each of its cards; `{free_mib}` what it must leave free on
-/// each (Strata), see `elastic::resize`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "lowercase", deny_unknown_fields)]
 pub enum Hook {
-    /// Sent to `backend`; any status but 2xx is a refusal.
     Http {
         path: String,
         #[serde(default = "d_method")]
@@ -65,7 +59,6 @@ pub enum Hook {
         #[serde(default)]
         body: String,
     },
-    /// Exit 0 on success.
     Command(Vec<String>),
 }
 
@@ -73,7 +66,6 @@ fn d_method() -> String {
     "POST".into()
 }
 
-/// Replace the placeholders of a hook template.
 pub fn fill(template: &str, target_mib: u64, free_mib: u64) -> String {
     template
         .replace("{target_mib}", &target_mib.to_string())
@@ -81,7 +73,6 @@ pub fn fill(template: &str, target_mib: u64, free_mib: u64) -> String {
 }
 
 impl Hook {
-    /// The start of the path of an HTTP hook, which clients must not reach.
     pub fn path_prefix(&self) -> Option<String> {
         match self {
             Hook::Http { path, .. } => path.split(['?', '{']).next().map(str::to_string),
@@ -89,7 +80,6 @@ impl Hook {
         }
     }
 
-    /// `sized` for `resize`, which must say how far; `restore` cannot.
     fn check(&self, sized: bool) -> Result<()> {
         let text = match self {
             Hook::Http { path, method, body } => {
@@ -112,10 +102,8 @@ impl Hook {
     }
 }
 
-/// Longer than any time limit that means something (100 years).
 pub(crate) const MAX_SECS: u64 = 100 * 365 * 86_400;
 
-/// Parse `45s`, `90m`, `2h`, `3d` or `D-H` (`1-12`) into seconds.
 pub fn parse_duration(s: &str) -> Result<u64> {
     let s = s.trim();
     let bad = || format!("bad duration {s:?}: use e.g. 90m, 2h, 3d or 1-12");
@@ -139,7 +127,6 @@ pub fn parse_duration(s: &str) -> Result<u64> {
     secs.filter(|&n| n > 0 && n <= MAX_SECS).with_context(bad)
 }
 
-/// Most unfinished jobs, array tasks included, one user may have.
 pub const QUEUE_CAP: usize = 1_000;
 
 pub fn array_tasks(array: Option<(u32, u32, u32)>) -> Option<usize> {
@@ -148,7 +135,6 @@ pub fn array_tasks(array: Option<(u32, u32, u32)>) -> Option<usize> {
     (limit > 0 && n <= QUEUE_CAP).then_some(n)
 }
 
-/// Parse `N` (indices 0 to N-1) or `A-B`, either with `%L` to run L at once.
 pub fn parse_array(s: &str) -> Result<(u32, u32, u32)> {
     let bad = || format!("bad array {s:?}: use N, A-B or %LIMIT after them, e.g. 0-99%4");
     let num = |n: &str| n.parse::<u32>().ok().with_context(bad);
@@ -178,7 +164,6 @@ impl TryFrom<String> for Secs {
     }
 }
 
-/// `[limits]`, and each `[limits.group.X]` and `[limits.user.X]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LimitSet {
@@ -195,8 +180,6 @@ pub struct LimitSet {
     window_days: Option<u32>,
     interactive: Option<bool>,
     share: Option<u32>,
-    /// Only in `[limits]` itself.
-    /// In file order.
     group: IndexMap<String, LimitSet>,
     user: BTreeMap<String, LimitSet>,
 }
@@ -246,8 +229,6 @@ impl LimitSet {
         used.map(|s| s.window_days.unwrap_or(30)).max().unwrap_or(0)
     }
 
-    /// Per key: the user, then the first group in file order that they are
-    /// in, then `[limits]` itself.
     pub fn resolve(&self, user: &str, groups: &[String]) -> Limits {
         let group = self.group.iter().find(|(name, _)| groups.contains(name));
         let sets = [self.user.get(user), group.map(|(_, s)| s), Some(self)];
@@ -286,7 +267,6 @@ pub struct Config {
     pub defaults: Defaults,
     #[serde(rename = "service")]
     pub services: Vec<Service>,
-    /// The file it was read from.
     #[serde(skip)]
     pub path: PathBuf,
 }
@@ -294,23 +274,14 @@ pub struct Config {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Daemon {
-    /// Where the web interface and metrics listen: on loopback, for they have no
-    /// login. Empty disables them.
     pub dashboard: String,
-    /// Show jobs, users and programs in the web interface; else only totals.
     pub web_names: bool,
-    /// Time a job gets between SIGTERM and SIGKILL.
     pub grace_s: u64,
-    /// Give each job its own CPU cores.
     pub pin_cpus: bool,
-    /// Days that ended jobs and their logs are kept; 0 keeps them for ever.
     pub history_days: u64,
-    /// A submitted job whose log grows larger is stopped; 0 means no limit.
     #[serde(deserialize_with = "size")]
     pub max_log: u64,
-    /// System mode: members of this group are admins, as root is.
     pub admin_group: String,
-    /// Its id, set by the daemon.
     #[serde(skip)]
     pub admin_gid: Option<u32>,
 }
@@ -338,7 +309,6 @@ pub struct HeadroomConfig {
     #[serde(deserialize_with = "size")]
     pub ram: u64,
     pub cpus: u32,
-    /// Use a card may have and still be handed out whole.
     #[serde(deserialize_with = "size")]
     pub idle: u64,
 }
@@ -365,7 +335,6 @@ impl HeadroomConfig {
     }
 }
 
-/// Used when a command line does not say.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
@@ -380,7 +349,6 @@ impl Default for Defaults {
     }
 }
 
-/// `{ systemd = "x.service", user = "alice" }` or `{ command = { start, stop } }`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Control {
@@ -419,44 +387,31 @@ pub struct Service {
     pub ram: u64,
     #[serde(default)]
     pub cpus: u32,
-    /// Where clients connect.
     pub listen: String,
-    /// Where clients on other machines connect, always with a key.
     pub remote_listen: Option<String>,
-    /// Where the real server listens (host:port).
     pub backend: String,
     #[serde(default = "d_health")]
     pub health_path: String,
-    /// Keep it loaded whenever nothing else wants the cards.
     #[serde(default)]
     pub resident: bool,
-    /// Quiet time after which a batch job may stop it. Shrinking it, or a
-    /// more important job, only waits for the requests in flight.
     #[serde(default = "secs::<60>")]
     pub idle_yield_s: u64,
-    /// Longest a request is held before a 503.
     #[serde(default = "secs::<300>")]
     pub max_hold_s: u64,
-    /// Longest to wait for in-flight requests before stopping anyway.
     #[serde(default = "secs::<600>")]
     pub drain_timeout_s: u64,
     #[serde(default = "secs::<600>")]
     pub start_timeout_s: u64,
-    /// Longest to wait for the server's response headers before a 504.
     #[serde(default = "secs::<600>")]
     pub response_timeout_s: u64,
-    /// Smallest VRAM, per card, it can be shrunk to while it keeps running. With
-    /// `resize` and `restore`, makes the server elastic.
     #[serde(default, deserialize_with = "some_size")]
     pub min_vram: Option<u64>,
     pub resize: Option<Hook>,
     pub restore: Option<Hook>,
-    /// Routes, with all below them, that no client may call.
     #[serde(default)]
     pub block_paths: Vec<String>,
     pub auth: Option<Auth>,
     pub backend_key_file: Option<PathBuf>,
-    /// The `Authorization` header made from that file, see [`Service::load_key`].
     #[serde(skip)]
     pub backend_key: Option<HeaderValue>,
 }
@@ -496,14 +451,12 @@ impl Service {
         }
     }
 
-    /// For the daemon only: nothing else needs the key.
     pub fn load_key(&mut self) -> Result<()> {
         if let Some(file) = &self.backend_key_file {
             let at = || format!("backend_key_file {}", file.display());
             let key = std::fs::read_to_string(file).with_context(at)?;
             let mut value: HeaderValue =
                 format!("Bearer {}", key.trim()).parse().with_context(at)?;
-            // Not shown by `Debug`.
             value.set_sensitive(true);
             self.backend_key = Some(value);
         }
@@ -514,11 +467,9 @@ impl Service {
         self.auth.map_or(system, |a| a == Auth::Key)
     }
 
-    /// Whether other machines get in without a key.
     pub fn open_to_all(&self, system: bool) -> bool {
-        let local = self.listen.starts_with("localhost:")
-            || (self.listen.parse::<std::net::SocketAddr>()).is_ok_and(|a| a.ip().is_loopback());
-        !self.keyed(system) && !local
+        let local = |at: Address| at.0.is_ok_and(|ip| ip.is_loopback());
+        !self.keyed(system) && !address(&self.listen).is_ok_and(local)
     }
 
     pub fn check_mode(&self, system: bool) -> Result<()> {
@@ -538,11 +489,9 @@ impl Service {
         }
     }
 
-    /// The settings in which `new` differs and that cannot change live.
     fn fixed(&self, new: &Service) -> Vec<&'static str> {
         macro_rules! differ {
             ($($field:ident)*) => {{
-                // Names every setting, so that a new one has to be put somewhere.
                 let Service {
                     $($field,)*
                     idle_yield_s: _,
@@ -560,6 +509,29 @@ impl Service {
     }
 }
 
+type Address = (Result<IpAddr, String>, u16);
+
+fn address(text: &str) -> Result<Address> {
+    let parts = text.rsplit_once(':').filter(|(host, _)| !host.is_empty());
+    let port = parts.and_then(|(_, port)| port.parse().ok());
+    let (Some((host, _)), Some(port)) = (parts, port) else {
+        bail!("{text:?} is not HOST:PORT");
+    };
+    let ip = match host.trim_matches(['[', ']']) {
+        "localhost" => Ok(Ipv4Addr::LOCALHOST.into()),
+        ip => ip.parse().map_err(|_| host.to_string()),
+    };
+    Ok((ip, port))
+}
+
+fn clash(a: &Address, b: &Address) -> bool {
+    let covers = |a: &Address, b: &Address| match (&a.0, &b.0) {
+        (Ok(a), Ok(b)) => a == b || a.is_unspecified() && (a.is_ipv6() || b.is_ipv4()),
+        (a, b) => a == b,
+    };
+    a.1 == b.1 && (covers(a, b) || covers(b, a))
+}
+
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text).context("invalid config")?;
@@ -575,17 +547,18 @@ impl Config {
         if d.grace_s > policy::MAX_GRACE_S {
             bail!("[daemon] grace_s must be at most 3600");
         }
-        let host = d.dashboard.rsplit_once(':').map_or("", |h| h.0);
-        let host = host.trim_matches(['[', ']']);
-        let local = host == "localhost"
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|a| a.is_loopback());
-        if !d.dashboard.is_empty() && !local {
-            bail!("dashboard {host:?} is not on loopback, and the web interface has no login");
+        if config.defaults.cpus > MAX_CPUS || config.headroom.cpus > MAX_CPUS {
+            bail!("[defaults] and [headroom] cpus must be at most {MAX_CPUS}");
+        }
+        let mut listens = Vec::new();
+        if !d.dashboard.is_empty() {
+            let at = address(&d.dashboard).context("[daemon] dashboard")?;
+            if !at.0.as_ref().is_ok_and(IpAddr::is_loopback) {
+                bail!("the dashboard is not on loopback, and the web interface has no login");
+            }
+            listens.push(at);
         }
         let mut names = std::collections::BTreeSet::new();
-        let mut listens = std::collections::BTreeSet::new();
         for s in &config.services {
             let ok = !s.name.is_empty()
                 && s.name
@@ -598,14 +571,25 @@ impl Config {
                 bail!("duplicate service {:?}", s.name);
             }
             for listen in std::iter::once(&s.listen).chain(&s.remote_listen) {
-                if !listens.insert(listen) || *listen == s.backend {
+                let at = address(listen).with_context(|| format!("service {:?}", s.name))?;
+                if listens.iter().any(|other| clash(&at, other)) {
                     bail!("service {:?}: listen address clashes", s.name);
                 }
+                listens.push(at);
+            }
+            let times = [s.idle_yield_s, s.max_hold_s, s.drain_timeout_s];
+            let above_0 = [s.start_timeout_s, s.response_timeout_s];
+            if times.iter().chain(&above_0).any(|&t| t > MAX_SECS) || above_0.contains(&0) {
+                bail!("service {:?}: a time is 0 or above {MAX_SECS} s", s.name);
             }
             // The gate compares them with paths in this form, and refuses others.
             let hooks = [&s.resize, &s.restore].into_iter().flatten();
-            let mut reserved = (hooks.filter_map(Hook::path_prefix)).chain(s.block_paths.clone());
-            if let Some(p) = reserved.find(|p| crate::gate::canonical(p).is_none()) {
+            let mut reserved = (hooks.filter_map(Hook::path_prefix))
+                .chain(s.block_paths.clone())
+                .chain([s.health_path.clone()]);
+            let wrong =
+                |p: &str| crate::gate::canonical(p).is_none() || p.contains(['?', '#', ' ']);
+            if let Some(p) = reserved.find(|p| wrong(p)) {
                 bail!("service {:?}: no request can match the path {p:?}", s.name);
             }
             let cards: std::collections::BTreeSet<_> = s.gpus.iter().collect();
@@ -623,10 +607,16 @@ impl Config {
                 }
             }
         }
+        for s in &config.services {
+            let at = address(&s.backend).with_context(|| format!("service {:?}", s.name))?;
+            let here = (at.0.as_ref()).is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+            if (listens.iter()).any(|other| at == *other || here && clash(&at, other)) {
+                bail!("service {:?}: its backend is an address of vramd", s.name);
+            }
+        }
         Ok(config)
     }
 
-    /// A missing file is an empty config: jobs only, no services.
     pub fn load(path: &Path) -> Result<Self> {
         let missing = std::io::ErrorKind::NotFound;
         match Self::read(path) {
@@ -640,7 +630,6 @@ impl Config {
         }
     }
 
-    /// Here a missing file is an error.
     pub fn read(path: &Path) -> Result<Self> {
         let at = || path.display().to_string();
         let text = std::fs::read_to_string(path).with_context(at)?;
@@ -651,13 +640,11 @@ impl Config {
         })
     }
 
-    /// What `new` changes that a running daemon cannot.
     pub fn needs_restart(&self, new: &Config) -> Vec<String> {
         let mut out = Vec::new();
         if self.daemon.dashboard != new.daemon.dashboard {
             out.push("[daemon] dashboard".into());
         }
-        // 0 is no limit, so the highest.
         let limit = |c: &Config| c.daemon.max_log.wrapping_sub(1);
         if limit(new) < limit(self) {
             out.push("[daemon] max_log to a lower one (it would stop running jobs)".into());
@@ -700,6 +687,12 @@ mod tests {
                   backend='127.0.0.1:2'\nblock_paths=['/V1/load']\n\
                   control={command={start=['a'],stop=['b']}}";
         Config::parse(ok).unwrap();
+        for far in ["172.17.0.2:1'", "llm-box:1'"] {
+            let far = ok.replace("127.0.0.1:2'", far);
+            Config::parse(&far.replace("127.0.0.1:1'", "0.0.0.0:1'")).unwrap();
+        }
+        let both = "listen='0.0.0.0:1'\nremote_listen='[::1]:1'";
+        Config::parse(&ok.replace("listen='127.0.0.1:1'", both)).unwrap();
         for (from, to) in [
             ("[0]", "[0, 0]"),
             ("[0]", "[]"),
@@ -707,11 +700,27 @@ mod tests {
             ("/V1/load", "/v1//load"),
             ("/V1/load", "/v1/lo%ad"),
             ("stop=", "restart=['c'],stop="),
+            ("/V1/load", "/v1/load?now"),
+            ("127.0.0.1:1'", "localhost:8787'"),
+            ("127.0.0.1:1'", "0.0.0.0:2'"),
+            ("127.0.0.1:1'", "127.0.0.1'"),
+            ("127.0.0.1:2'", "localhost:1'"),
+            ("127.0.0.1:2'", "8000'"),
+            ("gpus", "health_path='health'\ngpus"),
+            ("gpus", "start_timeout_s=0\ngpus"),
+            ("gpus", "response_timeout_s=0\ngpus"),
+            ("gpus", "drain_timeout_s=9223372036854775807\ngpus"),
         ] {
             assert!(Config::parse(&ok.replace(from, to)).is_err(), "{to}");
         }
         assert!(Config::parse("[daemon]\ngrace_s=3600").is_ok());
-        assert!(Config::parse("[daemon]\ngrace_s=3601").is_err());
+        for bad in [
+            "[daemon]\ngrace_s=3601",
+            "[headroom]\ncpus=65537",
+            "[defaults]\ncpus=65537",
+        ] {
+            assert!(Config::parse(bad).is_err());
+        }
     }
 
     #[test]
@@ -796,7 +805,6 @@ mod tests {
     fn example_config_parses() {
         let text = include_str!("../examples/vramd.toml");
         assert_eq!(Config::parse(text).unwrap().services.len(), 1);
-        // Also with every optional setting, written `#key`, turned on.
         let on = text.lines().map(|l| match l.strip_prefix('#') {
             Some(rest) if !rest.starts_with(' ') => rest,
             _ => l,
@@ -823,7 +831,6 @@ mod tests {
         assert!(svc("listen='127.0.0.1:1'\nauth='none'", unit)
             .check_mode(true)
             .is_ok());
-        // The remote one has keys, whatever `auth` says.
         let both = "listen='127.0.0.1:1'\nauth='none'\nremote_listen='0.0.0.0:3'";
         assert!(svc(both, unit).check_mode(true).is_ok());
         for clash in ["127.0.0.1:1", "1:2"] {
@@ -858,7 +865,6 @@ mod tests {
             format!("{base}{resize}{restore}"),
             format!("{base}min_vram='20G'\n{resize}{restore}"),
             format!("{base}min_vram='7G'\nresize={{command=['x']}}\n{restore}"),
-            // A typo in a hook.
             format!("{base}min_vram='7G'\nresize={{http={{path='/v',methd='PUT',body='{{free_mib}}'}}}}\n{restore}"),
             format!("{base}min_vram='7G'\n{resize}restore={{command=['{{free_mib}}']}}\n"),
             ok.replace("/v1/vram", "v1/vram"),
@@ -895,12 +901,10 @@ mod tests {
         ] {
             assert_eq!(named(from, to), [name]);
         }
-        // Under another name it is another service.
         assert_eq!(
             named("name='a'", "name='b'"),
             ["service \"a\" (removed)", "service \"b\" (added)"]
         );
-        // A lower log limit would stop jobs that run.
         assert!(named("1G", "1M")[0].starts_with("[daemon] max_log"));
         let live = "idle_yield_s=1\nmax_hold_s=1\ndrain_timeout_s=1\nstart_timeout_s=1\n\
                     response_timeout_s=1\ngpus";

@@ -1,39 +1,18 @@
-//! Pure scheduling: no I/O, no clock. Given the host, the current holders and
-//! the queue, decide who starts and who must make room.
-//!
-//! Waiters are served by class, priority, score, then arrival. A waiter
-//! that cannot start makes a claim that everything behind it must respect, so
-//! large or multi-card requests are not starved. All cards of a request are
-//! granted together or not at all.
-//!
-//! When the holders in the way have a known end, the claim is a reservation
-//! from that time on, and a later job may run first if it leaves the
-//! reservation intact (conservative backfill). Otherwise the claim is strict.
-//! All times are seconds from now.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{Class, GpuSelect, Request};
 use crate::policy::{self, Quota, Tally};
 
-/// A shrink asks for this much less than is needed, so that a server that
-/// stops a little above what it was asked for still makes room. Strata moves
-/// its cache in 512 MiB steps (326 MiB over measured on an RTX 4090).
 pub const RESIZE_MARGIN_MIB: u64 = 512;
 
-/// Reservations per pass. A waiter further back gets none, and claims nothing,
-/// until the queue ahead of it has shortened.
 const MAX_RESERVATIONS: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct Gpu {
     pub index: u32,
     pub total_mib: u64,
-    /// Free memory as reported by the driver, so unmanaged processes count.
     pub free_mib: u64,
-    /// False when the card cannot be read: it exists but takes nothing new.
     pub online: bool,
-    /// Takes nothing new.
     pub drained: bool,
 }
 
@@ -50,8 +29,6 @@ pub struct Headroom {
     pub vram_mib: u64,
     pub ram_mib: u64,
     pub cpus: u32,
-    /// Memory a card may already use and still count as free for a whole-card
-    /// request (desktop, compositor).
     pub idle_mib: u64,
 }
 
@@ -61,18 +38,13 @@ pub struct Holder {
     pub class: Class,
     pub req: Request,
     pub gpus: Vec<u32>,
-    /// VRAM already allocated, per card. The rest of the request stays reserved.
     pub vram_used: BTreeMap<u32, u64>,
     pub ram_used_mib: u64,
-    /// Can be asked to leave for a more important class.
     pub yields_to_higher: bool,
-    /// Can be asked to leave for a less important class (an idle server).
     pub yields_to_lower: bool,
-    /// Already asked to leave.
     pub leaving: bool,
     pub user: u32,
     pub array: Option<u64>,
-    /// Time limit plus grace still to run. `None`: nobody knows.
     pub ends_s: Option<u64>,
 }
 
@@ -83,27 +55,19 @@ pub struct Waiter {
     pub priority: i32,
     pub seq: u64,
     pub req: Request,
-    /// May ask holders to leave. A server nobody is asking for may not.
     pub may_preempt: bool,
-    /// Fair-share and age; higher goes first.
     pub score: f64,
-    /// Time limit plus grace. `None`: unlimited.
     pub time_s: Option<u64>,
     pub user: u32,
     pub quota: Quota,
-    /// Array id and how many of its tasks may run at once.
     pub array: Option<(u64, u32)>,
-    /// A reason decided elsewhere (dependency, card-hours) not to start.
     pub held: Option<String>,
 }
 
-/// A holder that can be made smaller and stay. Its `req.vram_mib` is what it
-/// is charged now.
 #[derive(Debug, Clone, Copy)]
 pub struct Elastic {
     pub min_mib: u64,
     pub full_mib: u64,
-    /// Size of a resize that is under way. All sizes are per card.
     pub pending: Option<u64>,
 }
 
@@ -111,30 +75,20 @@ pub struct Elastic {
 pub struct Resize {
     pub holder: u64,
     pub vram_mib: u64,
-    /// The most it may really use afterwards, or the resize failed.
     pub limit_mib: u64,
-    /// The waiter it makes room for. `None`: grow back to full size.
     pub waiter: Option<u64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Decision {
-    /// Holders to shrink or grow back.
     pub resize: Vec<Resize>,
     pub grants: Vec<(u64, Vec<u32>)>,
-    /// Holders to ask to leave, each with the waiter it makes room for.
     pub preempt: Vec<(u64, u64)>,
-    /// Why each remaining waiter is waiting.
     pub blocked: Vec<(u64, String)>,
-    /// Seconds until a blocked waiter is expected to start, only where every
-    /// end it waits for is known.
     pub eta_s: BTreeMap<u64, u64>,
-    /// The blocked waiters that could not start even on an idle machine: they
-    /// claim nothing of it.
     pub refused: BTreeSet<u64>,
 }
 
-/// The strict claims of blocked waiters ahead in the queue.
 #[derive(Default, Clone)]
 struct Claims {
     gpus: BTreeSet<u32>,
@@ -142,25 +96,17 @@ struct Claims {
     cpus: u32,
 }
 
-/// Everything a waiter has to fit around.
 struct Plan<'a> {
     host: &'a Host,
-    /// Running now, including what this pass has granted.
     held: Vec<Holder>,
-    /// Reservations: when each starts, and what it will hold until `ends_s`.
     booked: Vec<(u64, Holder)>,
     claims: Claims,
-    /// Some time limit is in play.
     timed: bool,
     elastic: BTreeMap<u64, Elastic>,
 }
 
-/// The machine and its holders at a time; valid while the plan and the departed
-/// stay the same.
 type Moments<'a> = BTreeMap<u64, (Host, Vec<&'a Holder>)>;
 
-/// One pass. The holders named in `elastic` are shrunk rather than
-/// stopped when that makes room, and grown back when no one wants their card.
 pub fn schedule_elastic(
     host: &Host,
     room: &Headroom,
@@ -178,11 +124,8 @@ pub fn schedule_elastic(
             || waiters.iter().any(|w| w.time_s.is_some()),
         elastic: elastic.clone(),
     };
-    // Should have left by now: when it does is anyone's guess.
     let overdue = holders.iter().any(|h| h.ends_s == Some(0));
-    // Cards a blocked waiter is after: nothing grows there.
     let mut wanted: BTreeSet<u32> = BTreeSet::new();
-    // Waiters with a claim or reservation, which count towards their quota.
     let mut claiming: Vec<&Waiter> = Vec::new();
 
     let mut open = host.clone();
@@ -217,14 +160,12 @@ pub fn schedule_elastic(
             out.blocked.push((w.id, reason));
             continue;
         }
-        // Holders that are leaving still occupy their resources.
         let none = BTreeSet::new();
         if let Some(gpus) = plan.place(room, w, 0, &none, &mut Moments::new()) {
             plan.held.push(granted(w, &gpus, w.time_s));
             out.grants.push((w.id, gpus));
             continue;
         }
-        // A server nobody is asking for does not keep another one small.
         if w.class != Class::Service || w.may_preempt {
             match &w.req.gpus {
                 GpuSelect::None => {}
@@ -258,7 +199,6 @@ pub fn schedule_elastic(
             ("waiting for others to make room".to_string(), Some(gpus))
         } else {
             let reason = shortage(&plan, room, &now, &w.req);
-            // Past the limit, do not even look: it costs, and nothing is booked.
             let look = plan.booked.len() < MAX_RESERVATIONS;
             let strict = match look.then(|| plan.earliest(room, w)) {
                 None => None,
@@ -282,16 +222,12 @@ pub fn schedule_elastic(
         }
         out.blocked.push((w.id, reason));
     }
-    // A later waiter may have had to stop what an earlier one would shrink.
     out.resize
         .retain(|r| !out.preempt.iter().any(|p| p.0 == r.holder));
     plan.grow(&wanted, &mut out);
     out
 }
 
-/// Array limit and quota, counting what the user holds and has claimed, so
-/// that a later job cannot use up what an earlier one is waiting for. A job
-/// over quota claims its part of it too.
 fn over_limit<'a>(
     w: &'a Waiter,
     held: &[Holder],
@@ -381,7 +317,6 @@ fn ram_available(host: &Host, room: &Headroom, held: &[&Holder]) -> u64 {
         reserved = reserved.saturating_add(h.req.ram_mib.saturating_sub(h.ram_used_mib));
         declared = declared.saturating_add(h.req.ram_mib);
     }
-    // As for VRAM: what was asked for must fit whatever the readings say.
     let unasked = host.ram_total_mib.saturating_sub(declared);
     host.ram_available_mib.saturating_sub(reserved).min(unasked)
 }
@@ -410,12 +345,10 @@ fn card_usable(gpu: &Gpu, room: &Headroom, held: &[&Holder], w: &Waiter) -> bool
 }
 
 impl Plan<'_> {
-    /// The machine at `t`, without the holders in `gone`.
     fn moment(&self, t: u64, gone: &BTreeSet<u64>) -> (Host, Vec<&Holder>) {
         let mut host = self.host.clone();
         let mut held = Vec::new();
         for h in &self.held {
-            // An overdue holder is still there now.
             if !gone.contains(&h.id) && h.ends_s.is_none_or(|end| end.max(1) > t) {
                 held.push(h);
                 continue;
@@ -438,8 +371,6 @@ impl Plan<'_> {
         (host, held)
     }
 
-    /// Cards for `w` if it can start at `t` and run its whole time, best fit
-    /// first.
     fn place<'a>(
         &'a self,
         room: &Headroom,
@@ -462,8 +393,6 @@ impl Plan<'_> {
         fit.retain(|&i| !claims.gpus.contains(&self.host.gpus[i].index));
         for at in starts {
             let (host, held) = moments.entry(at).or_insert_with(|| self.moment(at, gone));
-            // A request for nothing must not be refused because the host is
-            // already over.
             if req.ram_mib > 0
                 && req.ram_mib.saturating_add(claims.ram_mib) > ram_available(host, room, held)
             {
@@ -508,11 +437,7 @@ impl Plan<'_> {
         }
     }
 
-    /// The first known time `w` fits, and the cards it would get. `None` when
-    /// it depends on something with no known end.
     fn earliest(&self, room: &Headroom, w: &Waiter) -> Option<(u64, Vec<u32>)> {
-        // The strict claims hold at all times: spare the search if they alone
-        // rule it out.
         let (req, claims) = (&w.req, &self.claims);
         let cards = self.host.gpus.iter();
         let unclaimed = cards.filter(|g| !claims.gpus.contains(&g.index));
@@ -522,7 +447,6 @@ impl Plan<'_> {
         {
             return None;
         }
-        // Room only appears when something ends.
         let times: BTreeSet<u64> = self
             .held
             .iter()
@@ -536,8 +460,6 @@ impl Plan<'_> {
         })
     }
 
-    /// Cards for `w` if it starts once the leaving holders have left and
-    /// those in `sizes` have those sizes.
     fn place_resized(
         &self,
         room: &Headroom,
@@ -572,15 +494,12 @@ impl Plan<'_> {
         gpus
     }
 
-    /// New sizes for elastic holders, no smaller than needed, that let `w`
-    /// start, and its cards. No sizes: resizes under way will do.
     #[allow(clippy::type_complexity)]
     fn shrink(&self, room: &Headroom, w: &Waiter) -> Option<(Vec<(u64, u64, u64)>, Vec<u32>)> {
         if !w.may_preempt || self.elastic.is_empty() {
             return None;
         }
         let mut sizes = BTreeMap::new();
-        // (holder, its size once resizes under way are done, its smallest)
         let mut candidates: Vec<(&Holder, u64, u64)> = Vec::new();
         for h in self.held.iter().filter(|h| !h.leaving) {
             let Some(e) = self.elastic.get(&h.id) else {
@@ -601,7 +520,6 @@ impl Plan<'_> {
         sizes.extend(candidates.iter().map(|&(h, _, min)| (h.id, min)));
         let mut gpus = self.place_resized(room, w, &sizes)?;
         let mut changes = Vec::new();
-        // Hand back what is not needed, to the most important first.
         for &(h, size, min) in candidates.iter().rev() {
             let (mut fits, mut high) = (min, size);
             while fits < high {
@@ -621,8 +539,6 @@ impl Plan<'_> {
         Some((changes, gpus))
     }
 
-    /// Full size again for shrunk holders, where it fits beside everything
-    /// held and nobody is waiting for the card.
     fn grow(&mut self, wanted: &BTreeSet<u32>, out: &mut Decision) {
         for i in 0..self.held.len() {
             let h = &self.held[i];
@@ -634,7 +550,6 @@ impl Plan<'_> {
             if h.leaving || e.pending.is_some() || more == 0 {
                 continue;
             }
-            // As for a server that starts: no margin on top of its real size.
             let all: Vec<&Holder> = self.held.iter().collect();
             let fits = |g: &Gpu| {
                 g.online && !g.drained && vram_available(g, &Headroom::default(), &all) >= more
@@ -647,14 +562,11 @@ impl Plan<'_> {
                     limit_mib: full,
                     waiter: None,
                 });
-                // Spoken for, so that a second one does not count it too.
                 self.held[i].req.vram_mib = full;
             }
         }
     }
 
-    /// The smallest set of holders (least important first) whose leaving lets
-    /// `w` start, and the cards it would get.
     fn victims(&self, room: &Headroom, w: &Waiter) -> Option<(BTreeSet<u64>, Vec<u32>)> {
         let mut candidates: Vec<&Holder> = self
             .held
@@ -674,7 +586,6 @@ impl Plan<'_> {
             }
         }
         let mut gpus = found?;
-        // Drop victims that turned out not to be needed.
         for h in candidates.iter().filter(|h| !h.leaving) {
             if gone.remove(&h.id) {
                 match try_without(&gone) {
@@ -693,7 +604,6 @@ fn may_evict(h: &Holder, w: &Waiter) -> bool {
     if !w.may_preempt {
         false
     } else if w.class == Class::Service {
-        // Servers only take over from idle servers, never from jobs.
         h.class == Class::Service && h.yields_to_lower
     } else if w.class < h.class {
         h.yields_to_higher
@@ -704,12 +614,10 @@ fn may_evict(h: &Holder, w: &Waiter) -> bool {
     }
 }
 
-/// It keeps running, so unlike for a stop it need not be idle for a batch job.
 fn may_shrink(h: &Holder, w: &Waiter) -> bool {
     may_evict(h, w) || w.may_preempt && w.class > h.class && h.yields_to_higher
 }
 
-/// Cards to keep free for a waiter that must wait for holders to finish.
 fn likely_cards(host: &Host, room: &Headroom, held: &[&Holder], req: &Request) -> Vec<u32> {
     match &req.gpus {
         GpuSelect::None => Vec::new(),
@@ -921,21 +829,16 @@ mod tests {
             )
         };
         let d = run(&llm(true), &job(8_000), elastic(None));
-        // 1000 free and 8000 asked: 7000 off 23000, and the margin.
         let ask = 16_000 - RESIZE_MARGIN_MIB;
         assert_eq!(resizes(&d), vec![(100, ask, Some(1))]);
         assert!(d.preempt.is_empty() && d.grants.is_empty());
-        // Under way: not asked again, and not stopped either.
         let d = run(&llm(true), &job(8_000), elastic(Some(ask)));
         assert!(d.resize.is_empty() && d.preempt.is_empty() && d.grants.is_empty());
         assert_eq!(d.blocked[0].1, "waiting for others to make room");
-        // Needs the floor and a bit less: asks for the floor, accepts no more.
         let d = run(&llm(true), &job(17_900), elastic(None));
         assert_eq!((resizes(&d)[0].1, d.resize[0].limit_mib), (6_000, 6_100));
-        // Too big even at the smallest size: stop.
         let d = run(&llm(true), &job(20_000), elastic(None));
         assert_eq!((d.resize.len(), d.preempt), (0, vec![(100, 1)]));
-        // In use: a batch job may still shrink it, but not stop it.
         let d = run(&llm(false), &job(8_000), elastic(None));
         assert_eq!(resizes(&d), vec![(100, ask, Some(1))]);
         let d = run(&llm(false), &job(20_000), elastic(None));
@@ -955,11 +858,8 @@ mod tests {
             schedule_elastic(h, &Headroom::default(), held, w, &elastic(None))
         };
         assert_eq!(resizes(&run(&h, &[])), vec![(100, 23_000, None)]);
-        // A job that now fits is granted, and the server stays small.
         let d = run(&h, &job(8_000));
         assert_eq!((d.grants.len(), d.resize.len()), (1, 0));
-        // So is a resident server without requests; one that does not fit does
-        // not keep this one small for nothing.
         let idle = |mib| {
             let card = GpuSelect::Pinned(vec![0]);
             let mut w = waiter(1, Class::Service, req(card, mib));
@@ -969,7 +869,6 @@ mod tests {
         let (fits, too_big) = (idle(17_000), idle(20_000));
         assert_eq!((fits.grants.len(), fits.resize.len()), (1, 0));
         assert_eq!((too_big.grants.len(), too_big.resize.len()), (0, 1));
-        // Someone else is in the way.
         h.gpus[0].free_mib = 10_000;
         assert!(run(&h, &[]).resize.is_empty());
     }
@@ -995,7 +894,6 @@ mod tests {
             let r = req(GpuSelect::Pinned(vec![card]), vram);
             [waiter(1, Class::Batch, r)]
         };
-        // A job on either card; the fuller card decides how far for one on both.
         let full = on([1_000, 500]);
         let ask = |mib| vec![(100, mib - RESIZE_MARGIN_MIB, Some(1))];
         assert_eq!(
@@ -1008,7 +906,6 @@ mod tests {
         );
         let both = [waiter(1, Class::Batch, req(GpuSelect::Any(2), 8_000))];
         assert_eq!(resizes(&run(&full, &[two(23_000)], &both)), ask(15_500));
-        // Back to full size only with room on both, and with both to be had.
         let small = [two(6_000)];
         assert_eq!(
             resizes(&run(&on([18_000, 17_000]), &small, &[])),
@@ -1079,7 +976,6 @@ mod tests {
 
     #[test]
     fn declared_ram_is_never_handed_out_twice() {
-        // Nothing says what the server really holds, so all of it counts as used.
         let mut server = llm(false);
         (server.req.ram_mib, server.ram_used_mib) = (100_000, 100_000);
         let (mut h, mut big) = (host(), req(GpuSelect::None, 0));
@@ -1193,7 +1089,6 @@ mod tests {
 
     #[test]
     fn a_start_is_estimated_only_from_known_ends() {
-        // Both cards are full: card 0 until 100 s, card 1 with no end.
         let mut h = host();
         h.gpus[0].free_mib = 1_000;
         h.gpus[1].free_mib = 1_000;
@@ -1213,7 +1108,6 @@ mod tests {
         let d = run(&h, &held, &[any(1), on(2, GpuSelect::Pinned(vec![1]))]);
         assert_eq!(d.eta_s, BTreeMap::from([(1, 100)]), "{d:?}");
 
-        // Behind a reservation: after it ends, or unknown if it never does.
         let whole = |id, time_s| Waiter {
             time_s,
             ..on(id, GpuSelect::Pinned(vec![0]))
@@ -1226,11 +1120,9 @@ mod tests {
         let d = run(&h, &held, &[long, whole(2, None)]);
         assert_eq!(d.eta_s, BTreeMap::from([(1, 100)]), "{d:?}");
 
-        // Nobody knows when one leaves that should have left already.
         let stuck = [holder(100, 0, Some(0)), holder(101, 1, Some(50))];
         assert!(run(&h, &stuck, &[any(1)]).eta_s.is_empty());
 
-        // Held back by something else: no guess.
         let mut dependent = any(1);
         dependent.held = Some("dependency".into());
         let mut over = any(2);

@@ -43,7 +43,6 @@ function Shell() {
   useEffect(() => {
     const job = route.page === 'jobs' && route.id
     document.title = `${route.page === 'docs' ? docTitle(route.id) : job ? `Job ${job}` : PAGES[route.page] ?? 'Not found'} · vramd`
-    // Move focus to the content after navigating or paging, but not on first load.
     if (first.current !== navKey) {
       first.current = null
       if (route.page !== 'docs') window.scrollTo(0, 0)

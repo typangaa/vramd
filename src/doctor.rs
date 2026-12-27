@@ -1,5 +1,3 @@
-//! `vramd doctor`: read-only checks, in plain words. It changes nothing.
-
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -31,7 +29,6 @@ impl Report {
     }
 }
 
-/// Exit status 1 if anything is wrong; warnings alone give 0.
 pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
     let mut r = Report::default();
     let system = paths::system_mode();
@@ -41,7 +38,8 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
         "single-user mode: limits guard against accidents, not against other users"
     });
     let path = config.unwrap_or_else(|| paths::config_for(system));
-    let config = Config::load(&path).unwrap_or_else(|e| {
+    let read = if system { Config::read } else { Config::load };
+    let config = read(&path).unwrap_or_else(|e| {
         r.fail(format!("configuration {}: {e:#}", path.display()));
         Config::default()
     });
@@ -78,16 +76,27 @@ pub async fn run(config: Option<PathBuf>, dev: &Path) -> Result<i32> {
     let root = unsafe { libc::getuid() } == 0;
     unit_checks(&mut r, &config, system, root, &["systemctl"]).await;
     database_check(&mut r, system);
-    // What the running daemon knows to be wrong, such as a port held by another.
+    let keys = config
+        .services
+        .iter()
+        .filter_map(|s| s.backend_key_file.as_ref());
+    for key in keys.filter(|_| system && root) {
+        let mut read = Command::new("runuser");
+        read.args(["-u", helper::USER, "--", "test", "-r"]).arg(key);
+        if !read.status().await.is_ok_and(|s| s.success()) {
+            r.fail(format!("the vramd user cannot read {}", key.display()));
+        }
+    }
     let socket = paths::client_socket();
     let asked = crate::client::json::<Status>(&socket, "GET", "/v1/status", vec![]);
-    if let Some(error) = asked.await.ok().and_then(|s| s.error) {
-        r.fail(format!("the daemon reports: {error}"));
+    match asked.await.map(|s| s.error) {
+        Ok(Some(error)) => r.fail(format!("the daemon reports: {error}")),
+        Ok(None) => r.ok("the daemon answers"),
+        Err(e) => r.fail(format!("{e:#}")),
     }
     Ok(i32::from(r.failed))
 }
 
-/// `live`: the helper reads this file, so not a draft.
 fn config_checks(r: &mut Report, path: &Path, live: bool, config: &Config, system: bool) {
     let shown = path.display();
     if system && live && path.exists() && !helper::root_only(path) {
@@ -109,10 +118,8 @@ fn config_checks(r: &mut Report, path: &Path, live: bool, config: &Config, syste
     }
 }
 
-/// Returns how the helper is started.
 async fn helper_checks(r: &mut Report) -> String {
     let socket = Path::new(helper::RUN_DIR).join("sock");
-    // Any answer will do: it serves only the vramd user.
     match std::os::unix::net::UnixStream::connect(&socket) {
         Ok(_) => r.ok("the helper is reachable"),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -121,6 +128,12 @@ async fn helper_checks(r: &mut Report) -> String {
         Err(e) => r.fail(format!(
             "the helper does not answer ({e}): systemctl status vramd-helper"
         )),
+    }
+    for dir in [helper::RUN_DIR, helper::LOG_DIR].map(Path::new) {
+        // Not its parents: on Ubuntu the group syslog may write in /var/log.
+        if std::fs::metadata(dir).is_ok_and(|m| m.uid() != 0 || m.mode() & 0o022 != 0) {
+            r.fail(format!("others than root can write in {}", dir.display()));
+        }
     }
     unit_property("ExecStart", "vramd-helper.service").await
 }
@@ -134,15 +147,12 @@ async fn unit_property(property: &str, unit: &str) -> String {
     text.unwrap_or_default()
 }
 
-/// The `--always` users of a helper with this command line, if it enforces
-/// device access.
 fn always_let_in(command: &str) -> Option<Vec<&str>> {
     let words: Vec<&str> = command.split([' ', '=']).collect();
     let users = words.windows(2).filter(|w| w[0] == "--always");
     (words.contains(&"--enforce-devices")).then(|| users.map(|w| w[1]).collect())
 }
 
-/// A server holds no lease, so enforcement shuts it out unless it runs as root.
 async fn service_user_checks(r: &mut Report, config: &Config, always: &[&str]) {
     for s in &config.services {
         let Control::Systemd { systemd, user } = &s.control else {
@@ -161,7 +171,6 @@ async fn service_user_checks(r: &mut Report, config: &Config, always: &[&str]) {
     }
 }
 
-/// `user` as in a unit's `User=`: a name, a uid or nothing for root.
 fn shut_out(user: &str, always: &[&str]) -> bool {
     let uid = |u: &str| entry("passwd", u, 2).unwrap_or_else(|| u.into());
     let user = uid(user);
@@ -188,7 +197,6 @@ fn node_checks(r: &mut Report, dev: &Path, system: bool, enforced: bool) {
     }
     let all = open.join(" ");
     if enforced {
-        // `nvidia-modprobe` sets the uvm nodes back to 0666 whatever the driver says.
         let (uvm, cards): (Vec<&str>, Vec<&str>) =
             open.iter().partition(|n| n.starts_with("nvidia-uvm"));
         if !cards.is_empty() {
@@ -228,7 +236,6 @@ fn node_checks(r: &mut Report, dev: &Path, system: bool, enforced: bool) {
 fn cgroup_checks(r: &mut Report, system: bool, pin_cpus: bool) {
     // SAFETY: getuid() takes no arguments and cannot fail.
     let uid = unsafe { libc::getuid() };
-    // A user manager can only limit what was delegated to it.
     let at = match system {
         true => "/sys/fs/cgroup/cgroup.controllers".into(),
         false => format!(
@@ -254,7 +261,6 @@ fn cgroup_checks(r: &mut Report, system: bool, pin_cpus: bool) {
     }
 }
 
-/// What matters only when users do not trust each other.
 async fn user_checks(r: &mut Report) {
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap_or_default();
     let hidden = mounts.lines().any(|l| {
@@ -271,7 +277,6 @@ async fn user_checks(r: &mut Report) {
         r.warn("/proc is mounted with hidepid: the vramd user needs its gid= group to tell whose GPU process is whose");
     }
     for group in ["docker", "lxd", "incus-admin", "disk"] {
-        // The last field of the entry.
         if let Some(members) = entry("group", group, 3).filter(|m| !m.is_empty()) {
             r.warn(format!(
                 "group {group} ({members}) can become root, past every limit"
@@ -310,7 +315,6 @@ fn backend_checks(r: &mut Report, config: &Config, system: bool) {
     }
 }
 
-/// Cards a service names that are missing or too small for it.
 fn misfits<'a>(s: &'a Service, cards: &'a [GpuInfo]) -> impl Iterator<Item = String> + 'a {
     s.gpus.iter().filter_map(move |&i| {
         let why = match cards.iter().find(|g| g.index == i) {
@@ -322,7 +326,6 @@ fn misfits<'a>(s: &'a Service, cards: &'a [GpuInfo]) -> impl Iterator<Item = Str
     })
 }
 
-/// `systemctl` is the command to ask with.
 async fn unit_checks(
     r: &mut Report,
     config: &Config,
@@ -334,7 +337,6 @@ async fn unit_checks(
         let Control::Systemd { systemd, user } = &s.control else {
             continue;
         };
-        // In system mode a unit is the system's, unless it names its user.
         let manager = match user {
             Some(u) if system && !root => {
                 r.warn(format!(
@@ -362,7 +364,6 @@ async fn unit_checks(
     }
 }
 
-/// Whether something in `/proc/net/tcp{,6}` listens on `port` off loopback.
 fn exposed(tcp: &str, port: u16) -> bool {
     tcp.lines().any(|line| {
         let mut f = line.split_whitespace().skip(1);
@@ -370,7 +371,6 @@ fn exposed(tcp: &str, port: u16) -> bool {
         let Some((address, at)) = local.and_then(|l| l.split_once(':')) else {
             return false;
         };
-        // Addresses are printed as native-endian words: 127.x ends in 7F.
         let loopback = match address.len() {
             8 => address.ends_with("7F"),
             _ => {
@@ -388,7 +388,6 @@ fn database_check(r: &mut Report, system: bool) {
         false => paths::state_dir(),
     };
     let db = dir.join("vramd.db");
-    // Opening for writing changes nothing.
     match std::fs::OpenOptions::new().append(true).open(&db) {
         Ok(_) => r.ok(format!("database {} is writable", db.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -414,7 +413,6 @@ mod tests {
             r.failed
         };
         let failed = |path: &Path, text: &str, system| judged(path, true, text, system);
-        // Ours, not root's (tests do not run as root).
         assert!(failed(file.path(), "", true));
         assert!(!failed(file.path(), "", false));
         assert!(!judged(file.path(), false, "", true));
@@ -501,7 +499,6 @@ mod tests {
         let on = line("--always gdm --enforce-devices --always=daemon");
         let always = always_let_in(&on).unwrap();
         assert_eq!(always, ["gdm", "daemon"]);
-        // Root needs no grant; the others do, by name or uid.
         for (user, out) in [
             ("", false),
             ("root", false),

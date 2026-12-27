@@ -1,7 +1,3 @@
-//! `vramd job-exec`: the first process of a submitted job. It already runs as the
-//! submitting user (systemd changed uid and groups), reads the job from stdin,
-//! and becomes it. Nothing about the job is in argv or in unit properties.
-
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -9,10 +5,8 @@ use std::process::{Command, Stdio};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Also the limit on a whole helper request.
 pub const MAX_SPEC: u64 = 1 << 20;
 
-/// What to run. All of it is the user's own data.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
@@ -37,18 +31,15 @@ impl Spec {
     }
 }
 
-/// A name a shell would accept for a variable.
 pub fn env_name(k: &str) -> bool {
     !k.is_empty()
         && !k.starts_with(|c: char| c.is_ascii_digit())
         && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// Only returns if the job could not be started: the exit code and why.
 pub fn run() -> (i32, anyhow::Error) {
     match prepare() {
         Err(e) => (126, e),
-        // exec replaces this process; PATH is looked up in the job's own environment.
         Ok(mut command) => (127, anyhow::Error::new(command.exec()).context("exec")),
     }
 }

@@ -4,11 +4,9 @@ true_job() { start_job 201 "$1" / '[]' '["true"]'; }
 for uid in 0 999 65534 65535 61184 4242 "$(id -u vramd)" 4294967295; do
     refused "$(true_job "$uid")"
 done
-# A real account below the limit is refused too.
 useradd -r sysacct
 refused "$(true_job "$(id -u sysacct)")"
 
-# Only the vramd user, whatever the file permissions say.
 request='{"verb":"show"}'
 reply=$(printf '%s' "$request" | python3 /usr/local/lib/helper-client.py)
 [[ $reply == *'caller not allowed'* ]] || fail "root: $reply"
@@ -40,7 +38,6 @@ refused "$(python3 -c 'print("{\"verb\":\"show\",\"x\":\"" + "a" * 1500000 + "\"
 eq "helper still up" "$(systemctl is-active vramd-helper)" active
 eq "no unit was made" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 
-# Strings that a shell or systemd would expand arrive as they are.
 ok "$(start_job 203 "$alice" /home/alice '[]' \
     '["printf","%s\n","$(touch /tmp/pwned)","${HOME}","%h","; id","$$"]' \
     '[["PATH","/usr/bin:/bin"],["X","y\nUser=root"]]')"
@@ -53,21 +50,18 @@ $$'
 [ ! -e /tmp/pwned ] || fail "something was expanded"
 drop 203
 
-# Links. Nobody but root can plant one where the helper works...
 echo original >/root/victim
 for user in vramd alice bob; do
     for path in "/var/log/vramd/204.$alice.log" /run/vramd-helper/spec/204; do
         if runuser -u "$user" -- ln -s /root/victim "$path" 2>/dev/null; then fail "$user planted $path"; fi
     done
 done
-# ...their links elsewhere change nothing...
 runuser -u alice -- ln -s /root/victim /home/alice/204.log
 runuser -u alice -- ln -s /root/victim /tmp/204
 ok "$(start_job 204 "$alice" /home/alice '[]' '["sh","-c","echo hi >204.log || true"]')"
 wait_for "job" unit_is 204 exited
 eq "victim after a job" "$(cat /root/victim)" original
 drop 204
-# ...and even one planted by root is not written through or read.
 ln -s /root/victim /run/vramd-helper/spec/205
 refused "$(start_job 205 "$alice" /home/alice '[]' '["true"]')"
 drop 205

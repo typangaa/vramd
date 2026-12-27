@@ -1,5 +1,4 @@
 # The Claude Code plugin is in the package, and its hook gives a command a unit of its
-# own, except inside a vramd job.
 VRAMD_PATH=/usr/bin/vramd
 plugin=/usr/share/vramd/plugins/vramd
 python3 -m json.tool /usr/share/vramd/.claude-plugin/marketplace.json >/dev/null

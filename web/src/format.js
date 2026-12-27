@@ -1,7 +1,6 @@
 export const ENDED = ['done', 'failed', 'cancelled', 'timeout']
 export const STATES = ['queued', 'running', 'stopping', ...ENDED]
 
-// A job that asks for cards without a VRAM amount gets them whole.
 export const vram = (job) => (job.vram_mib ? size(job.vram_mib) : job.gpus.length ? 'whole card' : '—')
 
 export const size = (mib) => (mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`)
@@ -18,7 +17,6 @@ export const clockTime = (ms) => new Date(ms).toLocaleTimeString(undefined, {
   hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit',
 })
 
-// The time of day, with the day where it is not today's.
 export function hm(s) {
   const at = new Date(s * 1000)
   const text = at.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -27,7 +25,6 @@ export function hm(s) {
     : `${at.toLocaleDateString(undefined, { weekday: 'short' })} ${text}`
 }
 
-// Nothing measured is not zero.
 export const held = (mib) => (mib ? size(mib) : '—')
 export const cores = (n) => (n == null ? '—' : `${n.toFixed(1)} cores`)
 

@@ -1,5 +1,4 @@
 # Restarts and crashes of the daemon and the helper keep jobs and leases.
-# Whatever fails, leave no job or client behind for the scripts that follow.
 cleanup() {
     set +e
     rm -f /tmp/run-flag
@@ -11,7 +10,6 @@ cleanup() {
 trap cleanup EXIT
 job=$(ssubmit alice --gpu 0 -- sh -c 'echo up; exec sleep 715')
 short=$(ssubmit alice --no-gpu -- sh -c 'sleep 8; exit 5')
-# The run ends when the flag file is removed, not after a time.
 touch /tmp/run-flag
 sys alice run --no-gpu --cpus 1 --ram 200M -- sh -c 'while [ -e /tmp/run-flag ]; do sleep 1; done; exit 9' >/tmp/run 2>&1 &
 runner=$!
@@ -21,7 +19,6 @@ running() { [ "$(sys carol status --json | grep -c '"state": "running"')" = "$1"
 wait_for "all running" running 4
 pid=$(pgrep -fx 'sleep 715')
 
-# Ends while the daemon is away; the unit keeps the result.
 systemctl stop vramd
 ended() { ! unit_is "$short" running; }
 wait_for "the short job to end while the daemon is away" ended
@@ -39,7 +36,6 @@ systemctl restart vramd-helper
 wait_for "helper" helper '{"verb":"show"}'
 eq "the daemon was left alone" "$(systemctl show -p MainPID --value vramd)" "$daemon"
 
-# Without the helper: said so, nothing starts, nothing is lost.
 systemctl stop vramd-helper
 degraded() { sys bob status | grep '^ERROR: the helper cannot be asked' >/dev/null; }
 wait_for "degraded" degraded
@@ -51,7 +47,6 @@ systemctl start vramd-helper
 swait "$waiting" done
 if degraded; then fail "still degraded"; fi
 
-# Cancelled while the helper is away for a moment: it still gets its SIGTERM.
 polite=$(ssubmit bob --no-gpu -- sleep 716)
 wait_for "it to start" pgrep -fx 'sleep 716'
 sleep 1
@@ -61,14 +56,12 @@ systemctl start vramd-helper
 swait "$polite" cancelled
 eq "ended by SIGTERM" "$(sjob "$polite" detail)" "cancelled, exit 143"
 
-# A helper that is restarted while it starts a job does not fail the job.
 ids=
 hits=0
 for _ in $(seq 8); do
     systemctl reset-failed vramd-helper 2>/dev/null || true
     id=$(ssubmit bob --no-gpu -- true)
     ids="$ids $id"
-    # The spec is there only while the job is being started.
     for _ in $(seq 100000); do
         if [ -e "/run/vramd-helper/spec/$id" ]; then hits=$((hits + 1)); break; fi
     done
@@ -77,7 +70,6 @@ done
 [ "$hits" -gt 0 ] || fail "never caught a job being started"
 for id in $ids; do swait "$id" done; done
 
-# No room for the log: the job waits, and runs once there is.
 systemctl stop vramd-helper
 mount -t tmpfs -o nr_inodes=1 tmpfs /var/log/vramd
 systemctl reset-failed vramd-helper 2>/dev/null || true

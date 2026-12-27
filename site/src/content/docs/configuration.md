@@ -10,7 +10,7 @@ sudo systemctl reload vramd     # single-user: systemctl --user reload vramd
 vramd admin reload              # the same, for admins; SIGHUP also works
 ```
 
-The file must exist. It is checked as at startup, and applied as a whole or not
+For a reload the file must exist. It is checked as at startup, and applied as a whole or not
 at all; the command says what was wrong (after a SIGHUP, the journal does).
 Jobs, leases and LLM requests go on.
 

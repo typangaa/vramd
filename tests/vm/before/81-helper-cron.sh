@@ -12,7 +12,6 @@ eq "from cron" "$(cat $out)" 'nvidiactl EACCES
 nvidia0 EACCES
 nvidia1 EACCES'
 
-# Back to enforcement off, which changes nothing on the nodes.
 dev=/dev/vramd-fake
 rm $dev/*
 mknod -m 666 $dev/nvidiactl c 195 255

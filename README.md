@@ -31,7 +31,7 @@ The web interface, always at <http://127.0.0.1:8787>, serves the same documentat
 
 2.0 is a release candidate; the latest release is 1.0.0, so build the package
 from source until 2.0 is released. That needs a C compiler (`sudo apt install
-build-essential`) and Rust 1.82 or later from [rustup.rs](https://rustup.rs); the
+build-essential`) and Rust 1.85 or later from [rustup.rs](https://rustup.rs); the
 one in Ubuntu 24.04 is older. Use one mode on a machine.
 
 **Single-user mode** (`~/.config/vramd/config.toml`):

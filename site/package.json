@@ -1,7 +1,6 @@
 {
   "name": "vramd-site",
   "private": true,
-  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "generate": "node scripts/generate.js",

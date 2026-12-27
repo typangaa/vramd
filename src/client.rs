@@ -1,5 +1,3 @@
-//! The command line's side of the control socket.
-
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -18,12 +16,9 @@ use crate::proto::{Ask, Event, Grant, Kind};
 use crate::runner::{self, Runner};
 use crate::status::Ended;
 
-/// How long a queued client waits for a restarting daemon.
 const RECONNECT: Duration = Duration::from_secs(60);
-/// How often `wait` asks.
 const POLL: Duration = Duration::from_secs(2);
 
-/// One HTTP/1 request on a connection of its own. `key` is an `Authorization` header.
 pub async fn send(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     (method, host, path): (&str, &str, &str),
@@ -81,7 +76,6 @@ pub async fn json<T: serde::de::DeserializeOwned>(
     )?)
 }
 
-/// Splits the lease stream into events.
 struct Events {
     body: Incoming,
     buffer: Vec<u8>,
@@ -95,7 +89,6 @@ impl Events {
         }
     }
 
-    /// `None` when the daemon has gone. Cancel safe.
     async fn next(&mut self) -> Option<Event> {
         loop {
             if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
@@ -113,7 +106,6 @@ impl Events {
     }
 }
 
-/// Print a submitted job's output, with `follow` until it ends.
 pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
     use std::io::Write;
     let path = format!("/v1/jobs/{id}/log?follow={follow}");
@@ -127,8 +119,6 @@ pub async fn logs(socket: &Path, id: u64, follow: bool) -> Result<()> {
     Ok(())
 }
 
-/// Block until job `id`, or its array, has ended, and say how. Returns the
-/// exit code. Rides out a restart of the daemon.
 pub async fn wait(socket: &Path, id: u64, array: bool, timeout: Option<u64>) -> Result<i32> {
     let path = format!("/v1/jobs/{id}/wait?array={array}");
     let ask = || json::<Option<Ended>>(socket, "GET", &path, Vec::new());
@@ -138,7 +128,6 @@ pub async fn wait(socket: &Path, id: u64, array: bool, timeout: Option<u64>) -> 
             match ask().await {
                 Ok(Some(end)) => return Ok(end),
                 Ok(None) => answered = Some(Instant::now()),
-                // An HTTP status, or a daemon that was never there or is gone.
                 Err(e)
                     if e.to_string().starts_with('4')
                         || answered.is_none_or(|t| t.elapsed() > RECONNECT) =>
@@ -153,7 +142,6 @@ pub async fn wait(socket: &Path, id: u64, array: bool, timeout: Option<u64>) -> 
     let limit = timeout.map_or(Duration::MAX, Duration::from_secs);
     let ended = match tokio::time::timeout(limit, ended).await {
         Ok(ended) => ended?,
-        // It may have ended since it was last asked about.
         Err(_) => match tokio::time::timeout(POLL, ask()).await {
             Ok(Ok(Some(end))) => end,
             _ => bail!("job {id} has not ended yet (--timeout)"),
@@ -163,21 +151,17 @@ pub async fn wait(socket: &Path, id: u64, array: bool, timeout: Option<u64>) -> 
     Ok(ended.code)
 }
 
-/// Take the lease up again, waiting for the daemon to come back. Fails when it
-/// says no.
 async fn reattach(socket: &Path, id: u64, waiting: bool) -> Result<Events> {
     loop {
         let body = serde_json::to_vec(&serde_json::json!({ "waiting": waiting }))?;
         match call(socket, "POST", &format!("/v1/lease/{id}"), body).await {
             Ok(res) => return Ok(Events::new(res)),
-            // An HTTP status, not a failure to connect.
             Err(e) if e.to_string().starts_with('4') => return Err(e),
             Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
         }
     }
 }
 
-/// The job's id and grant, riding out a restart of the daemon.
 async fn granted(socket: &Path, events: &mut Events) -> Result<(u64, Grant)> {
     let mut job = 0;
     loop {
@@ -203,8 +187,6 @@ async fn granted(socket: &Path, events: &mut Events) -> Result<(u64, Grant)> {
     }
 }
 
-/// Hold a lease while running `ask.cmd` here (or until Ctrl-C without one).
-/// Returns the exit code.
 pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
     let body = serde_json::to_vec(&ask)?;
     let res = call(socket, "POST", "/v1/lease", body).await?;
@@ -240,7 +222,6 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
     }
 
-    // An adopted client is limited already, and so is what it starts.
     let systemd = !grant.adopted && std::env::var_os("VRAMD_NO_SYSTEMD").is_none();
     let argv = runner::pinned(&grant.limits, &ask.cmd);
     let mut command = if systemd {
@@ -273,7 +254,6 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
 
     let mut kill_at: Option<tokio::time::Instant> = None;
     let mut connected = true;
-    // The daemon no longer knows the lease.
     let mut refused = false;
     let status = loop {
         tokio::select! {
@@ -330,12 +310,10 @@ pub async fn lease(socket: &Path, ask: Ask) -> Result<i32> {
         }
         anyhow::Ok(())
     };
-    let _ = tokio::time::timeout(Duration::from_secs(10), report).await;
+    let _ = tokio::time::timeout(Duration::from_secs(60), report).await;
     Ok(code)
 }
 
-/// Signal the command: its whole unit or scope where there is one.
-/// Whether a terminal sends its Ctrl-C to us, and so to our child.
 fn in_foreground() -> bool {
     use std::os::fd::AsRawFd;
     std::fs::File::open("/dev/tty").is_ok_and(|tty| {
@@ -359,7 +337,6 @@ async fn send_signal(systemd: bool, grant: &Grant, pid: i32, sig: i32) {
     }
 }
 
-/// The other processes in our scope, if we are in `unit`.
 fn scope_peers(unit: &str) -> Option<Vec<i32>> {
     let group = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let group = group.trim_end().strip_prefix("0::")?;

@@ -23,7 +23,6 @@ chmod 644 /usr/local/lib/helper-client.py
 for unit in vramd-helper.service vramd.service; do
     sed 's|/usr/bin/vramd|/usr/local/bin/vramd|' "/root/system/$unit" >"/etc/systemd/system/$unit"
 done
-# Stand-in cards: driver information in /etc, nodes (made later) under /dev.
 install -d /etc/vramd/gpu-proc/0000:01:00.0 /etc/vramd/gpu-proc/0000:02:00.0 /etc/systemd/system/vramd-helper.service.d
 printf 'Model: \t fake\nGPU UUID: \t GPU-a\nDevice Minor: \t 0\n' >/etc/vramd/gpu-proc/0000:01:00.0/information
 printf 'Model: \t fake\nGPU UUID: \t GPU-b\nDevice Minor: \t 1\n' >/etc/vramd/gpu-proc/0000:02:00.0/information
@@ -35,7 +34,6 @@ wait_for "helper socket" test -S /run/vramd-helper/sock
 eq "socket owner" "$(stat -c '%U:%G %a' /run/vramd-helper/sock)" "root:vramd 660"
 eq "log dir" "$(stat -c '%U:%G %a' /var/log/vramd)" "root:vramd 750"
 
-# No NVIDIA nodes exist: asking for a card still works (nothing to allow).
 alice=$(id -u alice)
 secret=hunter2-topsecret
 env="[[\"PATH\",\"/usr/bin:/bin\"],[\"SECRET\",\"$secret\"]]"
@@ -53,9 +51,7 @@ eq "cpu quota" "$(systemctl show -p CPUQuotaPerSecUSec --value $unit)" 1s
 eq "device policy" "$(systemctl show -p DevicePolicy --value $unit)" closed
 eq "spec removed" "$(ls -A /run/vramd-helper/spec)" ""
 
-# Nothing bob can look at holds her environment.
 as_bob() { runuser -u bob -- "$@"; }
-# Each look must work for bob at all, or finding nothing means nothing.
 shown=$(as_bob systemctl show --no-pager $unit)
 grep -q '^DevicePolicy=closed' <<<"$shown" || fail "bob cannot ask systemd: test is wrong"
 if grep -q "$secret" <<<"$shown"; then fail "secret in systemctl show"; fi
@@ -73,7 +69,6 @@ tr '\0' '\n' <"/proc/$pid/environ" | grep "SECRET=$secret" >/dev/null || fail "t
 if as_bob cat "/var/log/vramd/101.$alice.log" 2>/dev/null; then fail "bob read her log"; fi
 if as_bob ls /run/vramd-helper 2>/dev/null; then fail "bob listed the helper directory"; fi
 
-# A job that is still running keeps its log.
 refused "{\"verb\":\"unlog\",\"logs\":[[101,$alice]]}"
 [ -f "/var/log/vramd/101.$alice.log" ] || fail "a running job lost its log"
 
@@ -82,7 +77,6 @@ ok '{"verb":"reap","id":101,"kind":"job"}'
 drop 101
 [ ! -e "/var/log/vramd/101.$alice.log" ] || fail "log kept"
 
-# Exit status is kept until reaped.
 ok "$(start_job 102 "$alice" /home/alice '[]' '["sh","-c","exit 3"]')"
 wait_for "job to fail" unit_is 102 failed
 eq status "$(unit_field 102 status)" 3
@@ -90,7 +84,6 @@ ok "$(start_job 103 "$alice" /home/alice '[]' '["true"]')"
 wait_for "job to exit" unit_is 103 exited
 eq status "$(unit_field 103 status)" 0
 
-# A directory she may not enter fails as her, not as root.
 install -d -m 700 /srv/roots && echo private >/srv/roots/f
 ok "$(start_job 104 "$alice" /srv/roots '[]' '["cat","f"]')"
 wait_for "cwd refusal" unit_is 104 failed
@@ -100,7 +93,6 @@ if job_log 104 | grep '^private' >/dev/null; then fail "read as root"; fi
 for i in 102 103 104; do ok "{\"verb\":\"reap\",\"id\":$i,\"kind\":\"job\"}"; done
 eq "units left" "$(helper '{"verb":"show"}')" '{"ok":true,"offset":0,"len":0}'
 
-# Stopping takes the whole cgroup, including a child that ignores SIGTERM.
 ok "$(start_job 105 "$alice" /home/alice '[]' \
     '["sh","-c","(trap \"\" TERM; exec sleep 701) & sleep 702 & wait"]')"
 wait_for "children" pgrep -fx 'sleep 701'
@@ -112,7 +104,6 @@ pgrep -fx 'sleep 701' >/dev/null || fail "the stubborn child should have survive
 ok '{"verb":"signal","id":105,"kind":"job","force":true}'
 wait_for "SIGKILL" gone 'sleep 701'
 ok '{"verb":"reap","id":105,"kind":"job"}'
-# Also when the main process has already ended and left something behind.
 ok "$(start_job 106 "$alice" /home/alice '[]' '["sh","-c","sleep 703 & exit 0"]')"
 wait_for "job to exit" unit_is 106 exited
 ok '{"verb":"reap","id":106,"kind":"job"}'

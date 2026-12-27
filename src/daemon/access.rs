@@ -1,14 +1,9 @@
-//! Who is asking, and what they may see: everyone their own jobs, admins all.
-//! Others' jobs are anonymous occupancy, and acting on one answers as if it did
-//! not exist. In user mode the socket lets in only the owner, who is an admin.
-
 use std::process::Command;
 
 use super::jobs::KEYS;
 use super::*;
 use crate::probe::GpuProcess;
 
-/// 256 random bits as hex, read from `source`.
 fn random(source: &str) -> Result<String> {
     use std::io::Read;
     let mut bytes = [0u8; 32];
@@ -17,7 +12,6 @@ fn random(source: &str) -> Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The process behind a request, as the kernel names it.
 #[derive(Debug, Clone, Copy)]
 pub struct Caller {
     pub uid: u32,
@@ -32,15 +26,11 @@ impl Caller {
     }
 }
 
-/// The third field of a `passwd` or `group` entry, or the first: id or name.
 pub(crate) fn entry(database: &str, key: &str, field: usize) -> Option<String> {
-    let out = Command::new("getent").args([database, "--", key]).output();
-    let line = String::from_utf8(out.ok()?.stdout).ok()?;
+    let line = ask(&["getent", database, "--", key]).ok()?;
     line.trim().split(':').nth(field).map(str::to_string)
 }
 
-/// Looked up at most once a minute, and never under the daemon's lock: a slow
-/// directory service must not stall everyone.
 pub fn user_name(uid: u32) -> String {
     static NAMES: std::sync::Mutex<BTreeMap<u32, (Instant, String)>> =
         std::sync::Mutex::new(BTreeMap::new());
@@ -56,13 +46,35 @@ pub fn user_name(uid: u32) -> String {
     name
 }
 
-pub(super) fn groups(user: &str) -> Vec<String> {
-    let out = Command::new("id").args(["-Gn", "--", user]).output();
-    let text = String::from_utf8_lossy(&out.map(|o| o.stdout).unwrap_or_default()).into_owned();
-    text.split_whitespace().map(str::to_string).collect()
+pub(super) fn nameless(user: &str) -> bool {
+    user.parse::<u32>().is_ok()
 }
 
-/// An unknown group is an error: a typo must not go unnoticed.
+fn ask(command: &[&str]) -> Result<String> {
+    let out = Command::new("timeout").arg("10").args(command).output()?;
+    let what = command.join(" ");
+    // `id` also fails when one group has no name, but still lists them all.
+    let listed = !out.stdout.is_empty() && out.status.code() != Some(124);
+    anyhow::ensure!(out.status.success() || listed, "{what}: {}", out.status);
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+pub(super) fn groups(user: &str) -> Result<Vec<String>> {
+    if nameless(user) {
+        return Ok(Vec::new());
+    }
+    let names = ask(&["id", "-Gn", "--", user])?;
+    Ok(names.split_whitespace().map(str::to_string).collect())
+}
+
+pub(super) fn limits(all: &config::LimitSet, user: &str) -> policy::Limits {
+    let groups = groups(user).unwrap_or_else(|e| {
+        eprintln!("vramd: no group limits for {user}: {e:#}");
+        Vec::new()
+    });
+    all.resolve(user, &groups)
+}
+
 pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
     if name.is_empty() {
         return Ok(None);
@@ -71,7 +83,6 @@ pub(super) fn group_id(name: &str) -> Result<Option<u32>> {
     Ok(Some(gid.with_context(|| format!("no group {name}"))?))
 }
 
-/// What others may know of a job that holds resources.
 fn anonymous(job: status::Job) -> status::Job {
     status::Job {
         id: 0,
@@ -88,9 +99,6 @@ fn anonymous(job: status::Job) -> status::Job {
 }
 
 impl Daemon {
-    /// A caller of the control socket. `fake` stands in for another user in
-    /// tests: only a user-mode daemon without systemd honours it, and there the
-    /// socket's owner could do anything it allows.
     pub fn caller(
         &self,
         uid: u32,
@@ -117,7 +125,6 @@ impl Daemon {
         }
     }
 
-    /// The status as `who` may see it.
     pub fn status_for(&self, who: &Caller) -> Status {
         let inner = self.lock();
         let snap = &inner.snapshot;
@@ -173,6 +180,7 @@ impl Daemon {
                     Some(remote) => format!("{}, {remote}", s.cfg.listen),
                     None => s.cfg.listen.clone(),
                 },
+                answers: s.handle.answers(),
                 detail: if who.admin {
                     s.detail.clone()
                 } else {
@@ -213,11 +221,10 @@ impl Daemon {
             jobs: others,
             services,
             error,
+            ended: inner.ended.clone(),
         }
     }
 
-    /// Processes with much GPU memory in no job or service of ours. A `hold`
-    /// without a command covers whatever its user runs on those cards.
     fn outside<'a>(&'a self, inner: &'a Inner) -> impl Iterator<Item = &'a GpuProcess> {
         inner.snapshot.processes.iter().filter(|p| {
             let on = |g: &u32| {
@@ -229,7 +236,6 @@ impl Daemon {
                 system::in_group(&p.cgroup, &j.unit(), self.system)
                     || held && j.rec.gpus.iter().any(on)
             };
-            // The programs of a server that has no unit cannot be told apart.
             let service = |s: &Server| match s.unit() {
                 Some(_) => s.owns(&p.cgroup),
                 None => s.active && s.cfg.gpus.iter().any(on),
@@ -240,7 +246,6 @@ impl Daemon {
         })
     }
 
-    /// Everything, for the metrics, which only count it.
     pub fn status(&self) -> Status {
         self.status_for(&Caller {
             uid: u32::MAX,
@@ -250,7 +255,6 @@ impl Daemon {
         })
     }
 
-    /// A job as `status` shows it, with the states of version 1.
     fn entry(&self, r: &store::Job) -> status::Job {
         let state = match r.state {
             State::Queued => "queued",
@@ -279,7 +283,6 @@ impl Daemon {
         }
     }
 
-    /// A page of jobs, newest first, each with its true state.
     pub fn history(&self, who: &Caller, filter: Filter) -> Result<Vec<status::Past>> {
         let past = self.records(who, filter)?.into_iter().map(|r| {
             let mut job = self.entry(&r);
@@ -295,7 +298,6 @@ impl Daemon {
         Ok(past.collect())
     }
 
-    /// The jobs of `history` themselves; unfinished ones are more current in memory.
     pub fn records(&self, who: &Caller, mut filter: Filter) -> Result<Vec<store::Job>> {
         if !who.admin {
             filter.uid = Some(who.uid);
@@ -315,7 +317,6 @@ impl Daemon {
         let key = format!("vk_{}", random("/dev/urandom")?);
         let hash = crate::gate::hash_key(&key);
         let mut inner = self.lock();
-        // Each is a write on disk, so they count like submits.
         if !who.admin && !inner.may_submit(who.uid) {
             bail!("making keys too fast: try again in a moment");
         }
@@ -343,7 +344,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// A consistent copy of the database. The scheduler waits meanwhile.
     pub fn backup(&self, who: &Caller, dest: &Path) -> Result<()> {
         if !who.admin {
             bail!("only an admin may do that");
@@ -351,13 +351,21 @@ impl Daemon {
         if !dest.is_absolute() {
             bail!("the backup needs an absolute path");
         }
-        self.lock().store.backup(dest)
+        Store::backup(&self.dir.join("vramd.db"), dest)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_without_a_name_does_not_hide_the_others() {
+        let sh = |script| ask(&["sh", "-c", script]);
+        assert_eq!(sh("echo dev 4242; exit 1").unwrap().trim(), "dev 4242");
+        assert!(sh("exit 1").is_err());
+        assert!(sh("echo dev; exit 124").is_err());
+    }
 
     #[test]
     fn missing_randomness_is_an_error_not_a_panic() {

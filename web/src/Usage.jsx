@@ -12,7 +12,6 @@ const TABS = [['now', 'Using now'], ['log', 'History log'], ['days', 'Per day']]
 const METRICS = [['vram', 'VRAM'], ['ram', 'RAM'], ['cpu', 'CPU']]
 const TIP = 8
 
-// The range and the tab are in the URL, so back and forward work.
 export default function Usage({ query, hideBanner = false, status }) {
   const hours = RANGES.find(([h]) => h === query.get('hours'))?.[0] ?? '24'
   const tab = query.has('days') ? 'days' : TABS.find(([t]) => t === query.get('tab'))?.[0] ?? 'now'

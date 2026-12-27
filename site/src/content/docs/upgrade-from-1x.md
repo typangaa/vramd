@@ -9,7 +9,7 @@ Follow these steps before starting vramd 2.0 on a machine that ran 1.x.
    holds unfinished jobs.
 2. Upgrade daemon and clients together.
 3. Old job files are renamed to `*.v1`. Ids continue; old jobs and logs are not
-   shown or pruned.
+   shown or pruned: delete them when you no longer need them.
 4. The HTML dashboard is replaced by the [web interface](web-interface.md) at the
    same address, and its `/v1/status` on TCP is gone. `dashboard` must be a
    loopback address.

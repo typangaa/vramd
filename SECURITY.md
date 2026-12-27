@@ -63,9 +63,14 @@ Known limits:
   pass for the server and be sent that key, by health checks as well. Use a port
   below 1024 where that matters.
 - Each address vramd listens on takes 256 connections, at most 128 of them from
-  one other machine, and drops a client that takes nothing for 5 minutes. Two
-  machines that can reach `remote_listen` can still fill it without a key:
+  one other machine (an IPv6 /64 counts as one). It drops a client that has not
+  sent the head of its request within 30 seconds, or acknowledges nothing for 5
+  minutes. Two machines that can reach `remote_listen` can still fill it without a key:
   firewall it if you do not trust the network.
+- While vramd is down, any local user can also take `listen` or `remote_listen`
+  and collect the keys of its clients. `status` and `doctor` report a port that
+  another program holds. With users you do not trust, use ports below 1024: only
+  root and vramd can take those.
 - Keys are stored as SHA-256 hashes. The gate speaks plain HTTP: beyond
   loopback, put a TLS proxy in front.
 
@@ -74,7 +79,7 @@ Known limits:
 It has no login and listens on loopback only. It only shows: no request to it
 changes anything. **Every local user, and every program on the machine, can read**
 the cards, LLM servers, usage, and the names, owners and resources of all jobs,
-also in single-user mode. It never shows commands, directories or logs. With
+also in single-user mode. It never shows commands or logs; an error text may name a file. With
 `[daemon] web_names = false` it shows totals only. It checks `Host`, so that a
 web site cannot read it through your browser, and sends a strict
 Content-Security-Policy. `/metrics` has machine totals.
