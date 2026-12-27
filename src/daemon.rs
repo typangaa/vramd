@@ -180,10 +180,10 @@ pub fn notify(state: &str) {
 }
 
 /// MiB held on each card by the processes of `unit`.
-fn vram_of(snap: &Snapshot, unit: &str, strict: bool) -> BTreeMap<u32, u64> {
+fn vram_of(snap: &Snapshot, own: impl Fn(&str) -> bool) -> BTreeMap<u32, u64> {
     let mut used = BTreeMap::new();
     for p in &snap.processes {
-        if !system::in_group(&p.cgroup, unit, strict) {
+        if !own(&p.cgroup) {
             continue;
         }
         if let Some(g) = snap.gpus.iter().find(|g| g.uuid == p.uuid) {
@@ -196,8 +196,9 @@ fn vram_of(snap: &Snapshot, unit: &str, strict: bool) -> BTreeMap<u32, u64> {
 /// The RAM and CPU time of the servers. The helper does not list their units, so
 /// they are found by their processes on the cards.
 fn server_usage(servers: &[Server], snap: &Snapshot, usage: &mut HashMap<String, Usage>) {
-    for unit in servers.iter().filter(|s| s.active).filter_map(Server::unit) {
-        let mut groups = snap.processes.iter();
+    for s in servers.iter().filter(|s| s.active) {
+        let Some(unit) = s.unit() else { continue };
+        let mut groups = snap.processes.iter().filter(|p| s.owns(&p.cgroup));
         if let Some(group) = groups.find_map(|p| system::group_of(&p.cgroup, unit)) {
             (usage.entry(unit.into())).or_insert_with(|| crate::runner::group_usage(group));
         }
@@ -284,6 +285,7 @@ impl Daemon {
                     rigid: false,
                     fails: 0,
                     hold_after: None,
+                    home: servers::home(system, cfg),
                 }
             })
             .collect();
@@ -609,7 +611,7 @@ impl Daemon {
             if job.rec.state != State::Running || req.exclusive || !free {
                 continue;
             }
-            let used = vram_of(snap, &job.unit(), self.system);
+            let used = vram_of(snap, self.of_job(&job.unit()));
             let used = used.into_values().max().unwrap_or(0);
             // CUDA's own few hundred MiB are easily forgotten.
             let over = used > req.vram_mib + (req.vram_mib / 10).max(512);
@@ -639,7 +641,7 @@ impl Daemon {
                 req: job.rec.ask.request.clone(),
                 gpus: job.rec.gpus.clone(),
                 // Jobs are only ours in the helper's slice; services run anywhere.
-                vram_used: vram_of(snap, &unit, self.system),
+                vram_used: vram_of(snap, self.of_job(&unit)),
                 ram_used_mib: usage.get(&unit).map_or(0, |u| u.ram_mib),
                 yields_to_higher: job.yields(),
                 yields_to_lower: false,
@@ -656,10 +658,7 @@ impl Daemon {
             let kept = s.keep_until.is_some_and(|t| t > Instant::now());
             // A healthy server that cannot be attributed has what it asked for.
             let settled = state == Svc::Running && s.settled;
-            let mut vram_used = s
-                .unit()
-                .map(|u| vram_of(snap, u, false))
-                .unwrap_or_default();
+            let mut vram_used = vram_of(snap, |group| s.owns(group));
             if settled && vram_used.is_empty() {
                 vram_used = s.cfg.gpus.iter().map(|g| (*g, req.vram_mib)).collect();
             }

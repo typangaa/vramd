@@ -231,7 +231,7 @@ impl Daemon {
             };
             // The programs of a server that has no unit cannot be told apart.
             let service = |s: &Server| match s.unit() {
-                Some(unit) => system::in_group(&p.cgroup, unit, false),
+                Some(_) => s.owns(&p.cgroup),
                 None => s.active && s.cfg.gpus.iter().any(on),
             };
             p.used_mib >= OUTSIDE_MIB

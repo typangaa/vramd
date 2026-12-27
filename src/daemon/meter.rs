@@ -49,7 +49,7 @@ impl Daemon {
         for j in jobs.values().filter(|j| j.rec.state.holds()) {
             let (unit, peak) = (j.unit(), meter.peaks.entry(j.rec.id).or_default());
             let seen = usage.get(&unit).copied().unwrap_or_default();
-            let vram = vram_of(&inner.snapshot, &unit, self.system).values().sum();
+            let vram = vram_of(&inner.snapshot, self.of_job(&unit)).values().sum();
             peak.vram_mib = peak.vram_mib.max(vram);
             peak.ram_mib = peak.ram_mib.max(seen.ram_mib);
             peak.cpu_ms = peak.cpu_ms.max(seen.cpu_ms);
@@ -88,7 +88,7 @@ impl Daemon {
             let unit = j.unit();
             let seen = usage.get(&unit).copied().unwrap_or_default();
             let mut vram: BTreeMap<u32, u64> = j.rec.gpus.iter().map(|g| (*g, 0)).collect();
-            vram.extend(vram_of(snap, &unit, self.system));
+            vram.extend(vram_of(snap, self.of_job(&unit)));
             held.push(Held {
                 kind: "job",
                 name: j.rec.ask.name.clone(),
@@ -97,28 +97,28 @@ impl Daemon {
                 ram_mib: seen.ram_mib,
                 cpu_milli: rate(unit.clone(), seen.cpu_ms),
             });
-            units.push((unit, self.system));
+            units.push(unit);
         }
         for s in inner.servers.iter().filter(|s| s.active) {
             // Without a unit its processes are not known to be its own.
             let Some(unit) = s.unit() else { continue };
             let seen = usage.get(unit).copied().unwrap_or_default();
-            let own = (snap.processes.iter()).filter(|p| system::in_group(&p.cgroup, unit, false));
+            let own = (snap.processes.iter()).filter(|p| s.owns(&p.cgroup));
             // Processes of one server lock the same file.
             let locked = own.map(|p| probe::locked_mib(p.pid)).max();
             held.push(Held {
                 kind: "service",
                 name: s.cfg.name.clone(),
-                vram: vram_of(snap, unit, false),
+                vram: vram_of(snap, |group| s.owns(group)),
                 ram_mib: seen.ram_mib + locked.unwrap_or(0),
                 cpu_milli: rate(unit.into(), seen.cpu_ms),
                 job: None,
             });
-            units.push((unit.into(), false));
         }
         let alien = |p: &&Proc| {
-            let of = |(unit, strict): &(String, bool)| system::in_group(&p.cgroup, unit, *strict);
-            !units.iter().any(of)
+            let job = |unit: &String| system::in_group(&p.cgroup, unit, self.system);
+            let server = |s: &Server| s.active && s.owns(&p.cgroup);
+            !units.iter().any(job) && !inner.servers.iter().any(server)
         };
         let mut on_cards = BTreeMap::new();
         for p in &snap.processes {

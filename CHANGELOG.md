@@ -38,6 +38,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   shrunk for a job instead of stopped.
 - Limits of the LLM gate against clients without a key or that stop reading: 256
   connections for each address, and 5 minutes for one that takes nothing.
+- In system mode a unit that some user gives the name of an LLM service no longer
+  counts as that service.
 - The web interface names the 20 largest programs outside vramd, with the VRAM of
   desktop programs too, and shows the RAM and CPU of LLM servers in system mode.
 - A batch job shrinks an elastic LLM server between two requests; it need not

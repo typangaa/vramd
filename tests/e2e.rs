@@ -864,12 +864,31 @@ fn a_job_that_was_just_starting_is_not_started_twice() {
     let id = d.submit(&["--gpu", "0"], &script);
     d.job_state(id, "running");
     pause(500);
-    std::fs::write(d.path(&format!("state/jobs/{id}.new")), "").unwrap();
+    let marker = d.path(&format!("state/jobs/{id}.new"));
+    std::fs::write(&marker, "").unwrap();
     d.restart("-KILL");
+    std::fs::remove_file(marker).unwrap();
     let s = d.status().unwrap();
     assert_eq!(job(&s, id)["state"], "running", "{s}");
     d.job_state(id, "done");
     assert_eq!(std::fs::read_to_string(ran).unwrap(), "x\n");
+}
+
+#[test]
+fn an_interrupt_from_no_terminal_reaches_the_command() {
+    use std::os::unix::process::CommandExt;
+    let d = Daemon::start(PLAIN);
+    let ready = d.path("ready");
+    let script = format!(
+        "trap 'exit 9' TERM; touch {}; for i in $(seq 100); do sleep 0.1; done",
+        ready.display()
+    );
+    let args = ["run", "--no-gpu", "--", "sh", "-c", &script];
+    let mut run = d.command().args(args).process_group(0).spawn().unwrap();
+    d.until("the command", |_| ready.exists());
+    let pid = run.id().to_string();
+    Command::new("kill").args(["-INT", &pid]).status().unwrap();
+    assert_eq!(run.wait().unwrap().code(), Some(9));
 }
 
 #[test]

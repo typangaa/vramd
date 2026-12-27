@@ -200,7 +200,6 @@ impl Daemon {
             }
             let seen = usage.get(&job.unit());
             if self.alive(job, Some(usage)) {
-                job.unsure = None;
                 let max = self.config().daemon.max_log;
                 let size = self.log_bytes(job, seen);
                 if overdue {
@@ -219,7 +218,9 @@ impl Daemon {
             let log = self.log_path(job.rec.id, job.rec.uid);
             let unsure = job.unsure.filter(|_| job.rec.state == State::Running);
             if let Some(since) = unsure.filter(|_| never_ran(&log)) {
-                if since.elapsed() > LATE_START {
+                // Without systemd what we had not let go died with us.
+                let direct = matches!(self.runner, Runner::Direct(_));
+                if direct || since.elapsed() > LATE_START {
                     job.requeue(NOT_STARTED);
                     (job.spawned, job.unsure) = (false, None);
                 }

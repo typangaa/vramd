@@ -32,13 +32,13 @@ pub struct Measured {
     pub room_mib: u64,
 }
 
-/// The processes of `unit` on `cards`. `None` when one of them cannot be read
-/// or nothing there is the unit's.
-pub fn measure(snap: &Snapshot, unit: &str, cards: &[u32]) -> Option<Measured> {
+/// The processes on `cards` whose control group is `own`. `None` when a card
+/// cannot be read or nothing there is.
+pub fn measure(snap: &Snapshot, own: impl Fn(&str) -> bool, cards: &[u32]) -> Option<Measured> {
     let mut most = Measured::default();
     for index in cards {
         let card = snap.gpus.iter().find(|g| g.index == *index)?;
-        let ours = |p: &&GpuProcess| p.uuid == card.uuid && p.cgroup.split('/').any(|c| c == unit);
+        let ours = |p: &&GpuProcess| p.uuid == card.uuid && own(&p.cgroup);
         let own: u64 = snap.processes.iter().filter(ours).map(|p| p.used_mib).sum();
         most.server_mib = most.server_mib.max(own);
         most.room_mib = most.room_mib.max(own.saturating_add(card.free_mib));
@@ -339,8 +339,10 @@ mod tests {
                 "ram_total_mib":1,"ram_available_mib":1,"cpus":1}"#,
         )
         .unwrap();
-        let on =
-            |unit, cards: &[u32]| measure(&snap, unit, cards).map(|m| (m.server_mib, m.room_mib));
+        let on = |unit: &str, cards: &[u32]| {
+            measure(&snap, |group| group.split('/').any(|c| c == unit), cards)
+                .map(|m| (m.server_mib, m.room_mib))
+        };
         assert_eq!(on("llm.service", &[1]), Some((50, 90)));
         // The most of each, though on different cards.
         assert_eq!(on("llm.service", &[1, 2]), Some((50, 100)));

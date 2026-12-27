@@ -16,7 +16,8 @@ async fn main() -> Result<()> {
     let gpus: Vec<u32> = gpu.split(',').map(str::parse).collect::<Result<_, _>>()?;
     let measure = || async {
         let snap = probe::snapshot().await?;
-        elastic::measure(&snap, unit, &gpus).context("cannot measure the server")
+        let own = |group: &str| group.split('/').any(|part| part == unit);
+        elastic::measure(&snap, own, &gpus).context("cannot measure the server")
     };
     let hook = |body: &str| Hook::Http {
         path: "/v1/vram".into(),
