@@ -399,6 +399,15 @@ impl Daemon {
         }
     }
 
+    /// The cards are known before anyone is told that the daemon is ready.
+    pub async fn first_look(&self) {
+        let probed = probe::snapshot().await;
+        let mut inner = self.lock();
+        if let (0, Ok(snapshot)) = (inner.snapshot.cpus, probed) {
+            inner.snapshot = snapshot;
+        }
+    }
+
     async fn tick(self: &Arc<Self>) -> HashMap<String, Usage> {
         let probed_at = Instant::now();
         // What became ready while the probe ran is not in it.

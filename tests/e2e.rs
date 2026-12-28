@@ -2639,6 +2639,14 @@ fn watched(tools: &[(&str, &str)]) -> (Daemon, std::os::unix::net::UnixDatagram)
     (d, socket)
 }
 
+#[test]
+fn a_card_can_be_drained_as_soon_as_the_daemon_is_ready() {
+    let slow = "#!/bin/sh\nsleep 0.5\necho '0, GPU-0, Fake, 24000, 24000, 0, 40, 50'\n";
+    let (d, _socket) = watched(&[("nvidia-smi", slow)]);
+    let (code, out) = d.output(&["drain", "0", "--preempt"]);
+    assert_eq!(code, 0, "{out}");
+}
+
 fn said(socket: &std::os::unix::net::UnixDatagram) -> Option<String> {
     let mut buf = [0; 64];
     let n = socket.recv(&mut buf).ok()?;
