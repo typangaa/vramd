@@ -567,11 +567,36 @@ impl Plan<'_> {
         }
     }
 
+    /// Whether a batch job has only to wait for other jobs to end: with those
+    /// gone and the servers at their smallest it fits beside this one.
+    fn fits_beside(&self, room: &Headroom, w: &Waiter, server: &Holder) -> bool {
+        if w.class != Class::Batch || !self.elastic.contains_key(&server.id) {
+            return false;
+        }
+        let (mut host, mut held) = (self.host.clone(), self.held.clone());
+        for h in &mut held {
+            h.leaving |= h.class != Class::Service;
+        }
+        if matches!(w.req.gpus, GpuSelect::Any(n) if n as usize <= server.gpus.len()) {
+            host.gpus.retain(|g| server.gpus.contains(&g.index));
+        }
+        let sizes = self.elastic.iter().map(|(&id, e)| (id, e.min_mib));
+        let plan = Plan {
+            host: &host,
+            held,
+            booked: Vec::new(),
+            claims: Claims::default(),
+            timed: false,
+            elastic: BTreeMap::new(),
+        };
+        plan.place_resized(room, w, &sizes.collect()).is_some()
+    }
+
     fn victims(&self, room: &Headroom, w: &Waiter) -> Option<(BTreeSet<u64>, Vec<u32>)> {
         let mut candidates: Vec<&Holder> = self
             .held
             .iter()
-            .filter(|h| h.leaving || may_evict(h, w))
+            .filter(|h| h.leaving || may_evict(h, w) && !self.fits_beside(room, w, h))
             .collect();
         candidates.sort_by_key(|h| (!h.leaving, std::cmp::Reverse(h.class), h.id));
 
@@ -844,6 +869,67 @@ mod tests {
         let d = run(&llm(false), &job(20_000), elastic(None));
         assert!(d.resize.is_empty() && d.preempt.is_empty());
         assert_eq!(d.blocked[0].1, "waiting for GPU memory");
+    }
+
+    #[test]
+    fn an_elastic_server_is_not_stopped_when_waiting_for_a_job_is_enough() {
+        let mut server = llm(true);
+        server.req.vram_mib = 11_000;
+        server.vram_used = BTreeMap::from([(0, 11_000)]);
+        (server.req.ram_mib, server.ram_used_mib) = (70_000, 70_000);
+        let other = |id, card, vram, ram| {
+            let mut r = req(GpuSelect::Pinned(vec![card]), vram);
+            r.ram_mib = ram;
+            let mut h = granted(&waiter(id, Class::Batch, r), &[card], None);
+            h.vram_used = BTreeMap::from([(card, vram)]);
+            h.ram_used_mib = ram;
+            h
+        };
+        let mut h = host();
+        (h.gpus[0].free_mib, h.gpus[1].free_mib) = (1_000, 4_000);
+        h.ram_available_mib = 46_000;
+        let held = [
+            server,
+            other(2, 0, 12_000, 70_000),
+            other(3, 1, 20_000, 70_000),
+        ];
+        let run = |class, gpus, vram, ram| {
+            let mut r = req(gpus, vram);
+            r.ram_mib = ram;
+            let w = [waiter(1, class, r)];
+            schedule_elastic(&h, &Headroom::default(), &held, &w, &elastic(None))
+        };
+        for (gpus, vram, ram) in [
+            (GpuSelect::Any(1), 8_000, 1_000),
+            (GpuSelect::Pinned(vec![0]), 8_000, 1_000),
+            (GpuSelect::Pinned(vec![1]), 20_000, 1_000),
+            (GpuSelect::None, 0, 60_000),
+        ] {
+            let d = run(Class::Batch, gpus, vram, ram);
+            assert!(d.preempt.is_empty() && d.grants.is_empty(), "{d:?}");
+        }
+        let stops = |d: Decision| d.preempt == vec![(100, 1)];
+        // Beside the server there is never room for these, or a person waits.
+        assert!(stops(run(Class::Interactive, GpuSelect::None, 0, 60_000)));
+        let mut alone = held.to_vec();
+        alone.truncate(1);
+        let mut h = host();
+        (h.gpus[0].free_mib, h.ram_available_mib) = (13_000, 186_000);
+        for (gpus, vram, ram) in [
+            (GpuSelect::Pinned(vec![0]), 20_000, 1_000),
+            (GpuSelect::None, 0, 200_000),
+        ] {
+            let mut r = req(gpus, vram);
+            r.ram_mib = ram;
+            let w = [waiter(1, Class::Batch, r)];
+            assert!(stops(schedule_elastic(
+                &h,
+                &Headroom::default(),
+                &alone,
+                &w,
+                &elastic(None)
+            )));
+        }
     }
 
     #[test]

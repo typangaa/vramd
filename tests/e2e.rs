@@ -1794,6 +1794,20 @@ fn a_batch_job_shrinks_a_server_in_use_but_does_not_stop_it() {
 }
 
 #[test]
+fn a_batch_job_waits_for_the_job_ahead_instead_of_stopping_the_server() {
+    let (d, _llm, _listen) = elastic(Mood::Works);
+    let first = d.submit(&["--gpu", "0", "--vram", "8G"], "sleep 4");
+    d.job_state(first, "running");
+    let second = d.submit(&["--gpu", "0", "--vram", "12G"], "sleep 1");
+    let s = d.job_state(second, "running");
+    assert_eq!(job(&s, first)["state"], "done");
+    d.until("grown back", |s| {
+        job(s, second)["state"] == "done" && size(s) == FULL
+    });
+    assert_eq!(control_log(&d), "");
+}
+
+#[test]
 fn looking_at_a_server_does_not_keep_it_from_yielding() {
     let (d, _llm, listen) = elastic(Mood::Works);
     let (stop, asking) = keep_asking(&listen, "GET");
