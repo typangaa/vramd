@@ -1132,7 +1132,9 @@ impl Episode {
             }
             let out = self.edit(id, &["unpark"]);
             let over = String::from_utf8_lossy(&out.stderr).contains("already");
-            if !out.status.success() && !over {
+            // A cancel that was not recorded is forgotten in a crash: the job is parked again.
+            let back = self.acked.get(&id).is_some_and(|s| s.cancelled);
+            if !out.status.success() && (!over || back) {
                 self.parked.insert(id, None);
             }
         }

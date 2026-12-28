@@ -47,6 +47,7 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   configuration, at who can read `backend_key_file`, and fails when the daemon does
   not answer.
 - `/metrics` counts ended jobs and the gate's answers, and has `vramd_error`.
+- The daemon reports that it is ready once it has read the cards.
 - Release files carry a GitHub attestation and a list of dependencies (SBOM).
 - In system mode vramd may listen on ports below 1024.
 - No job is given cards while device enforcement cannot set access to them.
