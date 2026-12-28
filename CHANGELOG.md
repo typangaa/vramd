@@ -57,6 +57,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   desktop programs too, and shows the RAM and CPU of LLM servers in system mode.
 - A batch job shrinks an elastic LLM server between two requests; it need not
   wait until the server is idle. `block_paths` keeps clients from some routes.
+- A batch job no longer stops an elastic LLM server when it would fit beside it
+  once other jobs have ended; it waits for those.
 - `vramd status`, `status --json` and the web interface warn of programs that
   use a card outside vramd.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,

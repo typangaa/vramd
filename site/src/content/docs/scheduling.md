@@ -20,4 +20,5 @@ When everything a queued job waits for has a time limit, `vramd why`, `status
 | `hold` | never | never | never |
 | LLM server, to be stopped | after draining | when idle for `idle_yield_s` | when idle and that one has requests |
 | [elastic](elastic-vram.md) LLM server, to be shrunk | between requests | between requests | when idle and that one has requests |
+| elastic LLM server, to be stopped | after draining | when idle, and only if the job cannot fit beside it even after other jobs end | when idle and that one has requests |
 | batch job | only if `--preemptible` | never | never |

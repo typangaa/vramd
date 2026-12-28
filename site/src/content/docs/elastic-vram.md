@@ -17,8 +17,10 @@ A server that shrinks goes on answering, so a batch job need not wait until it
 has been idle for `idle_yield_s`: it waits for the requests in flight. New ones
 are held meanwhile, for a batch job at most 30 seconds; then they go on, and
 vramd shrinks the server in the first moment without a request, or tries a hold
-again later. Only a job that does not fit beside the smallest size needs the
-server stopped, and a batch job then waits until it is idle.
+again later. Only a job that does not fit beside the smallest size, by its GPU
+memory, RAM or CPUs, needs the server stopped, and a batch job then waits until
+it is idle. A batch job that would fit there once other jobs have ended waits for
+those instead.
 
 It needs `systemd` control. Requests are held during a resize, and clients cannot
 reach the resize path through the gate. vramd measures the result; a server that
