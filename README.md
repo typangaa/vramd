@@ -29,25 +29,22 @@ The web interface, always at <http://127.0.0.1:8787>, serves the same documentat
 
 ## Quick start
 
-2.0 is a release candidate; the latest release is 1.0.0, so build the package
-from source until 2.0 is released. That needs a C compiler (`sudo apt install
-build-essential`) and Rust 1.85 or later from [rustup.rs](https://rustup.rs); the
-one in Ubuntu 24.04 is older. Use one mode on a machine.
+Use one mode on a machine.
 
-**Single-user mode** (`~/.config/vramd/config.toml`):
+**Single-user mode** (`~/.config/vramd/config.toml`). Building needs a C compiler
+(`sudo apt install build-essential`) and Rust 1.85 or later from
+[rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older:
 
 ```sh
 cargo install --git https://github.com/typangaa/vramd --locked --root ~/.local
 ~/.local/bin/vramd daemon    # in a terminal; see below for a service
 ```
 
-**Multi-user mode** (`/etc/vramd/config.toml`, Debian/Ubuntu):
+**Multi-user mode** (`/etc/vramd/config.toml`, Debian/Ubuntu): download the `.deb`
+from the [latest release](https://github.com/typangaa/vramd/releases/latest):
 
 ```sh
-git clone https://github.com/typangaa/vramd && cd vramd
-cargo build --release --locked
-scripts/build-deb.sh
-sudo apt install ./target/vramd_*.deb
+sudo apt install ./vramd_*_amd64.deb
 sudo vramd doctor
 ```
 

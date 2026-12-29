@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (not yet released)
+## 2.0.0 (2026-12-29)
 
 Read [Upgrading from 1.x](site/src/content/docs/upgrade-from-1x.md) first.
 
@@ -47,6 +47,7 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   configuration, at who can read `backend_key_file`, and fails when the daemon does
   not answer.
 - `/metrics` counts ended jobs and the gate's answers, and has `vramd_error`.
+- The daemon reports that it is ready once it has read the cards.
 - Release files carry a GitHub attestation and a list of dependencies (SBOM).
 - In system mode vramd may listen on ports below 1024.
 - No job is given cards while device enforcement cannot set access to them.
@@ -56,6 +57,8 @@ build, then remove `vramd.db` (with `-wal` and `-shm`) and the job logs
   desktop programs too, and shows the RAM and CPU of LLM servers in system mode.
 - A batch job shrinks an elastic LLM server between two requests; it need not
   wait until the server is idle. `block_paths` keeps clients from some routes.
+- A batch job no longer stops an elastic LLM server when it would fit beside it
+  once other jobs have ended; it waits for those.
 - `vramd status`, `status --json` and the web interface warn of programs that
   use a card outside vramd.
 - LLM gate keys (`auth`, `vramd key`), a cap of 8 requests per user and service,

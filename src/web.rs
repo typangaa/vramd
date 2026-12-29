@@ -178,6 +178,8 @@ async fn timeline(State(d): App, Query(q): Query<Q>) -> Out {
     // On whole steps, so that a measurement never moves from one to another.
     let since = (now() / step + 1).saturating_sub(steps as u64) * step;
     let shown = |kind: &str| names || kind == "service";
+    // Before the samples, which then hold it too.
+    let (at, held) = d.held();
     let (daemon, empty) = (d.clone(), vec![Value::Null; steps]);
     let samples = tokio::task::spawn_blocking(move || daemon.samples(since, step)).await;
     let samples = samples.context("read the samples")??;
@@ -205,7 +207,6 @@ async fn timeline(State(d): App, Query(q): Query<Q>) -> Out {
         let (ram, cpu) = (lines.remove("ram"), lines.remove("cpu"));
         json!({ "kind": kind, "name": name, "vram_mib": lines, "ram_mib": ram, "cpu_milli": cpu })
     }).collect();
-    let (at, held) = d.held();
     let mut known: Vec<Held> = Vec::new();
     let mut rest = Held {
         kind: "other",

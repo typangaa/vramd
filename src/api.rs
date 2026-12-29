@@ -507,6 +507,7 @@ pub async fn serve(daemon: Arc<Daemon>, socket: &Path) -> Result<()> {
     tokio::spawn(serve_http(unix, control(daemon.clone())));
     let version = env!("CARGO_PKG_VERSION");
     eprintln!("vramd: {version}, control socket {}", socket.display());
+    daemon.first_look().await;
     crate::daemon::notify("READY=1");
 
     let mut term = signal(SignalKind::terminate())?;

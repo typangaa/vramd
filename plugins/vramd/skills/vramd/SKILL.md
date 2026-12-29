@@ -58,6 +58,21 @@ queued and running (`detail` says why a job waits or how it ended).
 vramd itself refused or failed. `never fits` means this machine cannot satisfy
 the request: ask for less, do not retry as is.
 
+## Let vramd deal with the LLM server
+
+vramd decides on its own whether a job waits, runs beside a smaller LLM server or
+needs it stopped, holds the server's requests meanwhile and brings it back. That
+is normal: do not ask the user first, avoid the server's card or cancel jobs
+because of it. Your part is to ask for what the job really needs, as too much is
+what gets a server stopped:
+
+- Leave the card to vramd; it takes a free one first.
+- Not measured yet: run one job alone, then size the rest at its peak plus about
+  25 %. For VRAM use `nvidia-smi --query-compute-apps=pid,used_memory --format=csv`
+  while it runs; for RAM, in bytes and with file cache:
+  `vramd run ... -- sh -c 'CMD; c=$?; cat /sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak; exit $c'`
+- Many jobs that each need much RAM: a few at a time (`--array 0-9%2`).
+
 ## Follow a submitted job
 
 ```sh
