@@ -3,10 +3,6 @@ title: Overview
 description: What vramd is, what it requires, and how to choose between single-user and multi-user mode.
 ---
 
-:::note
-2.0 is a release candidate; the latest release is 1.0.0, so build the package from source until 2.0 is released.
-:::
-
 A GPU, CPU and RAM scheduler for one Linux machine with NVIDIA cards. It queues
 jobs, and it makes a local LLM server **get out of the way** of renders and
 training: the server is shrunk or stopped, its clients' requests are held, and

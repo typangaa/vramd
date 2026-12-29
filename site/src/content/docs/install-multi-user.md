@@ -3,15 +3,13 @@ title: Multi-user mode
 description: Install vramd as a system service with a root helper so several users can share one machine.
 ---
 
-:::note
-2.0 is a release candidate; the latest release is 1.0.0, so build the package from source until 2.0 is released.
-:::
-
 ## Debian package
 
-On Debian or Ubuntu, install the package from a release, or build it. Building
-needs a C compiler (`sudo apt install build-essential`) and Rust 1.85 or later
-from [rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older.
+On Debian or Ubuntu, install the `.deb` from the
+[latest release](https://github.com/typangaa/vramd/releases/latest) with
+`sudo apt install ./vramd_*_amd64.deb`, or build it. Building needs a C compiler
+(`sudo apt install build-essential`) and Rust 1.85 or later from
+[rustup.rs](https://rustup.rs); the one in Ubuntu 24.04 is older.
 
 ```sh
 git clone https://github.com/typangaa/vramd && cd vramd
