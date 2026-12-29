@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.0.0 (not yet released)
+## 2.0.0 (2026-12-29)
 
 Read [Upgrading from 1.x](site/src/content/docs/upgrade-from-1x.md) first.
 
