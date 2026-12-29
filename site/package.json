@@ -10,7 +10,7 @@
     "test": "NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost playwright test"
   },
   "dependencies": {
-    "@astrojs/markdown-satteri": "0.4.10",
+    "@astrojs/markdown-satteri": "0.5.1",
     "@astrojs/starlight": "0.43.4",
     "astro": "7.5.3"
   },
