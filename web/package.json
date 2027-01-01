@@ -11,7 +11,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "lucide-react": "^1.96.0",
-    "radix-ui": "^1.9.1",
+    "radix-ui": "^1.10.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "tailwind-merge": "^3.7.3"
@@ -21,7 +21,7 @@
     "@playwright/test": "1.66.1",
     "@tailwindcss/vite": "^4.3.5",
     "@vitejs/plugin-react": "^6.4.0",
-    "marked": "18.4.4",
+    "marked": "18.4.5",
     "tailwindcss": "^4.3.5",
     "vite": "^8.4.6"
   }
